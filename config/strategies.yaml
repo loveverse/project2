@@ -1,0 +1,18 @@
+strategies:
+  dragon_capture: {enabled: true, score_min: 60, top_n: 5, stop: -0.05, target: 0.10, max_hold: 5, min_amount_20d: 50000000, exclude_one_word: true}
+  second_wave:    {enabled: true, score_min: 60, top_n: 5, stop: -0.06, target: 0.12, max_hold: 8}
+  high_low_switch:{enabled: true, score_min: 60, top_n: 5, stop: -0.05, target: 0.08, max_hold: 3}
+  # 高潮阶段的补涨在回测中持续负期望（高潮不追补涨），默认关闭
+  catch_up:       {enabled: false, score_min: 60, top_n: 5, stop: -0.04, target: 0.08, max_hold: 4}
+  # T 日收盘后共振闸门（短线复盘：指数共振 + 题材抱团，次日证伪小止损）
+  resonance:
+    enabled: true
+    index_ret_min: 0.8          # T 日指数涨幅下限（%）
+    stage_index_ret_min:
+      修复: 1.0                 # 弱修复要更强的大阳线才拿先手
+    min_theme_zt: 8             # 题材批量涨停家数
+    min_theme_board: 0          # 题材最高板下限，0=不限制
+    require_20cm: false         # 是否必须出现 20cm 标的
+    max_ret5: 0.40              # 近 5 日涨幅上限，防先于启动品种
+    amplitude_10d_max: 0.09     # 近 10 日平均振幅阈值
+    amplitude_size_mult: 0.5    # 超过阈值时的仓位系数

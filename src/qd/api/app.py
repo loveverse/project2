@@ -1,0 +1,108 @@
+"""FastAPI 应用：路由注册、静态前端托管与可选调度器生命周期。"""
+
+from __future__ import annotations
+
+import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+
+from qd.api.deps import get_config, get_database, latest_date
+from qd.api.routes_auction import router as auction_router
+from qd.api.routes_backtest import router as backtest_router
+from qd.api.routes_data import router as data_router
+from qd.api.routes_learn import router as learn_router
+from qd.api.routes_market import router as market_router
+from qd.api.routes_plan import router as plan_router
+from qd.api.routes_portfolio import router as portfolio_router
+from qd.api.routes_stocks import router as stocks_router
+from qd.logging import get_logger
+
+log = get_logger("api")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    from qd.scheduler import scheduler_enabled, shutdown_scheduler, start_scheduler
+
+    if scheduler_enabled():
+        start_scheduler(get_config())
+    yield
+    shutdown_scheduler()
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(
+        title="短线情绪周期选股系统",
+        version="0.1.0",
+        description="盘后批处理生成次日计划，9:15–9:26 只分析候选池竞价并微调。",
+        lifespan=lifespan,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    # stocks_router 必须先于 market_router 注册：market_router 的 /api/stocks/{code}
+    # 会按声明顺序吞掉 /api/stocks/search。
+    for router in (
+        stocks_router, market_router, plan_router, auction_router, portfolio_router,
+        learn_router, data_router, backtest_router,
+    ):
+        app.include_router(router)
+
+    @app.get("/api/health", tags=["health"])
+    def health() -> dict:
+        db = get_database()
+        cfg = get_config()
+        latest = {
+            "market": latest_date(db),
+            "daily": latest_date(db, "daily_bars"),
+            "signals": latest_date(db, "signals"),
+            "auction": latest_date(db, "auction_daily"),
+            "portfolio": latest_date(db, "portfolio_snapshots"),
+            "backtest": latest_date(db, "backtest_runs"),
+        }
+        last_jobs = {}
+        for key in ("close_sync", "auction_tick", "auction_finalize", "daily_stats", "daily_report", "weekly_calibrate"):
+            try:
+                raw = db.get_state(f"job_last_{key}")
+                last_jobs[key] = json.loads(raw) if raw else None
+            except Exception:  # noqa: BLE001 - 状态读取失败不影响健康检查
+                last_jobs[key] = None
+        ready = bool(latest["market"])
+        from qd.scheduler import scheduler_info
+
+        return {
+            "ok": True,
+            "version": "0.1.0",
+            "timezone": cfg["app"]["timezone"],
+            "db_path": cfg["app"]["db_path"],
+            "ready": ready,
+            "latest": latest,
+            "scheduler": scheduler_info(),
+            "last_jobs": last_jobs,
+        }
+
+    dist = Path(get_config()["app"]["root"]) / "web" / "dist"
+    if dist.exists():
+        app.mount("/", StaticFiles(directory=str(dist), html=True), name="web")
+    else:
+        @app.get("/", include_in_schema=False)
+        def root() -> dict:
+            return {
+                "name": "短线情绪周期选股系统",
+                "api": "/docs",
+                "web": "前端未构建：cd web && npm install && npm run build",
+            }
+
+    log.info("API 已创建，前端目录存在=%s", dist.exists())
+    return app
+
+
+app = create_app()

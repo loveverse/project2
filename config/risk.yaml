@@ -1,0 +1,38 @@
+risk:
+  max_drawdown: 0.25
+  soft_drawdown: 0.18
+  risk_per_trade: 0.02
+  max_risk_per_trade: 0.03
+  stress_gap: 0.05
+  max_gross_exposure: 0.95
+  max_single_position: 0.30
+  max_theme_exposure: 0.50
+  max_positions: 4
+  liquidity_ratio: 0.05
+  entry_stop: 0.0     # 可选：按成交价收紧小止损；回测显示 4% 会误杀盈利单，默认关闭
+  stage_position_cap:
+    冰点: 0.10
+    修复: 0.30
+    启动: 0.50
+    发酵: 0.70
+    高潮: 0.40
+    分歧: 0.20
+    退潮: 0.00
+    混沌: 0.20
+  brakes:
+    - {drawdown: 0.10, exposure_mult: 0.80, score_min: 75}
+    - {drawdown: 0.15, exposure_mult: 0.50, score_min: 80, no_add: true}
+    - {drawdown: 0.20, exposure_mult: 0.25, score_min: 85, reduce_only: true}
+    - {drawdown: 0.25, exposure_mult: 0.00, score_min: 100, pause_new: true}
+  daily_loss_halt: 0.04
+  consecutive_loss_halve: 3
+  consecutive_loss_pause: {count: 5, days: 2}
+  exits:
+    trail_cost_at: 0.05
+    trail_lock_at: 0.10
+    trail_lock_gain: 0.04
+    trail_track_at: 0.15
+    trail_track_drawdown: 0.05
+    take_profit_1: 0.06
+    take_profit_1_ratio: 0.50
+    take_profit_2: 0.10

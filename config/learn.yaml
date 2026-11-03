@@ -1,0 +1,18 @@
+learn:
+  regime:
+    short_window: 20
+    long_window: 60
+    ewma_halflife: [10, 20]
+    height_ratio_threshold: [0.85, 1.15]
+  guardrails:
+    min_trades: 10
+    min_days: 20
+    max_param_change: 0.10
+    shadow_window: 20
+    shadow_min_trades: 5
+    shadow_return_tolerance: 0.01
+    shadow_drawdown_tolerance: 0.02
+    rollback_drawdown: 0.15
+    rollback_10d_return: -0.08
+    auto_disable_expectancy: -0.02
+    auto_disable_strategy_drawdown: 0.08

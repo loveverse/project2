@@ -1,0 +1,38 @@
+app:
+  timezone: Asia/Shanghai
+  db_path: data/qd.duckdb
+  cache_dir: data/cache
+  reports_dir: data/reports
+  portfolio_dir: data/portfolio
+
+universe:
+  include_boards: [sh, sz, cy, kc]
+  exclude_st: true
+  exclude_delisted: true
+  exclude_bj: true
+  min_list_days: 20
+
+backtest:
+  start: 2023-01-01
+  end: latest
+  capital: 100000
+  max_positions: 4
+  max_per_theme: 2
+  slippage_bps: 10
+  commission: 0.00025
+  stamp_duty: 0.0005
+  transfer_fee: 0.00001
+  auction_mode: archive_first
+  adaptive: false
+
+holdout:
+  forecast_min_samples: 20
+  feature_min_days: 20
+
+schedule:
+  close_sync: "15:10"
+  auction_capture: "09:15-09:26"
+  finalize_auction: "09:26"
+  daily_stats: "17:00"
+  daily_report: "17:30"
+  weekly_calibrate: "FRI 17:30"
