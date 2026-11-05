@@ -6,6 +6,7 @@ import json
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
 
 import pandas as pd
@@ -24,8 +25,8 @@ _HEADERS = {
 _CACHE: dict[str, Any] = {"ts": 0.0, "df": None}
 
 
-@retry(times=3, delay=1.0)
-def _fetch_page(page: int, num: int = 80) -> list[dict]:
+@retry(times=2, delay=0.3, backoff=1.0)
+def _fetch_page(page: int, num: int = 80, timeout: float = 8.0) -> list[dict]:
     params = {
         "page": page,
         "num": num,
@@ -37,7 +38,7 @@ def _fetch_page(page: int, num: int = 80) -> list[dict]:
     }
     url = _URL + "?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, headers=_HEADERS)
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         text = resp.read().decode("utf-8", "ignore")
     text = text.strip()
     if not text or text == "null":
@@ -49,20 +50,32 @@ def _fetch_page(page: int, num: int = 80) -> list[dict]:
         return json.loads(text.replace("'", '"'))
 
 
-def snapshot(force: bool = False, max_pages: int = 70) -> pd.DataFrame:
-    """返回全 A 快照 DataFrame；缓存 15 秒。"""
+def snapshot(
+    force: bool = False,
+    max_pages: int = 75,
+    max_seconds: float = 30.0,
+    workers: int = 8,
+) -> pd.DataFrame:
+    """返回全 A 快照 DataFrame；缓存 15 秒。
+
+    分页并发抓取并带整轮超时，避免单页重试把一次 tick 拖到几十分钟。
+    """
     now = time.time()
     if not force and _CACHE["df"] is not None and now - _CACHE["ts"] < 15:
         return _CACHE["df"].copy()
 
     rows: list[dict] = []
-    for page in range(1, max_pages + 1):
-        batch = _fetch_page(page)
-        if not batch:
-            break
-        rows.extend(batch)
-        if len(batch) < 80:
-            break
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futures = [pool.submit(_fetch_page, page) for page in range(1, max_pages + 1)]
+        done, pending = wait(futures, timeout=max_seconds)
+        for future in pending:
+            future.cancel()
+        if pending:
+            raise RuntimeError(f"新浪快照超时：{len(pending)} 页未完成")
+        for future in futures:
+            batch = future.result()
+            if batch:
+                rows.extend(batch)
     if not rows:
         raise RuntimeError("新浪全 A 快照为空")
 

@@ -1,8 +1,8 @@
-"""APScheduler 调度：收盘同步、竞价抓取/定稿、日报、周度校准。
+"""APScheduler 调度：盘中实时快照、收盘同步、竞价抓取/定稿、日报、周度校准。
 
 设计约束：
-- 盘后批处理为主，盘中只抓候选池竞价（≤30 只），不做全市场实时扫描；
-- 所有任务先判断交易日，失败写 sync_state 不阻塞后续任务；
+- 交易时段按配置间隔抓取全 A 实时快照，收盘定稿并校验当日数据完整性；
+- 所有任务先判断交易日，盘中任务再判断连续竞价时段，失败写 sync_state 不阻塞后续任务；
 - 时区固定 Asia/Shanghai。
 """
 
@@ -91,14 +91,51 @@ def _summarize(result: Any) -> Any:
     return result
 
 
+def _theme_v2_chain(db: Database, cfg: dict, target: str) -> dict:
+    """收盘后按依赖顺序重建 v2 题材链路；单步失败只记录，不阻断后续步骤。"""
+    from qd.features.catchup_pool import rebuild_catchup_pool
+    from qd.features.dual_axis import rebuild_dual_axis
+    from qd.features.leader_lifecycle import rebuild_leader_lifecycle
+    from qd.features.mainline import rebuild_mainline
+    from qd.features.theme_rebuild import rebuild_theme_v2
+    from qd.features.theme_roles import rebuild_theme_roles
+    from qd.sync.reason_sync import sync_limit_reason
+
+    steps: list[tuple[str, Callable[[], Any]]] = [
+        # 先落涨停原因，v2 强度依赖唯一主因；缺失时才退回行业兜底
+        ("limit_reason", lambda: sync_limit_reason(db, cfg, date=target)),
+        ("theme_v2", lambda: rebuild_theme_v2(db, cfg, target, target)),
+        ("mainline", lambda: rebuild_mainline(db, target, target)),
+        ("theme_roles", lambda: rebuild_theme_roles(db, target, target)),
+        ("dual_axis", lambda: rebuild_dual_axis(db, target, target)),
+        ("leader_lifecycle", lambda: rebuild_leader_lifecycle(db, target, target)),
+        ("catchup", lambda: rebuild_catchup_pool(db, target, target)),
+    ]
+    result: dict[str, Any] = {}
+    for name, step in steps:
+        try:
+            result[name] = step()
+        except Exception as exc:  # noqa: BLE001 - 单步失败不阻断后续题材步骤
+            log.warning("题材链路 %s 失败: %s", name, exc)
+            result[name] = {"error": f"{type(exc).__name__}: {exc}"}
+    return result
+
+
 def _close_sync(db: Database, cfg: dict) -> dict:
     from qd.predict.planner import make_plan
-    from qd.sync.daily_sync import latest_trade_date, sync_daily
+    from qd.sync.daily_sync import latest_trade_date, repair_day_gaps, sync_daily
     from qd.sync.feature_build import build_features
     from qd.sync.history_sync import sync_adj_factors, sync_indices
 
     counts = sync_daily(db, None, with_pools=True)
     target = str(counts.get("date") or latest_trade_date())
+    # 当日日线来自实时快照，个别有行情的股票可能漏采；收盘后按缺口精确补一次
+    repaired = {"missing": 0, "written": 0, "empty": 0}
+    try:
+        repaired = repair_day_gaps(db, target)
+    except Exception as exc:  # noqa: BLE001 - 回补失败不影响其余收盘任务
+        log.warning("收盘缺口回补失败: %s", exc)
+        repaired = {"error": f"{type(exc).__name__}: {exc}"}
     built = build_features(db, cfg, start=target, end=target)
 
     # 增强数据（指数/复权因子）失败不阻塞既有日线、特征与计划任务
@@ -109,17 +146,50 @@ def _close_sync(db: Database, cfg: dict) -> dict:
             log.warning("收盘增强同步失败: %s", exc)
             return {"error": f"{type(exc).__name__}: {exc}"}
 
-    indices = _safe(lambda: sync_indices(db, start=target, end=target))
+    # 指数源偶有一日延迟，按“上一交易日 → 当日”回写，顺带修复前一日缺口
+    prev = db.query(
+        "SELECT date FROM trade_calendar WHERE date < ? ORDER BY date DESC LIMIT 1", (target,)
+    )
+    index_start = "" if prev.empty or not prev.iloc[0]["date"] else str(prev.iloc[0]["date"])[:10]
+    indices = _safe(lambda: sync_indices(db, start=index_start or target, end=target))
     adj_factors = _safe(lambda: sync_adj_factors(db, end=target, recent_days=15))
+    # 题材 v2 链路：涨停原因 → 强度/归属 → 主线 → 角色 → 双轴 → 龙头生命周期 → 补涨
+    theme_chain = _safe(lambda: _theme_v2_chain(db, cfg, target))
     plan = make_plan(db, cfg, target, write=True)
+    from qd.sync.intraday_sync import verify_close_complete
+
+    close_verify = _safe(lambda: verify_close_complete(db, date=target, retry=False, cfg=cfg))
     return {
         "date": target,
         "built": built,
+        "repaired": repaired,
+        "gap_missing": repaired.get("missing", 0),
+        "gap_written": repaired.get("written", 0),
         "stage": plan.get("stage"),
         "candidates": plan.get("summary"),
         "indices": indices,
         "adj_factors": adj_factors,
+        "theme_chain": theme_chain,
+        "close_verify": close_verify,
     }
+
+
+def _intraday_tick(db: Database, cfg: dict) -> dict:
+    from qd.sync.intraday_sync import sync_intraday_snapshot
+
+    return sync_intraday_snapshot(db, cfg)
+
+
+def _intraday_close(db: Database, cfg: dict) -> dict:
+    from qd.sync.intraday_sync import sync_intraday_snapshot
+
+    return sync_intraday_snapshot(db, cfg, force=True)
+
+
+def _close_verify(db: Database, cfg: dict) -> dict:
+    from qd.sync.intraday_sync import verify_close_complete
+
+    return verify_close_complete(db, retry=True, cfg=cfg)
 
 
 def _auction_tick(db: Database, cfg: dict) -> dict:
@@ -207,6 +277,37 @@ def build_scheduler(cfg: dict | None = None) -> BackgroundScheduler:
         CronTrigger(day_of_week="mon-fri", hour=hour, minute=minute, timezone=tz),
         id="auction_finalize",
         name="9:26 竞价定稿",
+    )
+
+    interval = schedule.get("intraday_interval_minutes", 3)
+    try:
+        interval = max(1, min(int(interval), 60))
+    except (TypeError, ValueError):
+        interval = 3
+    scheduler.add_job(
+        _guard("intraday_tick", _intraday_tick),
+        CronTrigger(
+            day_of_week="mon-fri", hour="9-11,13-14",
+            minute=f"*/{interval}", timezone=tz,
+        ),
+        id="intraday_tick",
+        name="盘中实时快照",
+    )
+
+    hour, minute = _at(schedule.get("intraday_close", "15:00"), (15, 0))
+    scheduler.add_job(
+        _guard("intraday_close", _intraday_close),
+        CronTrigger(day_of_week="mon-fri", hour=hour, minute=minute, timezone=tz),
+        id="intraday_close",
+        name="15:00 收盘定稿快照",
+    )
+
+    hour, minute = _at(schedule.get("close_verify", "15:40"), (15, 40))
+    scheduler.add_job(
+        _guard("close_verify", _close_verify),
+        CronTrigger(day_of_week="mon-fri", hour=hour, minute=minute, timezone=tz),
+        id="close_verify",
+        name="收盘完整性校验",
     )
 
     hour, minute = _at(schedule.get("daily_stats", "17:00"), (17, 0))

@@ -25,7 +25,10 @@ async function request<T = any>(path: string, options: RequestInit = {}): Promis
 export const api = {
   get: <T = any>(path: string) => request<T>(path),
   post: <T = any>(path: string, body?: any) =>
-    request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) })
+    request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) }),
+  del: <T = any>(path: string) => request<T>(path, { method: 'DELETE' }),
+  put: <T = any>(path: string, body?: any) =>
+    request<T>(path, { method: 'PUT', body: body === undefined ? undefined : JSON.stringify(body) })
 }
 
 export function qs(params: Record<string, string | number | undefined | null>) {

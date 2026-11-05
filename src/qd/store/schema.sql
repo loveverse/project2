@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS market_daily (
   theme_top_concentration DOUBLE, theme_hhi DOUBLE, theme_count_ge3 INTEGER,
   theme_regime VARCHAR, mainline_theme VARCHAR, mainline_state VARCHAR,
   first_board_ratio DOUBLE, rotation_flag BOOLEAN,
+  concept_regime VARCHAR, concept_mainline_theme VARCHAR, concept_rotation_flag BOOLEAN,
   assist_score DOUBLE, theme_leader_break_count INTEGER,
   anchor_code VARCHAR, anchor_boards INTEGER, anchor_is_zt BOOLEAN, anchor_broken BOOLEAN,
   anchor_state VARCHAR, anchor_ret DOUBLE, anchor_amount_chg DOUBLE, max_board_drop INTEGER,
@@ -75,13 +76,34 @@ CREATE TABLE IF NOT EXISTS theme_daily (
   breadth_score DOUBLE, persistence_score DOUBLE,
   leader_code VARCHAR, leader_boards INTEGER,
   assist_count INTEGER, assist_avg_ret DOUBLE, assist_score DOUBLE, ladder_score DOUBLE,
-  heat DOUBLE, divergence_flag BOOLEAN, prev_zt_count INTEGER, PRIMARY KEY (date, theme)
+  heat DOUBLE, divergence_flag BOOLEAN, prev_zt_count INTEGER,
+  theme_code VARCHAR, theme_source VARCHAR, quality VARCHAR,
+  cycle_stage VARCHAR, cycle_score DOUBLE, cycle_days INTEGER, heat_pct DOUBLE,
+  rs_5d DOUBLE, rs_10d DOUBLE, rs_20d DOUBLE, leader_state VARCHAR, catch_up_count INTEGER,
+  theme_amount DOUBLE, breadth_up INTEGER, breadth_down INTEGER,
+  index_close DOUBLE, index_pct DOUBLE, confidence DOUBLE, evidence_json VARCHAR,
+  PRIMARY KEY (date, theme)
+);
+CREATE TABLE IF NOT EXISTS theme_registry (
+  theme_code VARCHAR PRIMARY KEY, theme_name VARCHAR, source VARCHAR,
+  is_active BOOLEAN, member_count INTEGER, updated_at VARCHAR
+);
+CREATE TABLE IF NOT EXISTS stock_theme_membership (
+  code VARCHAR, theme_code VARCHAR, theme_name VARCHAR, source VARCHAR,
+  is_primary BOOLEAN, quality VARCHAR, as_of VARCHAR,
+  PRIMARY KEY (code, theme_code)
+);
+CREATE TABLE IF NOT EXISTS theme_index_daily (
+  theme_code VARCHAR, date VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
+  pct_chg DOUBLE, amount DOUBLE, turnover DOUBLE, source VARCHAR, quality VARCHAR,
+  PRIMARY KEY (theme_code, date)
 );
 CREATE TABLE IF NOT EXISTS stock_daily_features (
   date VARCHAR, code VARCHAR, name VARCHAR, close DOUBLE, open DOUBLE, high DOUBLE, low DOUBLE,
   preclose DOUBLE, pct_chg DOUBLE, amount DOUBLE, turnover DOUBLE,
   boards INTEGER, is_zt BOOLEAN, is_dt BOOLEAN, is_broken BOOLEAN, is_one_word BOOLEAN,
-  zt_5d INTEGER, zt_10d INTEGER, theme VARCHAR, industry VARCHAR, theme_source VARCHAR,
+  zt_5d INTEGER, zt_10d INTEGER, theme VARCHAR, theme_primary VARCHAR, industry VARCHAR,
+  theme_source VARCHAR,
   anchor_relation VARCHAR, anchor_alignment VARCHAR, anchor_risk DOUBLE, seal_quality DOUBLE,
   auction_pct DOUBLE, auction_amount_ratio DOUBLE, is_st BOOLEAN,
   official_seal_amount DOUBLE, official_first_seal VARCHAR, official_boards INTEGER,
@@ -172,10 +194,126 @@ CREATE TABLE IF NOT EXISTS backtest_trades (
   run_id VARCHAR, seq INTEGER, code VARCHAR, name VARCHAR, strategy VARCHAR, stage VARCHAR,
   buy_date VARCHAR, sell_date VARCHAR, buy_price DOUBLE, sell_price DOUBLE, shares INTEGER,
   ret DOUBLE, hold_days INTEGER, auction_quality VARCHAR, param_version VARCHAR,
-  risk_amount DOUBLE, reason VARCHAR, PRIMARY KEY (run_id, seq)
+  risk_amount DOUBLE, reason VARCHAR, theme_tier VARCHAR, role VARCHAR,
+  theme_confidence VARCHAR, PRIMARY KEY (run_id, seq)
 );
 CREATE TABLE IF NOT EXISTS backtest_equity (
   run_id VARCHAR, date VARCHAR, equity DOUBLE, cash DOUBLE, market_value DOUBLE,
   gross_exposure DOUBLE, drawdown DOUBLE, PRIMARY KEY (run_id, date)
 );
 CREATE TABLE IF NOT EXISTS sync_state (key VARCHAR PRIMARY KEY, value VARCHAR, updated_at VARCHAR);
+-- 盘中实时快照：同一 (date, ts, code) 幂等覆盖
+CREATE TABLE IF NOT EXISTS intraday_snapshots (
+  date VARCHAR, ts VARCHAR, code VARCHAR, name VARCHAR, price DOUBLE, pct_chg DOUBLE,
+  open DOUBLE, high DOUBLE, low DOUBLE, preclose DOUBLE, volume DOUBLE, amount DOUBLE,
+  turnover DOUBLE, is_zt BOOLEAN, is_broken BOOLEAN, is_dt BOOLEAN, boards INTEGER,
+  theme VARCHAR, theme_code VARCHAR,
+  PRIMARY KEY (date, ts, code)
+);
+-- 盘中轻量全市场报价：每个 tick 全市场写入，供当日 3 分钟 K 与横截面统计
+CREATE TABLE IF NOT EXISTS intraday_quotes (
+  date VARCHAR, ts VARCHAR, code VARCHAR, price DOUBLE, pct_chg DOUBLE, amount DOUBLE,
+  is_zt BOOLEAN, is_broken BOOLEAN, is_dt BOOLEAN, boards INTEGER, theme_code VARCHAR,
+  PRIMARY KEY (date, ts, code)
+);
+CREATE TABLE IF NOT EXISTS intraday_market (
+  date VARCHAR, ts VARCHAR, zt_count INTEGER, dt_count INTEGER, broken_count INTEGER,
+  up_count INTEGER, down_count INTEGER, flat_count INTEGER, total_amount DOUBLE,
+  seal_rate DOUBLE, broken_rate DOUBLE, max_board INTEGER, heat DOUBLE,
+  stage_est VARCHAR, prev_zt_count INTEGER, zt_ratio DOUBLE,
+  PRIMARY KEY (date, ts)
+);
+CREATE TABLE IF NOT EXISTS intraday_theme (
+  date VARCHAR, ts VARCHAR, theme_code VARCHAR, theme_name VARCHAR,
+  zt_count INTEGER, broken_count INTEGER, max_board INTEGER, leader_code VARCHAR,
+  leader_pct DOUBLE, strength DOUBLE, momentum INTEGER, theme_state VARCHAR,
+  intraday_estimate BOOLEAN, confidence VARCHAR,
+  PRIMARY KEY (date, ts, theme_code)
+);
+-- v2 数据模型：涨停原因、题材分类、题材强度、归属、角色、主线与龙头生命周期
+CREATE TABLE IF NOT EXISTS stock_limit_reason (
+  date VARCHAR, code VARCHAR, name VARCHAR, reason_raw VARCHAR, reason_tags VARCHAR,
+  primary_theme_id VARCHAR, primary_theme_name VARCHAR, source VARCHAR, confidence VARCHAR,
+  seal_amount DOUBLE, first_seal_time VARCHAR, last_seal_time VARCHAR, open_count INTEGER,
+  boards INTEGER, boards_desc VARCHAR, limit_type VARCHAR, seal_success_rate DOUBLE,
+  float_market_cap DOUBLE, turnover_rate DOUBLE, fetched_at VARCHAR,
+  event_bonus INTEGER,
+  PRIMARY KEY (date, code)
+);
+CREATE TABLE IF NOT EXISTS theme_taxonomy (
+  theme_id VARCHAR PRIMARY KEY, theme_name VARCHAR, level VARCHAR, parent_id VARCHAR,
+  is_style BOOLEAN, specificity DOUBLE, aliases VARCHAR, updated_at VARCHAR
+);
+CREATE TABLE IF NOT EXISTS theme_strength_daily (
+  date VARCHAR, theme_id VARCHAR, theme_name VARCHAR, theme_level VARCHAR,
+  zt_count INTEGER, broken_count INTEGER, max_board INTEGER,
+  zt_1 INTEGER, zt_2 INTEGER, zt_3 INTEGER, zt_4plus INTEGER, zt_1_ratio DOUBLE,
+  zt_20cm INTEGER DEFAULT 0,
+  theme_amount DOUBLE, breadth_up INTEGER, breadth_down INTEGER,
+  index_close DOUBLE, index_pct DOUBLE, rs_5d DOUBLE, rs_10d DOUBLE, rs_20d DOUBLE,
+  heat DOUBLE, heat_pct DOUBLE,
+  leader_code VARCHAR, leader_boards INTEGER, leader_seal DOUBLE, leader_broken BOOLEAN,
+  divergence_flag BOOLEAN, persistence INTEGER, confidence VARCHAR, evidence_json VARCHAR,
+  PRIMARY KEY (date, theme_id)
+);
+CREATE TABLE IF NOT EXISTS theme_membership_daily (
+  date VARCHAR, code VARCHAR, theme_id VARCHAR, theme_name VARCHAR, membership_type VARCHAR,
+  confirmed BOOLEAN, role VARCHAR, confidence VARCHAR,
+  PRIMARY KEY (date, code, theme_id)
+);
+CREATE TABLE IF NOT EXISTS theme_role_daily (
+  date VARCHAR, theme_id VARCHAR, code VARCHAR, name VARCHAR, role VARCHAR, role_rank INTEGER,
+  proxy BOOLEAN, metrics_json VARCHAR,
+  cycle_id VARCHAR, cycle_start_date VARCHAR, role_event VARCHAR,
+  PRIMARY KEY (date, theme_id, code)
+);
+CREATE TABLE IF NOT EXISTS theme_dragon_daily (
+  date VARCHAR, theme_id VARCHAR, theme_name VARCHAR, dragon_type VARCHAR,
+  code VARCHAR, name VARCHAR, role VARCHAR, cycle_id VARCHAR, cycle_start_date VARCHAR,
+  boards INTEGER, seal_amount DOUBLE, first_seal_time VARCHAR,
+  relation_json VARCHAR, evidence_json VARCHAR,
+  PRIMARY KEY (date, theme_id, dragon_type, code)
+);
+CREATE TABLE IF NOT EXISTS theme_catchup_daily (
+  date VARCHAR, theme_id VARCHAR, theme_name VARCHAR, cycle_id VARCHAR,
+  leader_code VARCHAR, leader_name VARCHAR, leader_boards INTEGER,
+  node_date VARCHAR, batch VARCHAR, code VARCHAR, name VARCHAR,
+  boards INTEGER, is_zt BOOLEAN, score DOUBLE,
+  authentic_score DOUBLE, money_score DOUBLE, low_position_score DOUBLE,
+  support_score DOUBLE, target_boards INTEGER, evidence_json VARCHAR,
+  PRIMARY KEY (date, theme_id, code)
+);
+CREATE TABLE IF NOT EXISTS theme_mainline_daily (
+  date VARCHAR, theme_id VARCHAR, theme_name VARCHAR, tier VARCHAR,
+  score DOUBLE, percentile DOUBLE, one_day_flag BOOLEAN,
+  zt_count INTEGER, max_board INTEGER, rs_5d DOUBLE, confidence VARCHAR, evidence_json VARCHAR,
+  PRIMARY KEY (date, theme_id)
+);
+CREATE TABLE IF NOT EXISTS leader_lifecycle_daily (
+  date VARCHAR, code VARCHAR, name VARCHAR, theme_id VARCHAR, theme_name VARCHAR,
+  role VARCHAR, state VARCHAR, stage_days INTEGER, money_score DOUBLE, sector_score DOUBLE,
+  quadrant VARCHAR, anomaly_headroom DOUBLE, anomaly_state VARCHAR, evidence_json VARCHAR,
+  PRIMARY KEY (date, code, theme_id)
+);
+-- 个股分钟线：按周期(period 分钟)归档盘中行情，供盘中形态与技术指标计算
+CREATE TABLE IF NOT EXISTS stock_minute_bars (
+  code VARCHAR, ts VARCHAR, period INTEGER, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
+  volume DOUBLE, amount DOUBLE, avg_price DOUBLE, source VARCHAR,
+  PRIMARY KEY (code, period, ts)
+);
+-- 集合竞价分段明细：按 date + 竞价段(segment)记录逐 tick 价格与量额
+CREATE TABLE IF NOT EXISTS stock_auction_bars (
+  code VARCHAR, date VARCHAR, segment VARCHAR, ts VARCHAR, price DOUBLE, volume DOUBLE,
+  amount DOUBLE, source VARCHAR,
+  PRIMARY KEY (code, date, segment, ts)
+);
+-- 交易流水：手工/外部录入的成交流水，含手续费与备注
+CREATE TABLE IF NOT EXISTS trade_records (
+  trade_id VARCHAR PRIMARY KEY, trade_date VARCHAR, ts VARCHAR, code VARCHAR, name VARCHAR,
+  side VARCHAR, shares INTEGER, price DOUBLE, amount DOUBLE, fee DOUBLE, note VARCHAR,
+  created_at VARCHAR
+);
+-- 交易账户设置：记录初始资金等账户参数
+CREATE TABLE IF NOT EXISTS trade_settings (
+  id VARCHAR PRIMARY KEY, initial_cash DOUBLE, updated_at VARCHAR
+);

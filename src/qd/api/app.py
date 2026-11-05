@@ -14,11 +14,14 @@ from qd.api.deps import get_config, get_database, latest_date
 from qd.api.routes_auction import router as auction_router
 from qd.api.routes_backtest import router as backtest_router
 from qd.api.routes_data import router as data_router
+from qd.api.routes_intraday import router as intraday_router
 from qd.api.routes_learn import router as learn_router
 from qd.api.routes_market import router as market_router
 from qd.api.routes_plan import router as plan_router
 from qd.api.routes_portfolio import router as portfolio_router
+from qd.api.routes_research import router as research_router
 from qd.api.routes_stocks import router as stocks_router
+from qd.api.routes_trading import router as trading_router
 from qd.logging import get_logger
 
 log = get_logger("api")
@@ -51,8 +54,8 @@ def create_app() -> FastAPI:
     # stocks_router 必须先于 market_router 注册：market_router 的 /api/stocks/{code}
     # 会按声明顺序吞掉 /api/stocks/search。
     for router in (
-        stocks_router, market_router, plan_router, auction_router, portfolio_router,
-        learn_router, data_router, backtest_router,
+        stocks_router, market_router, intraday_router, plan_router, auction_router,
+        portfolio_router, trading_router, learn_router, data_router, backtest_router, research_router,
     ):
         app.include_router(router)
 
@@ -67,9 +70,14 @@ def create_app() -> FastAPI:
             "auction": latest_date(db, "auction_daily"),
             "portfolio": latest_date(db, "portfolio_snapshots"),
             "backtest": latest_date(db, "backtest_runs"),
+            "intraday": latest_date(db, "intraday_market"),
         }
         last_jobs = {}
-        for key in ("close_sync", "auction_tick", "auction_finalize", "daily_stats", "daily_report", "weekly_calibrate"):
+        for key in (
+            "close_sync", "auction_tick", "auction_finalize", "daily_stats",
+            "daily_report", "weekly_calibrate",
+            "intraday_tick", "intraday_close", "close_verify",
+        ):
             try:
                 raw = db.get_state(f"job_last_{key}")
                 last_jobs[key] = json.loads(raw) if raw else None
@@ -77,6 +85,18 @@ def create_app() -> FastAPI:
                 last_jobs[key] = None
         ready = bool(latest["market"])
         from qd.scheduler import scheduler_info
+        from qd.sync.intraday_sync import latest_intraday, market_status
+
+        intraday_row = latest_intraday(db)
+        intraday = {
+            "date": intraday_row.get("date", "") or "",
+            "ts": intraday_row.get("ts", "") or "",
+            "market_status": market_status(db),
+            "zt_count": intraday_row.get("zt_count"),
+            "dt_count": intraday_row.get("dt_count"),
+            "broken_count": intraday_row.get("broken_count"),
+            "total_amount": intraday_row.get("total_amount"),
+        }
 
         return {
             "ok": True,
@@ -85,6 +105,7 @@ def create_app() -> FastAPI:
             "db_path": cfg["app"]["db_path"],
             "ready": ready,
             "latest": latest,
+            "intraday": intraday,
             "scheduler": scheduler_info(),
             "last_jobs": last_jobs,
         }

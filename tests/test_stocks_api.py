@@ -226,9 +226,9 @@ def test_bars_default_range(client):
     body = client.get("/api/stocks/600519/bars").json()
     assert body["available"] is True
     assert body["end"] == "2024-12-31"
-    assert body["start"] == "2024-01-01"
+    assert body["start"] == "2023-01-03"
     assert [row["date"] for row in body["rows"]] == [
-        "2024-01-02", "2024-06-28", "2024-12-31",
+        "2023-01-03", "2024-01-02", "2024-06-28", "2024-12-31",
     ]
     assert body["factor_missing"] == 0
 
@@ -416,6 +416,49 @@ def test_chan_without_factors_uses_raw_prices(chan_client):
     assert body["adjust"] == "qfq"
     assert body["available"] is True
     assert body["segments"]
+
+
+def test_chan_v2_full_fields(chan_client):
+    body = chan_client.get("/api/stocks/600010/chan").json()
+    assert body["version"] == "v2"
+    assert body["algorithm"] == "chan_simplified"
+    for key in ("fractals", "strokes", "segments", "zhongshu", "divergences", "signals"):
+        assert isinstance(body[key], list), key
+    assert isinstance(body["trend"], dict)
+    assert isinstance(body["summary"], dict)
+    assert body["summary"]["bias"] in {"opportunity", "risk", "neutral"}
+    assert body["segments"], "80 根震荡上行 K 线应识别出段"
+
+
+def test_chan_calc_window_fixed_from_2023(client):
+    # 显式传 start 仅校验格式，计算窗口仍固定从 2023-01-03 开始
+    body = client.get(
+        "/api/stocks/600519/chan", params={"start": "2024-06-01", "end": "2024-12-31"}
+    ).json()
+    assert body["start"] == "2023-01-03"
+    assert body["bar_count"] == 4
+    assert body["segments"] == []
+
+
+def test_bars_and_chan_default_start_after_2023(chan_client):
+    # 首根 K 线晚于 2023-01-03 的股票，默认起点取首根 K 线
+    bars = chan_client.get("/api/stocks/600010/bars").json()
+    assert bars["start"] == "2024-01-01"
+    assert bars["rows"][0]["date"] == "2024-01-01"
+
+    chan = chan_client.get("/api/stocks/600010/chan").json()
+    assert chan["start"] == "2024-01-01"
+    assert chan["bar_count"] == 80
+
+
+def test_chan_empty_stock_v2_fields(client):
+    body = client.get("/api/stocks/600004/chan").json()
+    assert body["available"] is False
+    assert body["bar_count"] == 0
+    for key in ("fractals", "strokes", "zhongshu", "divergences", "signals"):
+        assert body[key] == [], key
+    assert body["summary"] is None
+    assert body["version"] == "v2"
 
 
 

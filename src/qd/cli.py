@@ -116,6 +116,52 @@ def sync_pools_range(
     typer.echo(json.dumps(result, ensure_ascii=False))
 
 
+@app.command("sync-limit-reason")
+def sync_limit_reason(
+    date: str = typer.Option("", help="交易日 YYYY-MM-DD，默认今天"),
+    start: str = typer.Option("", help="区间开始日期 YYYY-MM-DD"),
+    end: str = typer.Option("", help="区间结束日期 YYYY-MM-DD"),
+    force: bool = typer.Option(False, help="已有数据也重新拉取覆盖"),
+) -> None:
+    """同步同花顺涨停原因到 stock_limit_reason。"""
+    from qd.sync.reason_sync import sync_limit_reason as run
+
+    cfg, db = _db()
+    result = run(db, cfg, date=date or None, start=start or None, end=end or None, force=force)
+    typer.echo(json.dumps(result, ensure_ascii=False))
+
+
+@app.command("limit-reason-stats")
+def limit_reason_stats(
+    start: str = typer.Option("", help="开始日期 YYYY-MM-DD，默认不限"),
+    end: str = typer.Option("", help="结束日期 YYYY-MM-DD，默认不限"),
+) -> None:
+    """输出每日涨停原因覆盖与低置信度占比。"""
+    from qd.sync.reason_sync import reason_stats as run
+
+    cfg, db = _db()
+    result = run(db, start=start or None, end=end or None)
+    typer.echo(json.dumps(result, ensure_ascii=False))
+
+
+@app.command("backfill-limit-reason")
+def backfill_limit_reason(
+    start: str = typer.Option("2023-01-03", help="开始日期 YYYY-MM-DD"),
+    end: str = typer.Option("latest", help="结束日期，latest=最近已收盘交易日"),
+    force: bool = typer.Option(False, help="已有推断行也重新计算（不会覆盖 exact 行）"),
+) -> None:
+    """按行业+概念共现规则回填历史涨停原因（exact 日期自动跳过）。"""
+    from qd.features.reason_infer import backfill_reasons as run
+
+    cfg, db = _db()
+    if end == "latest":
+        from qd.sync.history_sync import default_history_range
+
+        _, end = default_history_range(db)
+    result = run(db, cfg, start, end, force=force)
+    typer.echo(json.dumps(result, ensure_ascii=False))
+
+
 @app.command("sync-daily")
 def sync_daily(
     date: str = typer.Option("", help="交易日 YYYY-MM-DD，默认最近已收盘交易日"),
@@ -133,6 +179,9 @@ def sync_daily(
 def build_features(
     start: str = typer.Option("2023-01-01", help="开始日期"),
     end: str = typer.Option("latest", help="结束日期"),
+    theme_v2: bool = typer.Option(
+        False, "--theme-v2/--no-theme-v2", help="同时重建 v2 题材强度与归属（默认关闭）"
+    ),
 ) -> None:
     """构建涨停/题材/锚定/情绪/阶段特征。"""
     from qd.sync.feature_build import build_features as run
@@ -142,8 +191,218 @@ def build_features(
         from qd.utils.calendar import now_cn
 
         end = now_cn().date().isoformat()
-    counts = run(db, cfg, start=start, end=end)
+    counts = run(db, cfg, start=start, end=end, theme_v2=theme_v2)
     typer.echo(json.dumps(counts, ensure_ascii=False))
+
+
+@app.command("refresh-theme-v2")
+def refresh_theme_v2(
+    start: str = typer.Option("2023-01-01", help="开始日期"),
+    end: str = typer.Option("latest", help="结束日期，latest=最新特征日"),
+    warmup_days: int = typer.Option(60, help="向前多读的交易日数（滚动分位/连续天数）"),
+) -> None:
+    """只重算 v2 题材归属与强度，不重跑个股特征。"""
+    from qd.features.theme_rebuild import rebuild_theme_v2 as run
+
+    cfg, db = _db()
+    if end == "latest":
+        latest = db.query("SELECT MAX(date) AS date FROM stock_daily_features")
+        end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            latest = db.query("SELECT MAX(date) AS date FROM market_daily")
+            end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            from qd.utils.calendar import now_cn
+
+            end = now_cn().date().isoformat()
+    result = run(db, cfg, start, end, warmup_days=warmup_days)
+    typer.echo(json.dumps(result, ensure_ascii=False))
+
+
+@app.command("refresh-mainline")
+def refresh_mainline(
+    start: str = typer.Option("2023-01-01", help="开始日期"),
+    end: str = typer.Option("latest", help="结束日期，latest=最新题材强度日"),
+    warmup_days: int = typer.Option(60, help="向前多读的交易日数（滚动分位）"),
+) -> None:
+    """只重算相对分位主线，并刷新 market_daily 的 reason_* 三列。"""
+    from qd.features.mainline import rebuild_mainline as run
+
+    cfg, db = _db()
+    if end == "latest":
+        latest = db.query("SELECT MAX(date) AS date FROM theme_strength_daily")
+        end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            latest = db.query("SELECT MAX(date) AS date FROM market_daily")
+            end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            from qd.utils.calendar import now_cn
+
+            end = now_cn().date().isoformat()
+    result = run(db, start, end, warmup_days=warmup_days)
+    typer.echo(json.dumps(result, ensure_ascii=False))
+
+
+@app.command("refresh-theme-roles")
+def refresh_theme_roles(
+    start: str = typer.Option("2023-01-01", help="开始日期"),
+    end: str = typer.Option("latest", help="结束日期，latest=最新特征日"),
+    warmup_days: int = typer.Option(10, help="向前多读的交易日数（5 日涨幅/周期起点）"),
+) -> None:
+    """只重算板块内角色与总龙/板块龙双轨，不重跑个股特征。"""
+    from qd.features.theme_roles import rebuild_theme_roles as run
+
+    cfg, db = _db()
+    if end == "latest":
+        latest = db.query("SELECT MAX(date) AS date FROM stock_daily_features")
+        end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            latest = db.query("SELECT MAX(date) AS date FROM theme_strength_daily")
+            end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            latest = db.query("SELECT MAX(date) AS date FROM market_daily")
+            end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            from qd.utils.calendar import now_cn
+
+            end = now_cn().date().isoformat()
+    result = run(db, start, end, warmup_days=warmup_days)
+    typer.echo(json.dumps(result, ensure_ascii=False, default=str))
+
+
+@app.command("refresh-catchup")
+def refresh_catchup(
+    start: str = typer.Option("2023-01-01", help="开始日期"),
+    end: str = typer.Option("latest", help="结束日期，latest=最新特征日"),
+    warmup_days: int = typer.Option(10, help="向前多读的交易日数（5 日涨幅/周期起点）"),
+) -> None:
+    """按断板节点重建补涨池与打分。"""
+    from qd.features.catchup_pool import rebuild_catchup_pool as run
+
+    cfg, db = _db()
+    if end == "latest":
+        latest = db.query("SELECT MAX(date) AS date FROM stock_daily_features")
+        end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            latest = db.query("SELECT MAX(date) AS date FROM theme_strength_daily")
+            end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            from qd.utils.calendar import now_cn
+
+            end = now_cn().date().isoformat()
+    result = run(db, start, end, warmup_days=warmup_days)
+    typer.echo(json.dumps(result, ensure_ascii=False, default=str))
+
+
+@app.command("refresh-dual-axis")
+def refresh_dual_axis(
+    start: str = typer.Option("2023-01-01", help="开始日期"),
+    end: str = typer.Option("latest", help="结束日期，latest=最新特征日"),
+) -> None:
+    """只重算资金认可 × 板块跟进双轴，并合入角色 metrics_json。"""
+    from qd.features.dual_axis import rebuild_dual_axis as run
+
+    cfg, db = _db()
+    if end == "latest":
+        latest = db.query("SELECT MAX(date) AS date FROM stock_daily_features")
+        end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            latest = db.query("SELECT MAX(date) AS date FROM theme_role_daily")
+            end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            from qd.utils.calendar import now_cn
+
+            end = now_cn().date().isoformat()
+    result = run(db, start, end)
+    typer.echo(json.dumps(result, ensure_ascii=False, default=str))
+
+
+@app.command("refresh-leader-lifecycle")
+def refresh_leader_lifecycle(
+    start: str = typer.Option("2023-01-01", help="开始日期"),
+    end: str = typer.Option("latest", help="结束日期，latest=最新特征日"),
+    warmup_days: int = typer.Option(40, help="向前多读的交易日数（异动/涨幅窗口）"),
+) -> None:
+    """只重算龙头生命周期状态机，不重跑个股特征。"""
+    from qd.features.leader_lifecycle import rebuild_leader_lifecycle as run
+
+    cfg, db = _db()
+    if end == "latest":
+        latest = db.query("SELECT MAX(date) AS date FROM stock_daily_features")
+        end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            latest = db.query("SELECT MAX(date) AS date FROM theme_role_daily")
+            end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            from qd.utils.calendar import now_cn
+
+            end = now_cn().date().isoformat()
+    result = run(db, start, end, warmup_days=warmup_days)
+    typer.echo(json.dumps(result, ensure_ascii=False, default=str))
+
+
+@app.command("sync-themes")
+def sync_themes(
+    limit: int = typer.Option(0, help="仅同步前 N 个板块成分（0=全部）"),
+    members_only: bool = typer.Option(False, help="仅同步成分，跳过板块列表"),
+) -> None:
+    """同步东财概念板块注册表与当前成分。"""
+    from qd.sync.theme_sync import sync_theme_members, sync_theme_registry
+
+    cfg, db = _db()
+    registry = 0 if members_only else sync_theme_registry(db, cfg)
+    members = sync_theme_members(db, cfg, limit=limit)
+    typer.echo(json.dumps({"registry": registry, "members": members}, ensure_ascii=False))
+
+
+@app.command("refresh-theme-cycle")
+def refresh_theme_cycle(
+    start: str = typer.Option("2023-01-01", help="开始日期"),
+    end: str = typer.Option("latest", help="结束日期，latest=最新交易日"),
+) -> None:
+    """只重算板块指数/RS/热度分位/六阶段，不重跑个股特征。"""
+    from qd.sync.theme_sync import refresh_theme_cycle as run
+
+    cfg, db = _db()
+    if end == "latest":
+        latest = db.query("SELECT MAX(date) AS date FROM market_daily")
+        end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+    n = run(db, cfg, start=start, end=end)
+    typer.echo(json.dumps({"theme_daily": n, "start": start, "end": end}, ensure_ascii=False))
+
+
+@app.command("sync-theme-index")
+def sync_theme_index(
+    start: str = typer.Option("2023-01-01", help="开始日期"),
+    end: str = typer.Option("latest", help="结束日期，latest=今天"),
+    max_boards: int = typer.Option(0, help="最多同步板块数，0=使用配置"),
+    only_active: bool = typer.Option(True, help="仅同步启用板块（默认，避免无意义请求）"),
+) -> None:
+    """同步概念板块指数日线到 theme_index_daily。"""
+    from qd.sync.theme_sync import sync_theme_index as run
+
+    cfg, db = _db()
+    result = run(
+        db, cfg, start=start, end=end, max_boards=max_boards, only_active=only_active
+    )
+    typer.echo(json.dumps(result, ensure_ascii=False))
+
+
+@app.command("build-theme-index")
+def build_theme_index(
+    start: str = typer.Option("2023-01-01", help="开始日期"),
+    end: str = typer.Option("latest", help="结束日期，latest=今天"),
+) -> None:
+    """用成分股等权收益回补缺失的板块指数。"""
+    from qd.sync.theme_index import fill_equal_weight_index
+
+    cfg, db = _db()
+    if end == "latest":
+        from qd.utils.calendar import now_cn
+
+        end = now_cn().date().isoformat()
+    n = fill_equal_weight_index(db, cfg, start, end)
+    typer.echo(json.dumps({"theme_index": n}, ensure_ascii=False))
 
 
 @app.command("daily")

@@ -29,12 +29,47 @@ _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
     "auction_decisions": {
         "fallback_json": "VARCHAR",
     },
+    "stock_limit_reason": {
+        "event_bonus": "INTEGER",
+    },
+    "theme_strength_daily": {
+        "zt_20cm": "INTEGER",
+    },
+    "theme_role_daily": {
+        "cycle_id": "VARCHAR",
+        "cycle_start_date": "VARCHAR",
+        "role_event": "VARCHAR",
+    },
+    "backtest_trades": {
+        "theme_tier": "VARCHAR",
+        "role": "VARCHAR",
+        "theme_confidence": "VARCHAR",
+    },
     "theme_daily": {
         "zt_1_ratio": "DOUBLE",
         "theme_days": "INTEGER",
         "theme_state": "VARCHAR",
         "breadth_score": "DOUBLE",
         "persistence_score": "DOUBLE",
+        "theme_code": "VARCHAR",
+        "theme_source": "VARCHAR",
+        "quality": "VARCHAR",
+        "cycle_stage": "VARCHAR",
+        "cycle_score": "DOUBLE",
+        "cycle_days": "INTEGER",
+        "heat_pct": "DOUBLE",
+        "rs_5d": "DOUBLE",
+        "rs_10d": "DOUBLE",
+        "rs_20d": "DOUBLE",
+        "leader_state": "VARCHAR",
+        "catch_up_count": "INTEGER",
+        "theme_amount": "DOUBLE",
+        "breadth_up": "INTEGER",
+        "breadth_down": "INTEGER",
+        "index_close": "DOUBLE",
+        "index_pct": "DOUBLE",
+        "confidence": "DOUBLE",
+        "evidence_json": "VARCHAR",
     },
     "market_daily": {
         "theme_regime": "VARCHAR",
@@ -42,6 +77,12 @@ _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
         "mainline_state": "VARCHAR",
         "first_board_ratio": "DOUBLE",
         "rotation_flag": "BOOLEAN",
+        "concept_regime": "VARCHAR",
+        "concept_mainline_theme": "VARCHAR",
+        "concept_rotation_flag": "BOOLEAN",
+        "reason_mainline_theme": "VARCHAR",
+        "reason_regime": "VARCHAR",
+        "reason_confidence": "VARCHAR",
     },
     "stock_daily_features": {
         "official_seal_amount": "DOUBLE",
@@ -49,11 +90,16 @@ _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
         "official_boards": "INTEGER",
         "official_broken_times": "INTEGER",
         "pool_quality": "VARCHAR",
+        "theme_primary": "VARCHAR",
     },
     "zb_pool": {"quality": "VARCHAR"},
     "dt_pool": {"quality": "VARCHAR"},
     "prev_zt_pool": {"quality": "VARCHAR"},
     "strong_pool": {"quality": "VARCHAR"},
+    "intraday_theme": {
+        "intraday_estimate": "BOOLEAN",
+        "confidence": "VARCHAR",
+    },
 }
 
 

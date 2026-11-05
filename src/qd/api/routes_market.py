@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
+from datetime import date as date_type, timedelta
 
 import pandas as pd
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 
 from qd.api.deps import get_database, resolve_date
 from qd.api.serializers import loads, records, row_dict
@@ -14,6 +15,13 @@ from qd.store.repository import Repository
 from qd.utils.symbols import board_of, normalize_code
 
 router = APIRouter(prefix="/api", tags=["market"])
+
+INDEX_NAMES = {
+    "sh000001": "上证指数",
+    "sz399001": "深证成指",
+    "sz399006": "创业板指",
+    "sh000688": "科创50",
+}
 
 CYCLE_FIELDS = [
     "zt_count", "dt_count", "broken_count", "seal_rate", "broken_rate",
@@ -40,6 +48,23 @@ def market_cycle(date: str | None = Query(default=None)) -> dict:
         return {"date": target, "available": False, "stage": "混沌"}
     market = row_dict(df.iloc[0])
     regime = _regime_row(db, target)
+    indices = db.query(
+        "SELECT code, close, preclose, pct_chg, amount FROM index_bars "
+        "WHERE date = (SELECT max(date) FROM index_bars WHERE date <= ?) "
+        "AND code IN ('sh000001', 'sz399001', 'sz399006', 'sh000688') "
+        "ORDER BY CASE code WHEN 'sh000001' THEN 0 WHEN 'sz399001' THEN 1 "
+        "WHEN 'sz399006' THEN 2 ELSE 3 END",
+        (target,),
+    )
+    index_rows = []
+    for _, row in indices.iterrows():
+        index_rows.append({
+            "code": str(row.get("code") or ""),
+            "name": INDEX_NAMES.get(str(row.get("code") or ""), ""),
+            "close": row.get("close"),
+            "pct_chg": row.get("pct_chg"),
+            "amount": row.get("amount"),
+        })
     return {
         "date": target,
         "available": True,
@@ -50,6 +75,7 @@ def market_cycle(date: str | None = Query(default=None)) -> dict:
         "heat": market.get("heat"),
         "confidence": market.get("confidence"),
         "position_suggestion": market.get("position_suggestion"),
+        "indices": index_rows,
         "metrics": {key: market.get(key) for key in CYCLE_FIELDS},
         "anchor": {
             "code": market.get("anchor_code"),
@@ -146,6 +172,737 @@ def themes(date: str | None = Query(default=None)) -> dict:
     return {"date": target, "themes": rows}
 
 
+# ---------------------------------------------------------------------------
+# 板块研究：六阶段周期 / 历史序列 / 轮动矩阵 / 龙头与补涨
+# ---------------------------------------------------------------------------
+# 阶段优先级：高潮 > 发酵 > 启动 > 分歧 > 退潮 > 冰点；数据不足仅在显式过滤时返回
+_STAGE_PRIORITY = {"高潮": 0, "发酵": 1, "启动": 2, "分歧": 3, "退潮": 4, "冰点": 5, "数据不足": 6}
+_ACTIVE_STAGES = ("发酵", "高潮", "分歧")
+_INSUFFICIENT = "数据不足"
+
+
+def _active_concept_codes(db) -> set[str]:
+    """启用的概念板块代码；注册表缺失/为空时返回空集（表示不过滤）。"""
+    try:
+        rows = db.query("SELECT theme_code FROM theme_registry WHERE is_active = TRUE")
+    except Exception:  # noqa: BLE001 - 注册表缺失时退回不过滤
+        return set()
+    if rows is None or rows.empty:
+        return set()
+    return {str(code).strip() for code in rows["theme_code"].tolist() if str(code).strip()}
+
+
+@router.get("/themes/cycle")
+def theme_cycle(
+    date: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    stage: str | None = Query(default=None),
+) -> dict:
+    """活跃概念板块的六阶段周期列表。"""
+    db = get_database()
+    target = resolve_date(db, date)
+    if not target:
+        return {
+            "date": "", "available": False, "themes": [], "stage_counts": {},
+            "concept_regime": None, "concept_mainline_theme": None,
+            "concept_rotation_flag": False,
+        }
+
+    market = db.query(
+        "SELECT concept_regime, concept_mainline_theme, concept_rotation_flag "
+        "FROM market_daily WHERE date = ?",
+        (target,),
+    )
+    market_row = {} if market.empty else row_dict(market.iloc[0])
+
+    def _empty() -> dict:
+        return {
+            "date": target,
+            "available": False,
+            "concept_regime": market_row.get("concept_regime"),
+            "concept_mainline_theme": market_row.get("concept_mainline_theme"),
+            "concept_rotation_flag": _flag(market_row.get("concept_rotation_flag")),
+            "stage_counts": {},
+            "themes": [],
+        }
+
+    df = db.query(
+        "SELECT * FROM theme_daily WHERE date = ? AND theme_source = 'concept' "
+        "ORDER BY heat DESC",
+        (target,),
+    )
+    if df.empty:
+        return _empty()
+    active_codes = _active_concept_codes(db)
+    if active_codes:
+        df = df[df["theme_code"].fillna("").astype(str).isin(active_codes)].reset_index(drop=True)
+    if df.empty:
+        return _empty()
+
+    wanted_stage = str(stage or "").strip()
+    items: list[dict] = []
+    for _, r in df.iterrows():
+        theme = str(r["theme"] or "")
+        if not theme:
+            continue
+        zt_count = _int(r["zt_count"])
+        heat_pct = _num(r["heat_pct"])
+        cycle_stage = str(r["cycle_stage"] or _INSUFFICIENT)
+        # 只保留可研究/可交易的活跃板块；数据不足仅允许显式查询时返回
+        is_active = bool(
+            zt_count >= 2
+            or (heat_pct is not None and heat_pct >= 0.6)
+            or cycle_stage in _ACTIVE_STAGES
+        )
+        if not is_active:
+            continue
+        if cycle_stage == _INSUFFICIENT and wanted_stage != _INSUFFICIENT:
+            continue
+        code = str(r["theme_code"] or "")
+        leader_code = normalize_code(r["leader_code"]) if r["leader_code"] else ""
+        items.append({
+            "theme": theme,
+            "theme_code": code,
+            "label": _theme_label(theme),
+            "cycle_stage": cycle_stage,
+            "raw_cycle_stage": str(r["raw_cycle_stage"] or cycle_stage)
+            if "raw_cycle_stage" in r.index else cycle_stage,
+            "cycle_score": _num(r["cycle_score"]),
+            "cycle_days": _int(r["cycle_days"]),
+            "confidence": _num(r["confidence"]),
+            "heat": _num(r["heat"]),
+            "heat_pct": heat_pct,
+            "zt_count": zt_count,
+            "max_board": _int(r["max_board"]),
+            "zt_1_ratio": _num(r["zt_1_ratio"]),
+            "theme_days": _int(r["theme_days"]),
+            "theme_state": str(r["theme_state"] or ""),
+            "leader_code": leader_code,
+            "leader_boards": _int(r["leader_boards"]),
+            "leader_state": str(r["leader_state"] or ""),
+            "assist_count": _int(r["assist_count"]),
+            "catch_up_count": _int(r["catch_up_count"]),
+            "rs_5d": _num(r["rs_5d"]),
+            "rs_10d": _num(r["rs_10d"]),
+            "rs_20d": _num(r["rs_20d"]),
+            "index_pct": _num(r["index_pct"]),
+            "breadth_up": _int(r["breadth_up"]),
+            "breadth_down": _int(r["breadth_down"]),
+            "theme_amount": _num(r["theme_amount"]),
+            "evidence": loads(r["evidence_json"], {}),
+        })
+
+    stage_counts: dict[str, int] = {}
+    for item in items:
+        name = item["cycle_stage"]
+        stage_counts[name] = stage_counts.get(name, 0) + 1
+
+    if wanted_stage:
+        items = [item for item in items if item["cycle_stage"] == wanted_stage]
+
+    items.sort(
+        key=lambda item: (
+            _STAGE_PRIORITY.get(item["cycle_stage"], 9),
+            -(item["cycle_score"] or 0.0),
+            -(item["heat"] or 0.0),
+        )
+    )
+    items = items[:limit]
+
+    # 只补充最终返回板块的龙头名称/涨幅，避免整表扫描
+    leader_codes = {
+        item["leader_code"].zfill(6) for item in items if item["leader_code"]
+    }
+    leader_map: dict[str, dict] = {}
+    if leader_codes:
+        ph = ",".join("?" for _ in leader_codes)
+        details = db.query(
+            f"SELECT code, name, pct_chg FROM stock_daily_features "
+            f"WHERE date = ? AND code IN ({ph})",
+            (target, *sorted(leader_codes)),
+        )
+        if not details.empty:
+            leader_map = {
+                str(r["code"]).zfill(6): {
+                    "name": str(r["name"] or ""),
+                    "pct_chg": _num(r["pct_chg"]),
+                }
+                for _, r in details.iterrows()
+            }
+    for item in items:
+        detail = leader_map.get(item["leader_code"].zfill(6), {})
+        item["leader_name"] = detail.get("name", "")
+        item["leader_pct_chg"] = detail.get("pct_chg")
+
+    return {
+        "date": target,
+        "available": bool(items),
+        "concept_regime": market_row.get("concept_regime"),
+        "concept_mainline_theme": market_row.get("concept_mainline_theme"),
+        "concept_rotation_flag": _flag(market_row.get("concept_rotation_flag")),
+        "stage_counts": stage_counts,
+        "themes": items,
+    }
+
+
+@router.get("/themes/rotation")
+def theme_rotation(
+    date: str | None = Query(default=None),
+    window: int = Query(default=20, ge=5, le=60),
+    limit: int = Query(default=20, ge=5, le=40),
+) -> dict:
+    """Top 板块 × 最近 N 个交易日的阶段/热度/涨停矩阵。"""
+    db = get_database()
+    target = resolve_date(db, date)
+    if not target:
+        return {
+            "date": "", "available": False, "window": window,
+            "dates": [], "themes": [], "cells": [],
+        }
+
+    recent = db.query(
+        "SELECT DISTINCT date FROM market_daily WHERE date <= ? "
+        "ORDER BY date DESC LIMIT ?",
+        (target, window),
+    )
+    dates = sorted(str(v)[:10] for v in recent["date"].tolist()) if not recent.empty else []
+    if not dates:
+        return {
+            "date": target, "available": False, "window": window,
+            "dates": [], "themes": [], "cells": [],
+        }
+
+    ph = ",".join("?" for _ in dates)
+    df = db.query(
+        f"SELECT date, theme, theme_code, cycle_stage, cycle_score, cycle_days, "
+        f"heat, heat_pct, zt_count, max_board FROM theme_daily "
+        f"WHERE theme_source = 'concept' AND date IN ({ph}) "
+        f"ORDER BY date",
+        tuple(dates),
+    )
+    if df.empty:
+        return {
+            "date": target, "available": False, "window": window,
+            "dates": dates, "themes": [], "cells": [],
+        }
+    active_codes = _active_concept_codes(db)
+    if active_codes:
+        df = df[df["theme_code"].fillna("").astype(str).isin(active_codes)].reset_index(drop=True)
+    if df.empty:
+        return {
+            "date": target, "available": False, "window": window,
+            "dates": dates, "themes": [], "cells": [],
+        }
+
+    groups: dict[str, dict] = {}
+    for _, r in df.iterrows():
+        theme = str(r["theme"] or "")
+        if not theme:
+            continue
+        code = str(r["theme_code"] or "")
+        key = code or theme
+        group = groups.get(key)
+        if group is None:
+            group = {
+                "theme": theme,
+                "theme_code": code,
+                "zt_sum": 0,
+                "max_heat": 0.0,
+                "current": None,
+            }
+            groups[key] = group
+        group["zt_sum"] += _int(r["zt_count"])
+        group["max_heat"] = max(group["max_heat"], _num(r["heat"]) or 0.0)
+        # df 已按日期升序，最后写入的即最新一日
+        group["current"] = r
+        group["label"] = _theme_label(theme)
+
+    ranked = sorted(
+        groups.items(),
+        key=lambda pair: (
+            0 if str(pair[1]["current"]["cycle_stage"] or "") in (
+                "高潮", "发酵", "启动", "分歧"
+            ) else 1,
+            -(pair[1]["zt_sum"] + pair[1]["max_heat"]),
+            -pair[1]["max_heat"],
+        ),
+    )[:limit]
+    selected_keys = {key for key, _ in ranked}
+    order = {key: index for index, (key, _) in enumerate(ranked)}
+
+    themes = []
+    for key, group in ranked:
+        current = group["current"]
+        themes.append({
+            "theme": group["theme"],
+            "theme_code": group["theme_code"],
+            "label": group["label"],
+            "current_stage": str(current["cycle_stage"] or _INSUFFICIENT),
+            "current_heat": _num(current["heat"]),
+            "current_zt": _int(current["zt_count"]),
+            "stage_days": _int(current["cycle_days"]),
+        })
+
+    cells = []
+    for _, r in df.iterrows():
+        theme = str(r["theme"] or "")
+        code = str(r["theme_code"] or "")
+        key = code or theme
+        if key not in selected_keys:
+            continue
+        cells.append({
+            "date": str(r["date"])[:10],
+            "theme": theme,
+            "theme_code": code,
+            "cycle_stage": str(r["cycle_stage"] or _INSUFFICIENT),
+            "heat": _num(r["heat"]),
+            "heat_pct": _num(r["heat_pct"]),
+            "zt_count": _int(r["zt_count"]),
+            "max_board": _int(r["max_board"]),
+        })
+    cells.sort(key=lambda item: (item["date"], order.get(item["theme_code"] or item["theme"], 0)))
+
+    return {
+        "date": target,
+        "available": bool(themes),
+        "window": window,
+        "dates": dates,
+        "themes": themes,
+        "cells": cells,
+    }
+
+
+@router.get("/themes/ladder")
+def theme_ladder(
+    date: str | None = Query(default=None),
+    theme: str | None = Query(default=None),
+    recent_days: int = Query(default=5, ge=2, le=20),
+) -> dict:
+    """强势题材梯队：左侧题材分类，右侧涨停个股梯队。"""
+    db = get_database()
+    target = resolve_date(db, date)
+    if not target:
+        return {
+            "date": "", "available": False, "total_zt": 0, "active_themes": 0,
+            "themes": [], "stocks": [], "selected_theme": theme or "全部",
+        }
+    items, active = _theme_rows(db, target, recent_days)
+    stocks = _theme_stocks(db, target, active, theme)
+    return {
+        "date": target,
+        "available": bool(items),
+        "total_zt": sum(int(x["zt_count"]) for x in items if x["is_active"]),
+        "active_themes": sum(1 for x in items if x["is_active"]),
+        "themes": [item for item in items if item["is_active"]],
+        "stocks": stocks,
+        "selected_theme": theme or "全部",
+    }
+
+
+def _safe_day(value: str | None) -> date_type | None:
+    text = str(value or "").strip()[:10]
+    if not text:
+        return None
+    try:
+        return date_type.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _clamp_calendar(db, start: str, end: str) -> tuple[str, str]:
+    """用交易日历把区间夹到实际覆盖范围，日历为空时原样返回。"""
+    try:
+        cal = db.query("SELECT MIN(date) AS first, MAX(date) AS last FROM trade_calendar")
+    except Exception:  # noqa: BLE001 - 表缺失时不做夹取
+        return start, end
+    if cal.empty:
+        return start, end
+    first = str(cal.iloc[0]["first"] or "")[:10]
+    last = str(cal.iloc[0]["last"] or "")[:10]
+    if first and start < first:
+        start = first
+    if last and end > last:
+        end = last
+    return start, end
+
+
+def _resolve_concept_theme(db, theme: str) -> tuple[str, str] | None:
+    """把板块名称或代码解析为 (名称, 代码)；未知板块返回 None。"""
+    text = str(theme or "").strip()
+    if not text:
+        return None
+    df = db.query(
+        "SELECT theme, theme_code FROM theme_daily "
+        "WHERE theme = ? OR theme_code = ? "
+        "ORDER BY (theme_source = 'concept') DESC, date DESC LIMIT 1",
+        (text, text),
+    )
+    if not df.empty:
+        row = df.iloc[0]
+        return _clean_theme_name(row["theme"] or text), str(row["theme_code"] or "")
+    try:
+        registry = db.query(
+            "SELECT theme_name, theme_code FROM theme_registry "
+            "WHERE theme_name = ? OR theme_code = ? LIMIT 1",
+            (text, text),
+        )
+    except Exception:  # noqa: BLE001 - 注册表缺失时继续用 membership 兜底
+        registry = pd.DataFrame()
+    if not registry.empty:
+        row = registry.iloc[0]
+        return str(row["theme_name"] or text), str(row["theme_code"] or "")
+    try:
+        membership = db.query(
+            "SELECT theme_name, theme_code FROM stock_theme_membership "
+            "WHERE theme_name = ? OR theme_code = ? LIMIT 1",
+            (text, text),
+        )
+    except Exception:  # noqa: BLE001 - 表缺失时视为未知板块
+        membership = pd.DataFrame()
+    if not membership.empty:
+        row = membership.iloc[0]
+        return str(row["theme_name"] or text), str(row["theme_code"] or "")
+    return None
+
+
+@router.get("/themes/{theme}/history")
+def theme_history(
+    theme: str,
+    start: str | None = Query(default=None),
+    end: str | None = Query(default=None),
+    limit: int = Query(default=120, ge=1, le=500),
+) -> dict:
+    """单个概念板块的阶段/热度/指数/涨停序列。"""
+    db = get_database()
+    resolved = _resolve_concept_theme(db, theme)
+    if resolved is None:
+        raise HTTPException(status_code=404, detail=f"未知板块 {theme}")
+    name, code = resolved
+
+    target = resolve_date(db, None)
+    end_day = _safe_day(end) if end else (_safe_day(target) or None)
+    if end and end_day is None:
+        raise HTTPException(status_code=400, detail="end 日期格式应为 YYYY-MM-DD")
+    if end_day is None:
+        return {
+            "theme": name, "theme_code": code, "available": False,
+            "start": "", "end": "", "rows": [], "market_index": [],
+        }
+    start_day = _safe_day(start) if start else None
+    if start and start_day is None:
+        raise HTTPException(status_code=400, detail="start 日期格式应为 YYYY-MM-DD")
+    if start_day is None:
+        start_day = end_day - timedelta(days=180)
+
+    start_text, end_text = _clamp_calendar(db, start_day.isoformat(), end_day.isoformat())
+    if start_text > end_text:
+        return {
+            "theme": name, "theme_code": code, "available": False,
+            "start": start_text, "end": end_text, "rows": [], "market_index": [],
+        }
+
+    if code:
+        df = db.query(
+            "SELECT * FROM theme_daily WHERE (theme = ? OR theme_code = ?) "
+            "AND theme_source = 'concept' AND date BETWEEN ? AND ? "
+            "ORDER BY date DESC LIMIT ?",
+            (name, code, start_text, end_text, limit),
+        )
+    else:
+        df = db.query(
+            "SELECT * FROM theme_daily WHERE theme = ? "
+            "AND theme_source = 'concept' AND date BETWEEN ? AND ? "
+            "ORDER BY date DESC LIMIT ?",
+            (name, start_text, end_text, limit),
+        )
+
+    if df.empty:
+        rows: list[dict] = []
+    else:
+        df = df.sort_values("date", kind="stable")
+        rows = [
+            {
+                "date": str(r["date"])[:10],
+                "cycle_stage": str(r["cycle_stage"] or _INSUFFICIENT),
+                "cycle_score": _num(r["cycle_score"]),
+                "cycle_days": _int(r["cycle_days"]),
+                "heat": _num(r["heat"]),
+                "heat_pct": _num(r["heat_pct"]),
+                "zt_count": _int(r["zt_count"]),
+                "max_board": _int(r["max_board"]),
+                "leader_code": normalize_code(r["leader_code"]) if r["leader_code"] else "",
+                "leader_boards": _int(r["leader_boards"]),
+                "rs_5d": _num(r["rs_5d"]),
+                "rs_10d": _num(r["rs_10d"]),
+                "rs_20d": _num(r["rs_20d"]),
+                "index_close": _num(r["index_close"]),
+                "index_pct": _num(r["index_pct"]),
+                "theme_state": str(r["theme_state"] or ""),
+            }
+            for _, r in df.iterrows()
+        ]
+        name = str(df.iloc[-1]["theme"] or name)
+        code = str(df.iloc[-1]["theme_code"] or code)
+
+    index_df = db.query(
+        "SELECT date, close FROM index_bars WHERE code = 'sh000001' "
+        "AND date BETWEEN ? AND ? ORDER BY date",
+        (start_text, end_text),
+    )
+    market_index = [
+        {"date": str(r["date"])[:10], "close": _num(r["close"])}
+        for _, r in index_df.iterrows()
+    ]
+
+    return {
+        "theme": name,
+        "theme_code": code,
+        "available": bool(rows),
+        "start": start_text,
+        "end": end_text,
+        "rows": rows,
+        "market_index": market_index,
+    }
+
+
+def _theme_member_codes(db, name: str, code: str) -> list[str]:
+    """优先取 membership 成员；无成员时返回空，由个股特征兜底。"""
+    try:
+        if code:
+            mem = db.query(
+                "SELECT DISTINCT code FROM stock_theme_membership "
+                "WHERE theme_code = ? OR theme_name = ?",
+                (code, name),
+            )
+        else:
+            mem = db.query(
+                "SELECT DISTINCT code FROM stock_theme_membership WHERE theme_name = ?",
+                (name,),
+            )
+    except Exception:  # noqa: BLE001 - 表缺失时走个股特征兜底
+        return []
+    if mem.empty:
+        return []
+    codes = [str(v).strip() for v in mem["code"].tolist()]
+    return sorted({c.zfill(6) if c.isdigit() else c for c in codes if c})
+
+
+def _ret5_map(db, codes: list[str], target: str) -> dict[str, float | None]:
+    """按最近 6 个交易日收盘价计算近 5 日涨幅（小数）。"""
+    if not codes:
+        return {}
+    ph = ",".join("?" for _ in codes)
+    df = db.query(
+        f"SELECT code, date, close FROM stock_daily_features "
+        f"WHERE code IN ({ph}) AND date <= ? ORDER BY code, date DESC",
+        (*codes, target),
+    )
+    if df.empty:
+        return {}
+    out: dict[str, float | None] = {}
+    for code, group in df.groupby("code", sort=False):
+        closes = []
+        for value in group["close"].tolist():
+            number = _num(value)
+            if number is not None and number > 0:
+                closes.append(number)
+            if len(closes) >= 6:
+                break
+        if len(closes) < 2:
+            out[str(code)] = None
+        else:
+            out[str(code)] = closes[0] / closes[-1] - 1.0
+    return out
+
+
+def _chan_summary(db, code: str, target: str) -> dict | None:
+    """个股基础缠论摘要；异常或数据不足时返回 None，不影响主接口。"""
+    try:
+        from qd.chan import analyze_chan
+
+        bars = db.query(
+            "SELECT date, open, high, low, close FROM daily_bars "
+            "WHERE code = ? AND date >= '2023-01-01' AND date <= ? ORDER BY date",
+            (code, target),
+        )
+        if bars.empty:
+            return None
+        analysis = analyze_chan(bars)
+    except Exception:  # noqa: BLE001 - 缠论失败只降级为空
+        return None
+    summary = analysis.get("summary") if isinstance(analysis, dict) else None
+    if not isinstance(summary, dict):
+        return None
+    return {
+        "bias": summary.get("bias"),
+        "label": summary.get("label"),
+        "confidence": summary.get("confidence"),
+        "reasons": summary.get("reasons") or [],
+    }
+
+
+@router.get("/themes/{theme}/stocks")
+def theme_stocks(
+    theme: str,
+    date: str | None = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=100),
+    with_chan: bool = Query(default=False),
+) -> dict:
+    """板块内龙头、连板梯队与低位补涨候选。"""
+    db = get_database()
+    target = resolve_date(db, date)
+    resolved = _resolve_concept_theme(db, theme)
+    if resolved is None:
+        raise HTTPException(status_code=404, detail=f"未知板块 {theme}")
+    name, code = resolved
+    empty = {
+        "date": target or "",
+        "theme": name,
+        "theme_code": code,
+        "available": False,
+        "leader": None,
+        "ladder": [],
+        "catch_up": [],
+    }
+    if not target:
+        return empty
+
+    codes = _theme_member_codes(db, name, code)
+    columns = (
+        "code, name, close, pct_chg, boards, amount, is_zt, is_one_word, is_st, "
+        "theme, industry, theme_primary"
+    )
+    if codes:
+        ph = ",".join("?" for _ in codes)
+        features = db.query(
+            f"SELECT {columns} FROM stock_daily_features "
+            f"WHERE date = ? AND code IN ({ph}) ORDER BY boards DESC, amount DESC",
+            (target, *codes),
+        )
+    else:
+        features = db.query(
+            f"SELECT {columns} FROM stock_daily_features "
+            f"WHERE date = ? AND (theme_primary = ? OR theme = ?) "
+            f"ORDER BY boards DESC, amount DESC",
+            (target, name, name),
+        )
+    if features.empty:
+        return empty
+
+    rows: list[dict] = []
+    for _, r in features.iterrows():
+        stock_code = str(r["code"]).zfill(6)
+        rows.append({
+            "code": stock_code,
+            "name": str(r["name"] or ""),
+            "close": _num(r["close"]),
+            "pct_chg": _num(r["pct_chg"]),
+            "boards": _int(r["boards"]),
+            "amount": _num(r["amount"]),
+            "is_zt": _flag(r["is_zt"]),
+            "is_one_word": _flag(r["is_one_word"]),
+            "is_st": _flag(r["is_st"]),
+            "theme": str(r["theme"] or ""),
+            "industry": str(r["industry"] or ""),
+            "theme_primary": str(r["theme_primary"] or ""),
+            "is_20cm": stock_code[:3] in _20CM_PREFIXES,
+        })
+    by_code = {row["code"]: row for row in rows}
+
+    # 龙头：优先 theme_daily 记录的龙头，其次第一只涨停（板数/成交额排序）
+    theme_row = db.query(
+        "SELECT leader_code, leader_boards, leader_state FROM theme_daily "
+        "WHERE date = ? AND theme_source = 'concept' AND (theme = ? OR theme_code = ?) "
+        "ORDER BY heat DESC LIMIT 1",
+        (target, name, code),
+    )
+    leader_code = ""
+    if not theme_row.empty and theme_row.iloc[0]["leader_code"]:
+        leader_code = normalize_code(theme_row.iloc[0]["leader_code"])
+    if leader_code and leader_code not in by_code:
+        leader_code = ""
+    if not leader_code:
+        zt_rows = [row for row in rows if row["is_zt"]]
+        if zt_rows:
+            leader_code = zt_rows[0]["code"]
+
+    ladder = [
+        {
+            "code": row["code"],
+            "name": row["name"],
+            "boards": row["boards"],
+            "pct_chg": row["pct_chg"],
+            "amount": row["amount"],
+            "is_20cm": row["is_20cm"],
+        }
+        for row in sorted(
+            (row for row in rows if row["is_zt"]),
+            key=lambda row: (-row["boards"], -(row["amount"] or 0.0)),
+        )[:30]
+    ]
+
+    candidates = [
+        row for row in rows
+        if row["boards"] <= 2
+        and (row["pct_chg"] or 0.0) >= 3
+        and row["code"] != leader_code
+        and not row["is_st"]
+        and not row["is_one_word"]
+    ]
+    ret5 = _ret5_map(
+        db,
+        sorted({row["code"] for row in candidates} | ({leader_code} if leader_code else set())),
+        target,
+    )
+    leader_ret5 = ret5.get(leader_code) if leader_code else None
+    catch_up: list[dict] = []
+    for row in candidates:
+        stock_ret5 = ret5.get(row["code"])
+        gap = None
+        if leader_ret5 is not None and stock_ret5 is not None:
+            gap = leader_ret5 - stock_ret5
+        catch_up.append({
+            "code": row["code"],
+            "name": row["name"],
+            "boards": row["boards"],
+            "pct_chg": row["pct_chg"],
+            "gap": gap,
+            "ret5": stock_ret5,
+            "is_20cm": row["is_20cm"],
+            "chan_summary": None,
+        })
+    catch_up.sort(key=lambda item: (item["gap"] is None, -(item["gap"] or 0.0)))
+    catch_up = catch_up[:limit]
+
+    leader = None
+    if leader_code:
+        base = by_code.get(leader_code, {})
+        leader = {
+            "code": leader_code,
+            "name": base.get("name", ""),
+            "boards": base.get("boards", 0),
+            "pct_chg": base.get("pct_chg"),
+            "amount": base.get("amount"),
+            "chan_summary": None,
+        }
+
+    if with_chan:
+        if leader is not None:
+            leader["chan_summary"] = _chan_summary(db, leader["code"], target)
+        for item in catch_up[:2]:
+            item["chan_summary"] = _chan_summary(db, item["code"], target)
+
+    return {
+        "date": target,
+        "theme": name,
+        "theme_code": code,
+        "available": True,
+        "leader": leader,
+        "ladder": ladder,
+        "catch_up": catch_up,
+    }
+
+
 # 行业名去掉证监会代码前缀，并压成短线看得懂的题材名
 _THEME_LABELS = {
     "互联网和相关服务": "互联网服务",
@@ -173,8 +930,15 @@ _20CM_PREFIXES = ("300", "301", "688", "689")
 _20CM_CY_PREFIXES = ("300", "301")
 
 
+def _clean_theme_name(value) -> str:
+    """概念题材使用“名称#板块代码”命名空间，展示/成员查询时去掉代码后缀。"""
+    text = str(value or "").strip()
+    return text.split("#", 1)[0] if "#" in text else text
+
+
 def _theme_label(value) -> str:
-    text = re.sub(r"^[A-Z]\d{2}", "", str(value or "").strip())
+    text = _clean_theme_name(value)
+    text = re.sub(r"^[A-Z]\d{2}", "", text)
     text = _THEME_LABELS.get(text, text)
     return text or "未分类"
 
@@ -339,33 +1103,6 @@ def _theme_stocks(db, target: str, active: set[str], theme: str | None = None) -
             "is_cy20": code[:3] in _20CM_CY_PREFIXES,
         })
     return rows
-
-
-@router.get("/themes/ladder")
-def theme_ladder(
-    date: str | None = Query(default=None),
-    theme: str | None = Query(default=None),
-    recent_days: int = Query(default=5, ge=2, le=20),
-) -> dict:
-    """强势题材梯队：左侧题材分类，右侧涨停个股梯队。"""
-    db = get_database()
-    target = resolve_date(db, date)
-    if not target:
-        return {
-            "date": "", "available": False, "total_zt": 0, "active_themes": 0,
-            "themes": [], "stocks": [], "selected_theme": theme or "全部",
-        }
-    items, active = _theme_rows(db, target, recent_days)
-    stocks = _theme_stocks(db, target, active, theme)
-    return {
-        "date": target,
-        "available": bool(items),
-        "total_zt": sum(int(x["zt_count"]) for x in items if x["is_active"]),
-        "active_themes": sum(1 for x in items if x["is_active"]),
-        "themes": [item for item in items if item["is_active"]],
-        "stocks": stocks,
-        "selected_theme": theme or "全部",
-    }
 
 
 @router.get("/anchors")

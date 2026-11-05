@@ -102,7 +102,19 @@ def strong_pool(date: str) -> pd.DataFrame:
 
 
 def index_daily(symbol: str = "sh000001") -> pd.DataFrame:
-    df = _ak().stock_zh_index_daily(symbol=symbol)
+    """指数日线：东财优先（收盘后当日即可取到），新浪兜底。
+
+    新浪 ``stock_zh_index_daily`` 在收盘后仍可能停留在前一日，
+    导致收盘同步写入 0 行并留下永久缺口。
+    """
+    df = pd.DataFrame()
+    try:
+        df = _ak().stock_zh_index_daily_em(symbol=symbol)
+    except Exception as exc:  # noqa: BLE001 - 东财失败时回退新浪
+        log.warning("东财指数日线拉取失败 %s: %s", symbol, exc)
+        df = pd.DataFrame()
+    if df is None or df.empty:
+        df = _ak().stock_zh_index_daily(symbol=symbol)
     if df is None or df.empty:
         return pd.DataFrame()
     df = df.rename(columns={"date": "date"})
@@ -112,6 +124,7 @@ def index_daily(symbol: str = "sh000001") -> pd.DataFrame:
             df[col] = df[col].map(to_float)
     if "amount" not in df.columns:
         df["amount"] = 0.0
+    df = df.copy()
     df["preclose"] = df["close"].shift(1).fillna(df["open"])
     df["pct_chg"] = (df["close"] / df["preclose"] - 1) * 100
     return df[["code", "date", "open", "high", "low", "close", "preclose", "amount", "pct_chg"]]

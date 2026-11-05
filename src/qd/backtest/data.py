@@ -7,11 +7,157 @@ from typing import Any
 
 import pandas as pd
 
+from qd.features.theme_view import attach_primary_theme, strength_view
 from qd.store.db import Database
 from qd.strategies.base import StrategyContext
 
 
 _EMPTY = pd.DataFrame()
+
+_LEGACY_THEMES_SQL = (
+    "SELECT * FROM theme_daily WHERE date BETWEEN ? AND ? "
+    "AND COALESCE(theme_source, '') <> 'concept' ORDER BY date"
+)
+
+
+def _text(value: Any) -> str:
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return str(value).strip()
+
+
+def _normalize_keys(frame: pd.DataFrame) -> pd.DataFrame:
+    out = frame.copy()
+    if "date" in out.columns:
+        out["date"] = _text_series(out["date"]).str[:10]
+    if "code" in out.columns:
+        out["code"] = _text_series(out["code"])
+    return out
+
+
+def _text_series(values: pd.Series) -> pd.Series:
+    """向量化清洗文本列（等价于逐元素 ``_text``，但避免百万次 Python 调用）。"""
+    return values.fillna("").astype(str).str.strip().replace({"nan": "", "None": ""})
+
+
+def _fill(out: pd.DataFrame, column: str, incoming: pd.Series) -> pd.Series:
+    """用 v2 值覆盖 features 已有值；v2 为空时保留原值。"""
+    new = _text_series(incoming)
+    current = _text_series(out[column]) if column in out.columns else pd.Series("", index=out.index)
+    return new.where(new.ne(""), current)
+
+
+def _apply_reason_theme(features: pd.DataFrame, reasons: pd.DataFrame) -> pd.DataFrame:
+    """用当日唯一主因覆盖 features 的 theme；尚未进入 membership 的涨停股也能对齐。"""
+    if features is None or features.empty or reasons is None or reasons.empty:
+        return features
+    if not {"date", "code", "primary_theme_name"}.issubset(reasons.columns):
+        return features
+    out = features.copy()
+    right = reasons[["date", "code", "primary_theme_id", "primary_theme_name"]].copy()
+    right["date"] = right["date"].astype(str).str[:10]
+    right["code"] = right["code"].astype(str).str.zfill(6)
+    right["primary_theme_name"] = right["primary_theme_name"].fillna("").astype(str).str.strip()
+    right = right[right["primary_theme_name"].ne("")].drop_duplicates(["date", "code"], keep="last")
+    if right.empty:
+        return out
+    merged = out.merge(right, on=["date", "code"], how="left", sort=False)
+    mask = merged["primary_theme_name"].fillna("").astype(str).str.strip().ne("")
+    merged.loc[mask, "theme"] = merged.loc[mask, "primary_theme_name"]
+    merged.loc[mask, "theme_v2_id"] = merged.loc[mask, "primary_theme_id"]
+    return merged.drop(columns=["primary_theme_id", "primary_theme_name"])
+
+
+def _enrich_features(
+    features: pd.DataFrame,
+    roles: pd.DataFrame,
+    lifecycle: pd.DataFrame,
+    mainline: pd.DataFrame,
+) -> pd.DataFrame:
+    """按 (date, code/theme_id) 把 v2 角色/生命周期/主线写回 features。"""
+    if features is None or features.empty:
+        return features
+    out = features.copy()
+    for col in ("role", "lifecycle_state", "quadrant", "theme_tier", "theme_id"):
+        if col not in out.columns:
+            out[col] = ""
+        out[col] = _text_series(out[col])
+    if "theme_v2_id" in out.columns:
+        out["theme_id"] = _fill(out, "theme_id", out["theme_v2_id"])
+
+    if roles is not None and not roles.empty and "role" in roles.columns:
+        right = _normalize_keys(roles)
+        if "role_rank" in right.columns:
+            right = right.assign(
+                _rank=pd.to_numeric(right["role_rank"], errors="coerce").fillna(9999.0)
+            ).sort_values("_rank", kind="stable")
+        right = right.drop_duplicates(["date", "code"], keep="first")[["date", "code", "role"]]
+        out = out.merge(
+            right.rename(columns={"role": "_role"}), on=["date", "code"], how="left", sort=False
+        )
+        out["role"] = _fill(out, "role", out["_role"])
+        out = out.drop(columns=["_role"])
+
+    if lifecycle is not None and not lifecycle.empty:
+        life = _normalize_keys(lifecycle).drop_duplicates(["date", "code"], keep="first")
+        mapping = {
+            "state": "_life_state",
+            "quadrant": "_life_quadrant",
+            "theme_id": "_life_theme_id",
+            "money_score": "_life_money",
+            "sector_score": "_life_sector",
+        }
+        cols = [col for col in mapping if col in life.columns]
+        out = out.merge(
+            life[["date", "code"] + cols].rename(columns=mapping),
+            on=["date", "code"], how="left", sort=False,
+        )
+        if "_life_state" in out.columns:
+            out["lifecycle_state"] = _fill(out, "lifecycle_state", out["_life_state"])
+        if "_life_quadrant" in out.columns:
+            out["quadrant"] = _fill(out, "quadrant", out["_life_quadrant"])
+        if "_life_theme_id" in out.columns:
+            out["theme_id"] = _fill(out, "theme_id", out["_life_theme_id"])
+        for src, dst in (("_life_money", "money_score"), ("_life_sector", "sector_score")):
+            if src in out.columns:
+                incoming = pd.to_numeric(out[src], errors="coerce")
+                current = (
+                    pd.to_numeric(out[dst], errors="coerce")
+                    if dst in out.columns
+                    else pd.Series(float("nan"), index=out.index)
+                )
+                out[dst] = incoming.where(incoming.notna(), current).fillna(0.0)
+        out = out.drop(columns=[col for col in mapping.values() if col in out.columns])
+
+    if mainline is not None and not mainline.empty and {"theme_id", "tier"}.issubset(mainline.columns):
+        ml = _normalize_keys(mainline)
+        ml["theme_id"] = _text_series(ml["theme_id"])
+        ml["tier"] = _text_series(ml["tier"])
+        exact = ml.drop_duplicates(["date", "theme_id"], keep="first")[["date", "theme_id", "tier"]]
+        out = out.merge(
+            exact.rename(columns={"tier": "_tier"}), on=["date", "theme_id"], how="left", sort=False
+        )
+        out["theme_tier"] = _fill(out, "theme_tier", out["_tier"])
+        out = out.drop(columns=["_tier"])
+        if "theme_name" in ml.columns and "theme" in out.columns:
+            by_name = ml.drop_duplicates(["date", "theme_name"], keep="first")[
+                ["date", "theme_name", "tier"]
+            ].rename(columns={"tier": "_tier_name"})
+            out = out.merge(
+                by_name,
+                left_on=["date", "theme"],
+                right_on=["date", "theme_name"],
+                how="left",
+                sort=False,
+            )
+            out["theme_tier"] = _fill(out, "theme_tier", out["_tier_name"])
+            out = out.drop(columns=["_tier_name", "theme_name"])
+    return out
 
 
 @dataclass
@@ -26,10 +172,26 @@ class MarketData:
     index: pd.DataFrame = field(default_factory=pd.DataFrame)
     bars_by_date: dict[str, dict[str, dict]] = field(default_factory=dict)
     auction_by_date: dict[str, dict[str, dict]] = field(default_factory=dict)
+    theme_v2_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
+    theme_roles_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
+    mainline_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
+    lifecycle_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
+    membership_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
+    catchup_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
+    v2_active: bool = False
     _avg_cache: dict[tuple[str, str, int], float] = field(default_factory=dict, repr=False)
 
     @classmethod
-    def load(cls, db: Database, start: str, end: str, lookback: int = 60) -> "MarketData":
+    def load(
+        cls,
+        db: Database,
+        start: str,
+        end: str,
+        lookback: int = 60,
+        cfg: dict[str, Any] | None = None,
+    ) -> "MarketData":
+        bt_cfg = (cfg or {}).get("backtest", {}) or {}
+        legacy_industry = bool(bt_cfg.get("legacy_industry", False))
         calendar = db.query("SELECT date FROM trade_calendar WHERE date >= ? AND date <= ? ORDER BY date", (start, end))
         # 回看日历需要更早的日期
         cal_all = db.query("SELECT date FROM trade_calendar WHERE date <= ? ORDER BY date", (end,))
@@ -46,17 +208,56 @@ class MarketData:
         market_raw["date"] = market_raw["date"].astype(str).str[:10]
         in_range = market_raw[market_raw["date"] >= str(start)[:10]]
         dates = in_range["date"].tolist()
-        market = {str(r["date"]): r.to_dict() for _, r in market_raw.iterrows()}
+        market = {str(r["date"]): r for r in market_raw.to_dict("records")}
         decision_dates = set(dates)
 
         features = db.query(
             "SELECT date, code, name, close, open, high, low, preclose, pct_chg, amount, turnover, "
             "boards, is_zt, is_dt, is_broken, is_one_word, seal_quality, theme, industry, "
-            "anchor_relation, anchor_risk, is_st "
+            "anchor_relation, anchor_risk, is_st, official_seal_amount, official_first_seal, "
+            "official_boards, official_broken_times, pool_quality "
             "FROM stock_daily_features WHERE date BETWEEN ? AND ? ORDER BY date",
             (window_start, end),
         )
-        themes = db.query("SELECT * FROM theme_daily WHERE date BETWEEN ? AND ? ORDER BY date", (window_start, end))
+        # v2 题材表：默认走题材强度/主线/角色/生命周期/核心归属；legacy 或 v2 为空时退回旧表
+        v2_strength = pd.DataFrame()
+        v2_roles = pd.DataFrame()
+        v2_mainline = pd.DataFrame()
+        v2_lifecycle = pd.DataFrame()
+        v2_membership = pd.DataFrame()
+        v2_reasons = pd.DataFrame()
+        v2_catchup = pd.DataFrame()
+        if not legacy_industry:
+            v2_strength = db.query(
+                "SELECT * FROM theme_strength_daily WHERE date BETWEEN ? AND ? ORDER BY date",
+                (window_start, end),
+            )
+            v2_roles = db.query(
+                "SELECT * FROM theme_role_daily WHERE date BETWEEN ? AND ? ORDER BY date",
+                (window_start, end),
+            )
+            v2_mainline = db.query(
+                "SELECT * FROM theme_mainline_daily WHERE date BETWEEN ? AND ? ORDER BY date",
+                (window_start, end),
+            )
+            v2_lifecycle = db.query(
+                "SELECT * FROM leader_lifecycle_daily WHERE date BETWEEN ? AND ? ORDER BY date",
+                (window_start, end),
+            )
+            v2_membership = db.query(
+                "SELECT * FROM theme_membership_daily WHERE membership_type = 'core' "
+                "AND date BETWEEN ? AND ? ORDER BY date",
+                (window_start, end),
+            )
+            v2_reasons = db.query(
+                "SELECT date, code, primary_theme_id, primary_theme_name "
+                "FROM stock_limit_reason WHERE date BETWEEN ? AND ? ORDER BY date",
+                (window_start, end),
+            )
+            v2_catchup = db.query(
+                "SELECT * FROM theme_catchup_daily WHERE date BETWEEN ? AND ? ORDER BY date",
+                (window_start, end),
+            )
         anchors = db.query(
             "SELECT date, code FROM anchor_history WHERE role = 'market_anchor' AND date BETWEEN ? AND ?",
             (window_start, end),
@@ -69,24 +270,74 @@ class MarketData:
             (window_start, end),
         )
 
-        for frame in (features, themes, anchors, index, auction):
+        for frame in (
+            features, v2_strength, v2_roles, v2_mainline, v2_lifecycle, v2_membership,
+            anchors, index, auction, v2_catchup,
+        ):
             if not frame.empty and "date" in frame.columns:
                 frame["date"] = frame["date"].astype(str).str[:10]
+
+        v2_active = not legacy_industry and not v2_strength.empty
+        if v2_active:
+            strength = v2_strength.copy()
+            if not v2_mainline.empty and "tier" not in strength.columns:
+                strength = strength.merge(
+                    v2_mainline[["date", "theme_id", "tier"]].drop_duplicates(
+                        ["date", "theme_id"]
+                    ),
+                    on=["date", "theme_id"],
+                    how="left",
+                    sort=False,
+                )
+            themes = strength_view(strength, v2_lifecycle)
+            features = attach_primary_theme(features, v2_membership)
+            features = _apply_reason_theme(features, v2_reasons)
+            features = _enrich_features(features, v2_roles, v2_lifecycle, v2_mainline)
+        else:
+            # 旧口径：只读行业题材行，概念题材行不进入旧策略候选。
+            themes = db.query(_LEGACY_THEMES_SQL, (window_start, end))
+            if not themes.empty and "date" in themes.columns:
+                themes["date"] = themes["date"].astype(str).str[:10]
 
         features_by_date = {str(d): g.reset_index(drop=True) for d, g in features.groupby("date", sort=True)}
         themes_by_date = {str(d): g.reset_index(drop=True) for d, g in themes.groupby("date", sort=True)}
         history_by_code = {str(c): g.reset_index(drop=True) for c, g in features.groupby("code", sort=False)}
 
+        theme_v2_by_date: dict[str, pd.DataFrame] = {}
+        theme_roles_by_date: dict[str, pd.DataFrame] = {}
+        mainline_by_date: dict[str, pd.DataFrame] = {}
+        lifecycle_by_date: dict[str, pd.DataFrame] = {}
+        membership_by_date: dict[str, pd.DataFrame] = {}
+        catchup_by_date: dict[str, pd.DataFrame] = {}
+        if v2_active:
+            theme_v2_by_date = {
+                str(d): g.reset_index(drop=True) for d, g in strength.groupby("date", sort=True)
+            }
+            for frame, target in (
+                (v2_roles, theme_roles_by_date),
+                (v2_mainline, mainline_by_date),
+                (v2_lifecycle, lifecycle_by_date),
+                (v2_membership, membership_by_date),
+                (v2_catchup, catchup_by_date),
+            ):
+                if not frame.empty:
+                    target.update(
+                        {str(d): g.reset_index(drop=True) for d, g in frame.groupby("date", sort=True)}
+                    )
+
         bars_by_date: dict[str, dict[str, dict]] = {}
-        for d, g in features_by_date.items():
-            bars_by_date[d] = {str(r["code"]): r.to_dict() for _, r in g.iterrows()}
+        # 一次 records 转换后按日期归组，比逐日 iterrows/to_dict 快一个数量级
+        for record in features.to_dict("records"):
+            bars_by_date.setdefault(str(record["date"]), {})[str(record["code"])] = record
 
         auction_by_date: dict[str, dict[str, dict]] = {}
         if not auction.empty:
             for d, g in auction.groupby("date", sort=True):
-                auction_by_date[str(d)] = {str(r["code"]): r.to_dict() for _, r in g.iterrows()}
+                auction_by_date[str(d)] = {str(r["code"]): r for r in g.to_dict("records")}
 
-        anchor_map = {str(r["date"]): str(r["code"]) for _, r in anchors.iterrows()} if not anchors.empty else {}
+        anchor_map = {
+            str(r["date"]): str(r["code"]) for r in anchors.to_dict("records")
+        } if not anchors.empty else {}
         anchor_codes_by_date: dict[str, set[str]] = {}
         running: set[str] = set()
         for d in all_dates:
@@ -105,6 +356,13 @@ class MarketData:
             index=index,
             bars_by_date=bars_by_date,
             auction_by_date=auction_by_date,
+            theme_v2_by_date=theme_v2_by_date,
+            theme_roles_by_date=theme_roles_by_date,
+            mainline_by_date=mainline_by_date,
+            lifecycle_by_date=lifecycle_by_date,
+            membership_by_date=membership_by_date,
+            catchup_by_date=catchup_by_date,
+            v2_active=v2_active,
         )
 
     # -- 访问 ---------------------------------------------------------
@@ -138,6 +396,14 @@ class MarketData:
 
     def context(self, date: str, cfg: dict[str, Any], lookback: int = 45) -> StrategyContext:
         date = str(date)[:10]
+        if self.v2_active:
+            theme_v2 = self.theme_v2_by_date.get(date, _EMPTY)
+            theme_roles = self.theme_roles_by_date.get(date, _EMPTY)
+            mainline = self.mainline_by_date.get(date, _EMPTY)
+            lifecycle = self.lifecycle_by_date.get(date, _EMPTY)
+            membership = self.membership_by_date.get(date, _EMPTY)
+        else:
+            theme_v2 = theme_roles = mainline = lifecycle = membership = _EMPTY
         return StrategyContext(
             date=date,
             market=self.market.get(date, {}),
@@ -149,4 +415,10 @@ class MarketData:
             config=cfg,
             lookback=lookback,
             history_fn=self.history_fn(date, lookback),
+            theme_v2=theme_v2,
+            theme_roles=theme_roles,
+            mainline=mainline,
+            lifecycle=lifecycle,
+            membership=membership,
+            catchup=self.catchup_by_date.get(date, _EMPTY),
         )

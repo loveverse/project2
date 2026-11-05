@@ -126,6 +126,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "auto_disable_strategy_drawdown": 0.08,
         },
     },
+    "trading": {
+        "initial_cash": 100000,
+    },
     "portfolio": {
         "ocr_enabled": False,
         "ocr_min_confidence": 0.85,
@@ -139,8 +142,44 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "daily_stats": "17:00",
         "daily_report": "17:30",
         "weekly_calibrate": "FRI 17:30",
+        # 盘中实时：交易时段每 N 分钟抓取，收盘定稿与收盘完整性校验
+        "intraday_interval_minutes": 3,
+        "intraday_full_times": ["10:00", "11:00", "13:30", "14:30"],
+        "intraday_close": "15:00",
+        "close_verify": "15:40",
+        "minute_retention_days": 10,
     },
     "themes": {},
+    "concept": {
+        "enabled": True,
+        "history_start": "2023-01-01",
+        "max_boards": 0,
+        "request_interval": 0.2,
+        "retries": 3,
+        "cache_dir": "data/cache/concept_boards",
+        "min_members": 8,
+        "max_members": 1000,
+        "exclude_keywords": [
+            # 指数/宽基/资金属性
+            "融资融券", "深股通", "沪股通", "机构", "基金", "私募", "外资", "QFII",
+            "社保", "保险", "券商", "信托", "MSCI", "富时", "标普", "标准普尔",
+            "中证", "上证", "深成", "深证", "创业板", "科创", "HS300", "沪深300",
+            "AH股", "AH", "B股", "H股", "红筹", "中概",
+            # 盘口/情绪池/事件
+            "昨日", "今日", "最近", "热股", "东方财富", "人气", "题材股", "多板", "首板",
+            "连板", "涨停", "跌停", "高振幅", "低振幅", "换手", "量能",
+            "新高", "新低", "百日", "年内", "历史", "活跃股", "热门股", "强势股", "弱势股",
+            "调研", "连涨", "连跌", "成份", "成分", "标的", "样本",
+            "连续亏损", "亏损", "扭亏", "预增", "预亏", "预减", "业绩", "中报",
+            "年报", "季报", "高送转", "分红", "股息",
+            # 风格/事件/资金动作
+            "次新股", "次新", "新股", "转债", "ST", "举牌", "重仓", "增仓",
+            "减仓", "加仓", "增持", "减持", "回购", "定增", "增发", "股权",
+            "破发", "破净", "破增发", "超跌", "小盘", "中盘", "大盘", "微盘",
+            "低价", "高价", "百元", "市盈率", "市净率", "贬值受益", "外资背景",
+            "创投", "参股", "激励",
+        ],
+    },
 }
 
 
@@ -187,5 +226,10 @@ def load_config(base_dir: str | Path | None = None) -> dict[str, Any]:
         p = Path(merged["app"][key])
         if not p.is_absolute():
             merged["app"][key] = str(root / p)
+    concept = merged.get("concept")
+    if isinstance(concept, dict) and concept.get("cache_dir"):
+        p = Path(concept["cache_dir"])
+        if not p.is_absolute():
+            concept["cache_dir"] = str(root / p)
     merged["app"]["root"] = str(root)
     return merged

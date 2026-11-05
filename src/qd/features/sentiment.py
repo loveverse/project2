@@ -231,10 +231,22 @@ def build_market_daily(
     dates = sorted(df["date"].unique().tolist())
     by_date = {d: g for d, g in df.groupby("date", sort=True)}
     theme_by_date = {}
+    concept_by_date = {}
     if theme_daily is not None and not theme_daily.empty:
         td = theme_daily.copy()
         td["date"] = td["date"].astype(str).str[:10]
-        theme_by_date = {d: g for d, g in td.groupby("date", sort=True)}
+        # 旧字段只用行业口径，概念口径单独计算，避免改变 theme_regime 的既有行为
+        if "theme_source" in td.columns:
+            concept_td = td[td["theme_source"].astype(str).eq("concept")]
+            industry_td = td[~td["theme_source"].astype(str).eq("concept")]
+            if industry_td.empty:
+                industry_td = td
+        else:
+            concept_td = td.iloc[0:0].copy()
+            industry_td = td
+        theme_by_date = {d: g for d, g in industry_td.groupby("date", sort=True)}
+        if not concept_td.empty:
+            concept_by_date = {d: g for d, g in concept_td.groupby("date", sort=True)}
     anchor_map = {}
     if market_anchors is not None and not market_anchors.empty:
         am = market_anchors.copy()
@@ -257,7 +269,9 @@ def build_market_daily(
     rows = []
     prev_d = None
     prev_td = None
+    prev_concept_td = None
     top_theme_hist: list[str] = []
+    concept_top_hist: list[str] = []
     for d in dates:
         g = by_date[d]
         row = {"date": d}
@@ -278,8 +292,29 @@ def build_market_daily(
             top_theme = ""
         recent_tops = top_theme_hist[-3:] + [top_theme]
         switches = sum(1 for a, b in zip(recent_tops, recent_tops[1:]) if a != b)
+        # 旧字段：仅行业口径，保持既有语义
         row.update(_theme_effects(td_today, prev_td, row["zt_count"], g, switches))
         top_theme_hist.append(top_theme)
+
+        # 新字段：概念口径单独判定，无概念数据时保持中性默认值
+        ct_today = concept_by_date.get(d)
+        if ct_today is not None and not ct_today.empty:
+            live_ct = ct_today[ct_today["zt_count"].astype(float) > 0]
+            concept_top = (
+                str(live_ct.sort_values("zt_count", ascending=False).iloc[0]["theme"])
+                if not live_ct.empty
+                else ""
+            )
+        else:
+            concept_top = ""
+        concept_tops = concept_top_hist[-3:] + [concept_top]
+        concept_switches = sum(1 for a, b in zip(concept_tops, concept_tops[1:]) if a != b)
+        concept_effects = _theme_effects(ct_today, prev_concept_td, row["zt_count"], g, concept_switches)
+        row["concept_regime"] = concept_effects["theme_regime"]
+        # theme_daily 概念行使用“名称#代码”命名空间，市场字段只保留可读名称
+        row["concept_mainline_theme"] = str(concept_effects["mainline_theme"] or "").split("#", 1)[0]
+        row["concept_rotation_flag"] = bool(concept_effects["rotation_flag"])
+        concept_top_hist.append(concept_top)
 
         a = anchor_map.get(d)
         if a is not None:
@@ -327,6 +362,7 @@ def build_market_daily(
 
         prev_d = d
         prev_td = theme_by_date.get(d)
+        prev_concept_td = concept_by_date.get(d)
 
     out = pd.DataFrame(rows)
     if not out.empty:

@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 from qd.logging import get_logger
-from qd.providers import akshare_pool, sina_snapshot
+from qd.providers import akshare_pool, sina_snapshot, tencent_snapshot
 from qd.store.db import Database
 from qd.utils.calendar import now_cn, trading_days
 from qd.utils.symbols import board_of, is_st_name, limit_percent
@@ -75,14 +75,22 @@ def sync_snapshot(db: Database, date: str) -> int:
     if day != today:
         log.warning("实时快照仅能写当天：请求 %s，今天 %s，已跳过", day, today)
         return 0
-    snap = sina_snapshot.snapshot(force=True)
+    try:
+        snap = sina_snapshot.snapshot(force=True)
+        source = "sina"
+    except Exception as exc:  # noqa: BLE001 - 收盘快照同样需要备用源
+        log.warning("收盘快照新浪失败，切换腾讯报价: %s", exc)
+        from qd.sync.intraday_sync import _universe_codes
+
+        snap = tencent_snapshot.snapshot(_universe_codes(db))
+        source = "tencent"
     if snap.empty:
         return 0
     df = snap.copy()
     df["date"] = day
     df["is_st"] = df["name"].fillna("").map(is_st_name)
     df["trade_status"] = "normal"
-    df["source"] = "sina"
+    df["source"] = source
     if "board" not in df.columns:
         df["board"] = df["code"].map(board_of)
     df = df[
@@ -320,6 +328,35 @@ def _sync_history_day(db: Database, date: str) -> int:
     from qd.sync.history_sync import sync_history
 
     return sync_history(db, date, date)
+
+
+def repair_day_gaps(db: Database, date: str, workers: int = 6) -> dict:
+    """收盘后精确回补当日缺失个股日线（含北交所）。
+
+    当日日线来自实时快照：新浪失败切腾讯时不含北交所代码，快照本身也会漏掉
+    个别有行情的个股；这里按缺失代码拉单日历史补齐，停牌股上游返回空自动跳过。
+    """
+    from qd.providers import akshare_history
+
+    target = str(date)[:10]
+    rows = db.query(
+        "SELECT b.code FROM stock_basic b "
+        "WHERE COALESCE(b.out_date, '') = '' "
+        "AND b.code NOT IN (SELECT code FROM daily_bars WHERE date = ?) ORDER BY b.code",
+        (target,),
+    )
+    codes = [str(code) for code in rows["code"].tolist()] if not rows.empty else []
+    if not codes:
+        return {"missing": 0, "written": 0, "empty": 0}
+    frame = akshare_history.daily_gap_many(
+        {code: [(target, target)] for code in codes}, workers=workers
+    )
+    if frame is None or frame.empty:
+        log.info("%s 缺口回补：%s 只均无上游数据（多为停牌）", target, len(codes))
+        return {"missing": len(codes), "written": 0, "empty": len(codes)}
+    written = db.upsert("daily_bars", frame, BARS_COLS)
+    log.info("%s 缺口回补：缺失 %s 只，写入 %s 行", target, len(codes), written)
+    return {"missing": len(codes), "written": written, "empty": len(codes) - written}
 
 
 def sync_daily(db: Database, date: str | None = None, with_pools: bool = True) -> dict:

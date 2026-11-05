@@ -172,6 +172,20 @@ def test_executable_fields_and_lot_size(tmp_db, monkeypatch):
     assert int(plan["executable_count"]) == 1
 
 
+def test_event_bonus_merges_into_candidate_score():
+    cand = _candidate("600000", "核心股", 72.0).to_dict()
+    planner._apply_event_bonus([cand], {"600000": 8})
+    assert cand["score"] == pytest.approx(80.0)
+    assert cand["grade"] == "核心"
+    assert cand["meta"]["event_bonus"] == 8
+    assert any("事件催化 +8" in item for item in cand["reasons"])
+
+    # 加分后封顶 100
+    high = _candidate("600001", "乙", 95.0).to_dict()
+    planner._apply_event_bonus([high], {"600001": 10})
+    assert high["score"] == pytest.approx(100.0)
+
+
 def test_old_database_migration_adds_signal_columns(tmp_path):
     path = str(tmp_path / "old.duckdb")
     conn = duckdb.connect(path)

@@ -42,6 +42,23 @@ class ReconcileRequest(BaseModel):
     plan_date: str | None = None
 
 
+class TradeOrderRequest(BaseModel):
+    code: str
+    side: str
+    shares: int
+    price: float
+    note: str = ""
+    trade_date: str | None = None
+
+
+class TradeSettingsRequest(BaseModel):
+    initial_cash: float
+
+
+class ImportSnapshotRequest(BaseModel):
+    date: str | None = None
+
+
 class AuctionCaptureRequest(BaseModel):
     date: str | None = None
     plan_date: str | None = None

@@ -36,6 +36,12 @@ _OPEN_LIMIT_TOL = 0.005
 _LATE_SEAL_MINUTES = 840.0  # 14:00 后首封视为弱封
 _MAX_RET5 = 0.50
 
+# v2 主线状态：旧 theme_daily 用「小主线/大主线」，v2 统一为「主线」
+_MAINLINE_STATES = ("小主线", "大主线", "主线")
+_CONFIRMED_THEME_STATES = ("首板潮", "小主线", "大主线", "主线")
+_V2_SKIP_LIFECYCLE = ("分歧", "分歧/首阴", "退潮")
+_V2_LEADER_REASON_STATES = ("确认", "加速")
+
 
 class DragonCapture(Strategy):
     name = "dragon_capture"
@@ -46,7 +52,7 @@ class DragonCapture(Strategy):
         # 冰点/退潮禁买；高潮/分歧不新增擒龙（交给高低切与观察）
         if ctx.stage in FORBIDDEN_STAGES or ctx.stage not in self.stages:
             return []
-        if ctx.stage == "混沌" and self._theme_regime(ctx) not in ("小主线", "大主线"):
+        if ctx.stage == "混沌" and self._theme_regime(ctx) not in _MAINLINE_STATES:
             return []
 
         out: list[Candidate] = []
@@ -76,8 +82,12 @@ class DragonCapture(Strategy):
 
     @staticmethod
     def _theme_regime(ctx: StrategyContext) -> str:
-        regime = str(ctx.market.get("theme_regime") or "")
-        if regime:
+        # v2 主线引擎优先：reason_regime 为 主线/轮动/一日游/混沌；
+        # 旧库没有该字段时回退 theme_regime。
+        regime = str(ctx.market.get("reason_regime") or ctx.market.get("theme_regime") or "")
+        if regime and regime != "混沌":
+            return regime
+        if regime == "混沌":
             return regime
         # 回测/单测上下文可能没有市场级字段，退回当日最强题材的结构
         if ctx.themes is None or ctx.themes.empty or "theme_state" not in ctx.themes.columns:
@@ -99,32 +109,44 @@ class DragonCapture(Strategy):
         if row is None or not _flag(row, "is_zt"):
             return
         boards = int(_num(row, "boards"))
+        theme = str(row.get("theme") or theme_row.get("theme") or "")
+        anchor_code = str(ctx.market.get("anchor_code") or "")
+        # v2 门控：仅在 v2 题材强度存在时生效，v2 为空保持旧行为
+        if ctx.v2_active:
+            if ctx.theme_tier(theme) == "一日游":
+                return
+            quad = ctx.quadrant(code, theme)
+            if quad == "放弃":
+                return
+            if quad == "孤军独苗" and boards > 1:
+                return
+            if ctx.lifecycle_state(code, theme) in _V2_SKIP_LIFECYCLE and code != anchor_code:
+                return
         theme_state = str(theme_row.get("theme_state") or "")
         theme_days = int(_num(theme_row, "theme_days"))
         zt_count = int(_num(theme_row, "zt_count"))
         leader_code = str(theme_row.get("leader_code") or "")
         rotation = self._theme_regime(ctx) == "轮动"
-        # 批量首板爆发时允许 1 板卡位，但只做题材内封单/首封第一的那一只
+        # 批量首板爆发或主线启动时允许 1 板卡位，但只做题材内封单/首封第一的那一只
         first_board_burst = bool(
             boards == 1
-            and theme_state == "首板潮"
-            and zt_count >= 5
+            and theme_state in ("首板潮", "主线")
+            and zt_count >= 4
             and leader_code == code
         )
         if boards < 2 and not first_board_burst:
             return
-        # 普通题材的连板不追；只做已确认结构（首板潮/小主线/大主线），市场总龙头例外
-        anchor_code = str(ctx.market.get("anchor_code") or "")
-        if boards >= 2 and theme_state not in ("首板潮", "小主线", "大主线") and code != anchor_code:
+        # 普通题材的连板不追；只做已确认结构（首板潮/小主线/大主线/主线），市场总龙头例外
+        if boards >= 2 and theme_state not in _CONFIRMED_THEME_STATES and code != anchor_code:
             return
         # 轮动行情不追 2 板以上，只在首板潮里做低位卡位
         if rotation and boards >= 2:
             return
-        # 混沌阶段只做已确认结构：不做首板潮卡位，连板需持续 3 日以上的小/大主线
+        # 混沌阶段只做已确认结构：不做首板潮卡位，连板需持续 2 日以上的主线
         if ctx.stage == "混沌":
             if first_board_burst:
                 return
-            if boards >= 2 and not (theme_state in ("小主线", "大主线") and theme_days >= 3):
+            if boards >= 2 and not (theme_state in _MAINLINE_STATES and theme_days >= 2):
                 return
         gap_reason = self._gap_guard(ctx, row, boards)
         if gap_reason:
@@ -137,8 +159,15 @@ class DragonCapture(Strategy):
         meta["first_board_burst"] = first_board_burst
         meta["rebound_burst"] = bool(first_board_burst and theme_days >= 2)
         meta["rotation"] = rotation
+        cand = self._score(ctx, row, theme_row, boards, meta, risks)
+        if ctx.v2_active:
+            if ctx.quadrant(code, theme) == "真龙头/主升":
+                cand.reasons.append("双轴四象限「真龙头/主升」：资金认可与板块跟进同步走强")
+            state = ctx.lifecycle_state(code, theme)
+            if state in _V2_LEADER_REASON_STATES:
+                cand.reasons.append(f"龙头生命周期「{state}」：龙头地位已获市场确认")
         seen.add(code)
-        out.append(self._score(ctx, row, theme_row, boards, meta, risks))
+        out.append(cand)
 
     def _eligibility(self, ctx: StrategyContext, row) -> tuple[dict | None, list[str]]:
         code = str(row["code"])

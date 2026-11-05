@@ -19,7 +19,7 @@ from qd.risk.sizing import (
 )
 from qd.store.db import Database
 from qd.store.repository import Repository
-from qd.strategies.base import FORBIDDEN_STAGES, StrategyContext
+from qd.strategies.base import FORBIDDEN_STAGES, StrategyContext, grade_of
 from qd.strategies.registry import collect
 from qd.strategies.scoring import summarize
 from qd.utils.symbols import is_st_name, limit_percent, normalize_code
@@ -206,6 +206,50 @@ def _avg_amount(db: Database, code: str, date: str) -> float:
     if df.empty:
         return 0.0
     return max(0.0, _opt(df.iloc[0].get("avg_amount")) or 0.0)
+
+
+def _event_bonus_map(db: Database, date: str, codes: list[str]) -> dict[str, int]:
+    """读取当日涨停原因的事件催化加分；缺表/缺列时返回空映射。"""
+    if not codes:
+        return {}
+    unique = sorted({normalize_code(str(code)) for code in codes if str(code or "").strip()})
+    if not unique:
+        return {}
+    placeholders = ",".join("?" for _ in unique)
+    try:
+        df = db.query(
+            "SELECT code, event_bonus FROM stock_limit_reason "
+            f"WHERE date = ? AND code IN ({placeholders})",
+            [str(date)[:10], *unique],
+        )
+    except Exception:  # noqa: BLE001 - 旧库无 event_bonus 列时降级为 0 加分
+        return {}
+    if df is None or df.empty:
+        return {}
+    return {
+        normalize_code(str(row["code"])): int(_opt(row.get("event_bonus")) or 0)
+        for _, row in df.iterrows()
+    }
+
+
+def _apply_event_bonus(candidates: list[dict[str, Any]], bonuses: dict[str, int]) -> None:
+    """把事件催化加分合并进候选分：封顶 100，同步重算分档与理由。"""
+    for cand in candidates:
+        code = normalize_code(str(cand.get("code") or ""))
+        bonus = int(bonuses.get(code, 0) or 0)
+        if bonus <= 0:
+            continue
+        cand["score"] = round(min(100.0, float(cand.get("score") or 0.0) + bonus), 2)
+        cand["grade"] = grade_of(float(cand["score"]))
+        cand["reasons"] = [
+            *list(cand.get("reasons") or []),
+            f"事件催化 +{bonus}（事件题材成簇，按阶段加分封顶 10）",
+        ]
+        meta = cand.get("meta")
+        if not isinstance(meta, dict):
+            meta = {}
+        meta["event_bonus"] = bonus
+        cand["meta"] = meta
 
 
 def _entry_mode(grade: str, score: float, executable: bool) -> str:
@@ -497,6 +541,10 @@ def make_plan(
     if not forbidden:
         ctx = StrategyContext.load(db, cfg_eff, date, lookback=45)
         raw_candidates = [c.to_dict() for c in collect(ctx, cfg_eff)]
+        _apply_event_bonus(
+            raw_candidates,
+            _event_bonus_map(db, date, [str(c["code"]) for c in raw_candidates]),
+        )
         features = _feature_rows(db, date, [c["code"] for c in raw_candidates])
         candidates = [
             _decorate_candidate(

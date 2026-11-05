@@ -17,7 +17,8 @@ const strategyFlags = ref<Record<string, boolean>>({
   dragon_capture: true,
   second_wave: true,
   high_low_switch: true,
-  catch_up: true
+  catch_up: true,
+  front_row_limit_up: true
 })
 
 const runs = ref<any[]>([])

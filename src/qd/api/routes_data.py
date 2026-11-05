@@ -27,6 +27,7 @@ COUNT_TABLES = [
     "auction_daily", "auction_snapshots", "auction_decisions", "portfolio_snapshots",
     "positions", "portfolio_daily", "backtest_runs", "backtest_trades", "regime_daily",
     "model_params", "calibration_log", "shadow_runs", "risk_events",
+    "intraday_snapshots", "intraday_quotes", "intraday_market", "intraday_theme",
 ]
 
 

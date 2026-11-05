@@ -1,4 +1,4 @@
-﻿param()
+param()
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location -LiteralPath $Root
@@ -13,6 +13,8 @@ $backendOut = Join-Path $logDir 'backend.log'
 $backendErr = Join-Path $logDir 'backend.err.log'
 $frontendOut = Join-Path $logDir 'frontend.log'
 $frontendErr = Join-Path $logDir 'frontend.err.log'
+$backendPidFile = Join-Path $logDir 'backend.pid'
+$frontendPidFile = Join-Path $logDir 'frontend.pid'
 
 function Test-Url {
     param([string]$Url, [int]$TimeoutSec = 2)
@@ -87,9 +89,10 @@ try {
     } else {
         Write-Host '[启动] 后端 API: http://127.0.0.1:8000'
         $backendProc = Start-Process -FilePath (Join-Path $Root '.venv\Scripts\qd.exe') `
-            -ArgumentList @('serve', '--host', '127.0.0.1', '--port', '8000') `
+            -ArgumentList @('serve', '--host', '127.0.0.1', '--port', '8000', '--scheduler') `
             -WorkingDirectory $Root -NoNewWindow -PassThru `
             -RedirectStandardOutput $backendOut -RedirectStandardError $backendErr
+        Set-Content -LiteralPath $backendPidFile -Value $backendProc.Id -Encoding ascii
         $startedBackend = $true
     }
     Write-Host ''
@@ -115,6 +118,7 @@ try {
             -ArgumentList @('run', 'dev') `
             -WorkingDirectory $webRoot -NoNewWindow -PassThru `
             -RedirectStandardOutput $frontendOut -RedirectStandardError $frontendErr
+        Set-Content -LiteralPath $frontendPidFile -Value $frontendProc.Id -Encoding ascii
         $startedFrontend = $true
     }
     Write-Host ''
@@ -165,6 +169,12 @@ try {
     }
     if ($startedBackend -and $backendProc -and -not $backendProc.HasExited) {
         & taskkill.exe /PID $backendProc.Id /T /F | Out-Null
+    }
+    if ($startedFrontend) {
+        Remove-Item -LiteralPath $frontendPidFile -Force -ErrorAction SilentlyContinue
+    }
+    if ($startedBackend) {
+        Remove-Item -LiteralPath $backendPidFile -Force -ErrorAction SilentlyContinue
     }
     if ($startedBackend -or $startedFrontend) {
         Write-Host '本次启动的进程已停止。' -ForegroundColor Yellow

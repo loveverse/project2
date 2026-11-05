@@ -8,6 +8,25 @@ import pandas as pd
 from qd.utils.numbers import clamp, safe_div
 
 
+THEME_BASE_COLS = [
+    "date", "theme", "zt_count", "broken_count", "max_board", "avg_board",
+    "zt_1", "zt_2", "zt_3", "zt_4plus", "zt_1_ratio", "theme_days", "theme_state",
+    "breadth_score", "persistence_score", "leader_code", "leader_boards",
+    "assist_count", "assist_avg_ret", "assist_score", "ladder_score", "heat",
+    "divergence_flag", "prev_zt_count",
+]
+THEME_EXTRA_COLS = [
+    "theme_code", "theme_source", "quality", "theme_amount", "breadth_up", "breadth_down",
+    "leader_state", "catch_up_count", "index_close", "index_pct",
+    "rs_5d", "rs_10d", "rs_20d", "heat_pct",
+    "cycle_stage", "cycle_score", "cycle_days", "confidence", "evidence_json",
+]
+# theme_daily 的可写库列（不含 raw_cycle_stage，该列只用于计算中间结果）
+THEME_COLS = THEME_BASE_COLS + THEME_EXTRA_COLS
+# 概念题材聚合的完整输出列
+THEME_OUTPUT_COLS = THEME_COLS + ["theme_name", "raw_cycle_stage"]
+
+
 def map_theme(industry: str, theme_map: dict[str, list[str]]) -> str:
     industry = str(industry or "")
     for theme, keys in (theme_map or {}).items():
@@ -128,6 +147,35 @@ def classify_theme_state(
     return "普通"
 
 
+def ladder_score(levels) -> int:
+    """梯队分档：1 板≥3 家、2 板≥2 家、3 板≥1 家、4 板+≥1 家，各 25 分。"""
+    return (
+        (25 if levels.get(1, 0) >= 3 else 0)
+        + (25 if levels.get(2, 0) >= 2 else 0)
+        + (25 if levels.get(3, 0) >= 1 else 0)
+        + (25 if levels.get(4, 0) >= 1 else 0)
+    )
+
+
+def assist_score(
+    *,
+    assist_count: int,
+    ladder: int,
+    assist_avg: float,
+    assist_seal: float,
+    zt_count: int,
+    last_zt: float,
+) -> float:
+    """小弟助攻分：助攻家数、梯队、平均收益、封板质量与相对前值放量。"""
+    return clamp(
+        0.35 * min(1.0, assist_count / 5)
+        + 0.20 * (ladder / 100)
+        + 0.20 * clamp(assist_avg / 10, 0, 1)
+        + 0.15 * clamp(assist_seal, 0, 1)
+        + 0.10 * clamp(safe_div(zt_count, max(1.0, last_zt)), 0, 1.5) / 1.5
+    ) * 100
+
+
 def leader_score(tz: pd.DataFrame) -> pd.Series:
     """题材龙头综合分：连板高度优先，其次封单分位、首封时间，最后成交额。
 
@@ -174,19 +222,15 @@ def compute_theme_daily(features: pd.DataFrame, theme_map: dict[str, list[str]] 
             assist_count = int(len(assist))
             assist_avg = float(assist["pct_chg"].mean()) if assist_count else 0.0
             assist_seal = float(assist["seal_quality"].mean()) if assist_count and "seal_quality" in assist else 0.0
-            ladder = (
-                (25 if levels.get(1, 0) >= 3 else 0)
-                + (25 if levels.get(2, 0) >= 2 else 0)
-                + (25 if levels.get(3, 0) >= 1 else 0)
-                + (25 if levels.get(4, 0) >= 1 else 0)
+            ladder = ladder_score(levels)
+            assist_value = assist_score(
+                assist_count=assist_count,
+                ladder=ladder,
+                assist_avg=assist_avg,
+                assist_seal=assist_seal,
+                zt_count=zt_count,
+                last_zt=theme_hist.get(theme, [zt_count])[-1],
             )
-            assist_score = clamp(
-                0.35 * min(1.0, assist_count / 5)
-                + 0.20 * (ladder / 100)
-                + 0.20 * clamp(assist_avg / 10, 0, 1)
-                + 0.15 * clamp(assist_seal, 0, 1)
-                + 0.10 * clamp(safe_div(zt_count, max(1.0, theme_hist.get(theme, [zt_count])[-1])), 0, 1.5) / 1.5
-            ) * 100
             heat = zt_count * 10 + ladder * 0.3 + max(0.0, assist_avg) * 2
             history = theme_hist.get(theme, [])
             contiguous = theme_last.get(theme) == prev_date
@@ -253,7 +297,7 @@ def compute_theme_daily(features: pd.DataFrame, theme_map: dict[str, list[str]] 
                     "leader_boards": int(leader["boards"]) if leader is not None else 0,
                     "assist_count": assist_count,
                     "assist_avg_ret": assist_avg,
-                    "assist_score": assist_score,
+                    "assist_score": assist_value,
                     "ladder_score": ladder,
                     "heat": heat,
                     "divergence_flag": divergence,
@@ -265,3 +309,265 @@ def compute_theme_daily(features: pd.DataFrame, theme_map: dict[str, list[str]] 
             theme_last[theme] = date
         prev_date = date
     return pd.DataFrame(rows)
+
+
+def _stock_code(value) -> str:
+    """个股代码统一为 6 位数字；空值/非数字代码返回空串或原值。"""
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip()
+    if text.endswith(".0"):
+        text = text[:-2]
+    if text.isdigit() and text:
+        return text.zfill(6)
+    return text
+
+
+def _empty_theme_daily() -> pd.DataFrame:
+    return pd.DataFrame(columns=THEME_OUTPUT_COLS)
+
+
+def compute_concept_theme_daily(
+    features: pd.DataFrame,
+    membership: pd.DataFrame,
+    active_codes=None,
+) -> pd.DataFrame:
+    """按日按概念题材计算梯队、龙头、助攻与连续天数。
+
+    口径：
+    - 只使用 ``membership`` 中 ``source=eastmoney`` 的概念（当前成分快照）行；
+      ``active_codes`` 非空时只保留其中的板块代码；
+    - 同一股票属于多个概念板块时，在每个板块中都计入一次（多标签口径），
+      因此各板块的涨停数之和可能大于全市场涨停数，这不是重复数据；
+    - 逐日 merge + groupby，避免一次性 explode 全历史；板块历史只在该板块
+      当日有成分股行情时才追加，缺失日期不算连续。
+
+    输出列见 ``THEME_OUTPUT_COLS``；周期相关字段（``index_close`` / ``heat_pct`` /
+    ``cycle_*`` 等）先留空，由 ``enrich_theme_cycle`` 统一回填。
+    """
+    if features is None or features.empty or membership is None or membership.empty:
+        return _empty_theme_daily()
+
+    mem = membership.copy()
+    for col, default in (("theme_code", ""), ("theme_name", ""), ("source", "")):
+        if col not in mem.columns:
+            mem[col] = default
+    mem["code"] = mem["code"].map(_stock_code)
+    mem["theme_code"] = mem["theme_code"].fillna("").astype(str).str.strip()
+    mem["theme_name"] = mem["theme_name"].fillna("").astype(str).str.strip()
+    mem["source"] = mem["source"].fillna("").astype(str).str.strip().str.lower()
+    mem = mem[(mem["source"].eq("eastmoney")) & mem["theme_code"].ne("") & mem["code"].ne("")]
+    if active_codes:
+        active = {str(code).strip() for code in active_codes}
+        mem = mem[mem["theme_code"].isin(active)]
+    mem = mem.drop_duplicates(["code", "theme_code"], keep="first")
+    if mem.empty:
+        return _empty_theme_daily()
+
+    df = features.copy()
+    df["date"] = df["date"].astype(str).str[:10]
+    df["code"] = df["code"].map(_stock_code)
+    for col in ("is_zt", "is_broken"):
+        if col in df.columns:
+            df[col] = df[col].astype("boolean").fillna(False).astype(bool)
+        else:
+            df[col] = False
+    df["boards"] = pd.to_numeric(df.get("boards"), errors="coerce").fillna(0.0) if "boards" in df.columns else 0.0
+    df["amount"] = pd.to_numeric(df.get("amount"), errors="coerce").fillna(0.0) if "amount" in df.columns else 0.0
+    df["pct_chg"] = pd.to_numeric(df.get("pct_chg"), errors="coerce").fillna(0.0) if "pct_chg" in df.columns else 0.0
+    if "seal_quality" not in df.columns:
+        df["seal_quality"] = 0.0
+
+    mem_cols = mem[["code", "theme_code", "theme_name"]]
+    theme_hist: dict[str, list[float]] = {}
+    theme_streak: dict[str, dict[str, int]] = {}
+    theme_last: dict[str, str] = {}
+    rows: list[dict] = []
+    prev_date: str | None = None
+
+    for date, g in df.groupby("date", sort=True):
+        merged = g.merge(mem_cols, on="code", how="inner")
+        if merged.empty:
+            prev_date = date
+            continue
+        for theme_code, tg in merged.groupby("theme_code", sort=True):
+            names = tg["theme_name"].dropna().astype(str)
+            theme_name = next((name for name in names if name), str(theme_code))
+            tz = tg[tg["is_zt"]].copy()
+
+            zt_count = int(len(tz))
+            broken = int(tg["is_broken"].sum())
+            theme_amount = float(tg["amount"].sum())
+            breadth_up = int((tg["pct_chg"] > 0).sum())
+            breadth_down = int((tg["pct_chg"] < 0).sum())
+            max_board = int(tz["boards"].max()) if zt_count else 0
+            avg_board = float(tz["boards"].mean()) if zt_count else 0.0
+            levels = tz["boards"].clip(upper=4).astype(int).value_counts() if zt_count else pd.Series(dtype="int64")
+
+            leader = None
+            if zt_count:
+                tz["_boards"] = pd.to_numeric(tz["boards"], errors="coerce").fillna(0.0)
+                tz["_seal"] = (
+                    pd.to_numeric(tz["official_seal_amount"], errors="coerce")
+                    if "official_seal_amount" in tz.columns
+                    else np.nan
+                )
+                tz["_amount"] = pd.to_numeric(tz["amount"], errors="coerce").fillna(0.0)
+                tz["code"] = tz["code"].astype(str)
+                ranked = tz.sort_values(
+                    ["_boards", "_seal", "_amount", "code"],
+                    ascending=[False, False, False, True],
+                    na_position="last",
+                    kind="stable",
+                )
+                leader = ranked.iloc[0]
+
+            if zt_count:
+                assist = tz[tz["code"].ne(str(leader["code"]))]
+            else:
+                assist = tz
+            assist_count = int(len(assist))
+            assist_avg = float(assist["pct_chg"].mean()) if assist_count else 0.0
+            assist_seal = (
+                float(assist["seal_quality"].mean())
+                if assist_count and "seal_quality" in assist.columns
+                else 0.0
+            )
+            ladder = ladder_score(levels)
+
+            history = theme_hist.get(theme_code, [])
+            contiguous = theme_last.get(theme_code) == prev_date
+            prev_day_zt = float(history[-1]) if contiguous and history else 0.0
+
+            prior = theme_streak.get(theme_code, {"zt3": 0, "zt5": 0, "zt8": 0})
+            if contiguous:
+                zt3 = prior["zt3"] + 1 if zt_count >= 3 else 0
+                zt5 = prior["zt5"] + 1 if zt_count >= SMALL_MIN_ZT else 0
+                zt8 = prior["zt8"] + 1 if zt_count >= BIG_MIN_ZT else 0
+            else:
+                zt3 = 1 if zt_count >= 3 else 0
+                zt5 = 1 if zt_count >= SMALL_MIN_ZT else 0
+                zt8 = 1 if zt_count >= BIG_MIN_ZT else 0
+
+            assist_value = assist_score(
+                assist_count=assist_count,
+                ladder=ladder,
+                assist_avg=assist_avg,
+                assist_seal=assist_seal,
+                zt_count=zt_count,
+                last_zt=history[-1] if history else zt_count,
+            )
+            heat = zt_count * 10 + ladder * 0.3 + max(0.0, assist_avg) * 2
+
+            zt_1_ratio = safe_div(float(levels.get(1, 0)), float(zt_count)) if zt_count else 0.0
+            theme_state = classify_theme_state(
+                zt_count=zt_count,
+                zt_1=int(levels.get(1, 0)),
+                zt_2=int(levels.get(2, 0)),
+                zt_3=int(levels.get(3, 0)),
+                zt_4plus=int(levels.get(4, 0)),
+                max_board=max_board,
+                assist_count=assist_count,
+                prev_day_zt=prev_day_zt,
+                zt5_streak=zt5,
+                broken_count=broken,
+            )
+            breadth_score = clamp(
+                0.55 * min(1.0, zt_count / 10.0)
+                + 0.25 * min(1.0, (levels.get(2, 0) + levels.get(3, 0) + levels.get(4, 0)) / 4.0)
+                + 0.20 * min(1.0, levels.get(1, 0) / 8.0),
+                0,
+                1,
+            ) * 100.0
+            ratio = safe_div(zt_count, max(1.0, prev_day_zt)) if prev_day_zt > 0 else 1.0
+            persistence_score = clamp(
+                0.60 * min(1.0, zt5 / float(BIG_STREAK_DAYS)) + 0.40 * min(1.0, ratio),
+                0,
+                1,
+            ) * 100.0
+
+            prev3 = history[-3:]
+            prev_zt = float(sum(prev3) / len(prev3)) if prev3 else float(zt_count)
+            divergence = bool(
+                (zt_count and assist_count <= 1) or (prev_zt >= 3 and zt_count <= prev_zt * 0.7)
+            )
+
+            if zt_count > 0 and leader is not None:
+                leader_state = "涨停"
+            elif prev_zt > 0:
+                leader_state = "断板"
+            elif broken > 0:
+                leader_state = "炸板"
+            elif divergence:
+                leader_state = "分歧"
+            else:
+                leader_state = "无"
+
+            catch_up_count = max(0, zt_count - 1)
+            rows.append(
+                {
+                    "date": date,
+                    # 概念题材使用“名称#代码”命名空间，避免与行业题材同名时
+                    # 覆盖 theme_daily 的行业行，影响旧策略与回测。
+                    "theme": f"{theme_name}#{theme_code}",
+                    "theme_name": theme_name,
+                    "theme_code": theme_code,
+                    "theme_source": "concept",
+                    "quality": "current_approx",
+                    "zt_count": zt_count,
+                    "broken_count": broken,
+                    "max_board": max_board,
+                    "avg_board": avg_board,
+                    "zt_1": int(levels.get(1, 0)),
+                    "zt_2": int(levels.get(2, 0)),
+                    "zt_3": int(levels.get(3, 0)),
+                    "zt_4plus": int(levels.get(4, 0)),
+                    "zt_1_ratio": round(float(zt_1_ratio), 4),
+                    "theme_days": int(zt3),
+                    "theme_state": theme_state,
+                    "breadth_score": round(float(breadth_score), 2),
+                    "persistence_score": round(float(persistence_score), 2),
+                    "leader_code": str(leader["code"]) if leader is not None else "",
+                    "leader_boards": int(leader["boards"]) if leader is not None else 0,
+                    "assist_count": assist_count,
+                    "assist_avg_ret": assist_avg,
+                    "assist_score": assist_value,
+                    "ladder_score": ladder,
+                    "heat": heat,
+                    "divergence_flag": divergence,
+                    "prev_zt_count": int(prev_zt),
+                    "theme_amount": theme_amount,
+                    "breadth_up": breadth_up,
+                    "breadth_down": breadth_down,
+                    "leader_state": leader_state,
+                    "catch_up_count": catch_up_count,
+                    "index_close": np.nan,
+                    "index_pct": np.nan,
+                    "rs_5d": np.nan,
+                    "rs_10d": np.nan,
+                    "rs_20d": np.nan,
+                    "heat_pct": np.nan,
+                    "cycle_stage": None,
+                    "cycle_score": np.nan,
+                    "cycle_days": np.nan,
+                    "confidence": np.nan,
+                    "evidence_json": None,
+                    "raw_cycle_stage": None,
+                }
+            )
+
+            theme_hist.setdefault(theme_code, []).append(float(zt_count))
+            theme_streak[theme_code] = {"zt3": zt3, "zt5": zt5, "zt8": zt8}
+            theme_last[theme_code] = date
+        prev_date = date
+
+    out = pd.DataFrame(rows)
+    for col in THEME_OUTPUT_COLS:
+        if col not in out.columns:
+            out[col] = np.nan
+    return out[THEME_OUTPUT_COLS]

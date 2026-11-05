@@ -34,6 +34,11 @@ class Position:
     sell_net: float = 0.0
     param_version: str = "default"
     auction_quality: str = "proxy"
+    theme_tier: str = ""
+    quadrant: str = ""
+    lifecycle_state: str = ""
+    role: str = ""
+    theme_confidence: str = ""
 
 
 @dataclass
@@ -53,6 +58,12 @@ class ClosedTrade:
     param_version: str
     risk_amount: float
     reason: str
+    theme: str = ""
+    theme_tier: str = ""
+    quadrant: str = ""
+    lifecycle_state: str = ""
+    role: str = ""
+    theme_confidence: str = ""
 
 
 @dataclass
@@ -126,6 +137,12 @@ class Book:
                 param_version=pos.param_version,
                 risk_amount=pos.risk_amount,
                 reason=reason,
+                theme=pos.theme,
+                theme_tier=pos.theme_tier,
+                quadrant=pos.quadrant,
+                lifecycle_state=pos.lifecycle_state,
+                role=pos.role,
+                theme_confidence=pos.theme_confidence,
             )
         )
         self.positions.pop(pos.code, None)

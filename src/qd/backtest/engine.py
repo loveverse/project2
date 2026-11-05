@@ -78,6 +78,38 @@ def _entry_mode_of(cand: dict) -> str:
     return str(cand.get("entry_mode") or "open")
 
 
+_META_FIELDS = ("theme_tier", "quadrant", "lifecycle_state", "role", "theme_id", "theme_confidence")
+
+
+def _fill_candidate_meta(cands, ctx) -> None:
+    """候选 meta 缺失时按候选题材补齐，便于沉淀主线命中与生命周期归因。"""
+    for cand in cands:
+        meta = cand.meta
+        theme = str(cand.theme or "")
+        if not meta.get("theme_tier") and theme:
+            meta["theme_tier"] = ctx.theme_tier(theme)
+        if not meta.get("theme_confidence") and theme:
+            mainline_row = ctx._theme_hit(ctx.mainline, theme)
+            v2_row = ctx.theme_v2_row(theme)
+            meta["theme_confidence"] = str(
+                mainline_row.get("confidence") or v2_row.get("confidence") or ""
+            ).strip()
+        if not meta.get("quadrant") and theme:
+            meta["quadrant"] = ctx.quadrant(cand.code, theme)
+        if not meta.get("lifecycle_state") and theme:
+            meta["lifecycle_state"] = ctx.lifecycle_state(cand.code, theme)
+        if not meta.get("role") and theme:
+            meta["role"] = ctx.role_of(cand.code, theme)
+        row = ctx.row(cand.code)
+        if row is None:
+            continue
+        for key in ("theme_id", "role"):
+            if meta.get(key):
+                continue
+            value = row.get(key) if key in row.index else ""
+            meta[key] = "" if value is None or pd.isna(value) else str(value).strip()
+
+
 def _auction_entry(
     md: MarketData, cfg: dict, date: str, code: str, bar: dict, stage_allowed: bool,
     entry_mode: str = "auction",
@@ -125,6 +157,33 @@ def _auction_entry(
     }
 
 
+def _limit_seal_entry(bar: dict, cfg: dict) -> dict:
+    """日线近似打板：一字板买不到；盘中触及涨停按涨停价成交。
+
+    收盘是否封住只用于归因，不参与是否成交：真实盘中封板时无法预知尾盘。
+    """
+    preclose = float(bar.get("preclose") or 0)
+    open_ = float(bar.get("open") or 0)
+    high = float(bar.get("high") or 0)
+    close = float(bar.get("close") or 0)
+    if preclose <= 0 or open_ <= 0 or high <= 0:
+        return {"action": "skip", "quality": "limit", "reason": "无有效报价", "price": 0.0}
+    up, _ = broker.limit_prices_of(bar)
+    if up <= 0:
+        return {"action": "skip", "quality": "limit", "reason": "无法计算涨停价", "price": 0.0}
+    if open_ >= up * 0.995:
+        return {"action": "skip", "quality": "limit", "reason": "一字板排队买不到", "price": 0.0}
+    if high < up * 0.995:
+        return {"action": "skip", "quality": "limit", "reason": "全日未触及涨停", "price": 0.0}
+    sealed = close >= up - 0.005
+    return {
+        "action": "direct_buy",
+        "quality": "limit",
+        "price": up,
+        "reason": "封板成交（收盘封住）" if sealed else "封板成交（尾盘炸板）",
+    }
+
+
 def _execute_buys(
     book: Book,
     md: MarketData,
@@ -163,18 +222,32 @@ def _execute_buys(
             continue
 
         bar = md.bar(date, code)
-        if bar is None or not broker.can_buy(bar):
+        if bar is None:
             continue
-        entry = _auction_entry(
-            md, cfg, date, code, bar,
-            stage_allowed=stage_prev not in FORBIDDEN_STAGES,
-            entry_mode=_entry_mode_of(cand),
-        )
+        entry_mode = _entry_mode_of(cand)
+        if entry_mode == "limit_seal":
+            entry = _limit_seal_entry(bar, cfg)
+        else:
+            if not broker.can_buy(bar):
+                continue
+            entry = _auction_entry(
+                md, cfg, date, code, bar,
+                stage_allowed=stage_prev not in FORBIDDEN_STAGES,
+                entry_mode=entry_mode,
+            )
         if entry.get("action") != "direct_buy":
             continue
         price = float(entry.get("price") or 0)
-        stop = float(cand.get("stop_price") or 0)
-        if price <= 0 or stop <= 0 or stop >= price:
+        if price <= 0:
+            continue
+        # 打板按涨停价成交，止损/目标需从成交价重算，不能沿用 T 日收盘价口径
+        if entry_mode == "limit_seal":
+            stop = price * (1 + float(meta.get("stop_pct") or -0.06))
+            target = price * (1 + float(meta.get("target_pct") or 0.10))
+        else:
+            stop = float(cand.get("stop_price") or 0)
+            target = float(cand.get("target_price") or price * 1.10)
+        if stop <= 0 or stop >= price:
             continue
         # 次日被证伪的小止损：按成交价收紧止损；仓位仍按原计划止损计算，避免放大仓位
         size_stop = stop
@@ -222,6 +295,12 @@ def _execute_buys(
         tp1_pct = 0.08 if cand.get("strategy") == "second_wave" else float(
             risk_cfg.get("exits", {}).get("take_profit_1", 0.06)
         )
+        # 持仓标注：优先候选 meta，缺失时用 T 日 features 行补齐
+        theme_tier = str(meta.get("theme_tier") or bar.get("theme_tier") or "")
+        quadrant = str(meta.get("quadrant") or bar.get("quadrant") or "")
+        lifecycle_state = str(meta.get("lifecycle_state") or bar.get("lifecycle_state") or "")
+        role = str(meta.get("role") or bar.get("role") or "")
+        theme_confidence = str(meta.get("theme_confidence") or "")
         pos = Position(
             code=code,
             name=str(cand.get("name") or ""),
@@ -236,12 +315,17 @@ def _execute_buys(
             buy_cost=price * shares,
             stop_price=stop,
             tp1_price=price * (1 + tp1_pct),
-            target_price=float(cand.get("target_price") or price * 1.10),
+            target_price=target,
             max_hold=int(cand.get("max_hold") or 5),
             risk_amount=risk_amt,
             last_price=price,
             param_version=param_version,
             auction_quality=str(entry.get("quality") or "proxy"),
+            theme_tier=theme_tier,
+            quadrant=quadrant,
+            lifecycle_state=lifecycle_state,
+            role=role,
+            theme_confidence=theme_confidence,
         )
         if not book.buy(pos, price, cfg):
             book.positions.pop(code, None)
@@ -256,7 +340,9 @@ def _is_calibration_day(date: str, cfg: dict) -> bool:
         return False
 
 
-def _run_calibration(db, cfg, date, params, closed, calibrate_fn=None) -> dict:
+def _run_calibration(
+    db, cfg, date, params, closed, calibrate_fn=None, shadow_verify: bool = True,
+) -> dict:
     """自适应回测内的校准：只传 ≤date 的已平仓成交，persist=False 不改线上参数。"""
     trades = [asdict(t) for t in closed if str(t.sell_date)[:10] <= str(date)[:10]]
     try:
@@ -264,7 +350,7 @@ def _run_calibration(db, cfg, date, params, closed, calibrate_fn=None) -> dict:
             from qd.learn.calibrate import calibrate as calibrate_fn
         return calibrate_fn(
             db, cfg, as_of=date, mode="weekly", base_params=params,
-            trades=trades, persist=False,
+            trades=trades, persist=False, shadow_verify=shadow_verify,
         )
     except Exception:  # noqa: BLE001 - 单次校准失败不阻塞回测
         return {"applied": False, "reason": "校准异常"}
@@ -279,10 +365,12 @@ def run_backtest(
     run_id: str | None = None,
     adaptive: bool | None = None,
     calibrate_fn=None,
+    md: MarketData | None = None,
 ) -> dict[str, Any]:
     """执行回测；adaptive=True 时按周五收盘滚动校准（walk-forward）。
 
-    calibrate_fn 仅供测试注入，签名与 qd.learn.calibrate.calibrate 一致。
+    calibrate_fn 仅供测试注入，签名与 qd.learn.calibrate.calibrate 一致；
+    md 可由调用方预加载复用（影子回测的旧/新参数共用同一份数据）。
     """
     bt_cfg = cfg.get("backtest", {}) or {}
     start = str(start or bt_cfg.get("start", "2023-01-01"))[:10]
@@ -299,8 +387,9 @@ def run_backtest(
     param_version = "default"
     param_versions: dict[str, str] = {"default": "配置基线"}
     param_changes: list[dict[str, Any]] = []
+    last_calib_trades = 0
 
-    md = MarketData.load(db, start, end)
+    md = md or MarketData.load(db, start, end, cfg=cfg)
     if not md.dates:
         raise ValueError(f"{start}~{end} 没有可回测的交易日，请先 build-features")
     book = Book(cash=capital)
@@ -371,7 +460,9 @@ def run_backtest(
             pending = []
         else:
             ctx = md.context(date, cfg_current)
-            pending = [c.to_dict() for c in collect(ctx, cfg_current)]
+            cands = collect(ctx, cfg_current)
+            _fill_candidate_meta(cands, ctx)
+            pending = [c.to_dict() for c in cands]
         if write:
             try:
                 save_forecast(
@@ -385,9 +476,15 @@ def run_backtest(
             except Exception:  # noqa: BLE001 - 预测失败不阻塞回测
                 pass
         if adaptive_mode and _is_calibration_day(date, cfg):
+            # 没有新成交时只做参数预演，不做两次影子回测；有新成交才开启影子验证
+            closed_now = len(
+                [t for t in book.closed if str(t.sell_date)[:10] <= str(date)[:10]]
+            )
             outcome = _run_calibration(
                 db, cfg, date, params, book.closed, calibrate_fn,
+                shadow_verify=closed_now > last_calib_trades,
             )
+            last_calib_trades = closed_now
             if outcome.get("applied"):
                 params = outcome.get("params") or params
                 cfg_current = apply_params(cfg, params)

@@ -24,37 +24,56 @@ class HighLowSwitch(Strategy):
         if not self._high_risk(ctx):
             return []
         # 轮动行情里高低切最容易一日游，直接放弃
-        if str(ctx.market.get("theme_regime") or "") == "轮动":
+        if str(ctx.market.get("reason_regime") or ctx.market.get("theme_regime") or "") == "轮动":
             return []
+        # v2 门控：旧主线必须已退潮 + 高位龙头断板，才做真切换
+        if ctx.v2_active:
+            anchor_code = str(ctx.market.get("anchor_code") or "")
+            anchor_state = ctx.lifecycle_state(anchor_code) if anchor_code else ""
+            if anchor_state and anchor_state not in ("分歧/首阴", "分歧", "退潮"):
+                return []
+            anchor_theme = str(ctx.lifecycle_row(anchor_code).get("theme_name") or "") if anchor_code else ""
+            if anchor_theme and ctx.theme_tier(anchor_theme) not in ("退潮",):
+                return []
         out: list[Candidate] = []
         themes = ctx.themes
         if themes is None or themes.empty:
             return out
-        # 新题材：今日涨停≥3、最高板≤2、环比不收缩，且结构已确认（首板潮/小主线）
+        # 新题材：今日涨停≥3、已出现 ≥3 板高标与 20cm，且环比不收缩
         live = themes[
             (themes["zt_count"].astype(float) >= 3)
-            & (themes["max_board"].astype(float) <= 2)
+            & (themes["max_board"].astype(float) >= 3)
             & (themes["zt_count"].astype(float) >= themes["prev_zt_count"].astype(float))
         ]
+        if "zt_20cm" in live.columns:
+            live = live[live["zt_20cm"].astype(float) >= 1]
         if "theme_state" in live.columns:
-            live = live[live["theme_state"].astype(str).isin(["首板潮", "小主线", "大主线"])]
+            live = live[live["theme_state"].astype(str).isin(
+                ["首板潮", "小主线", "大主线", "主线", "启动", "观察"]
+            )]
         live = live.sort_values(["heat", "zt_count", "theme"], ascending=[False, False, True])
         for _, tr in live.head(8).iterrows():
+            theme = str(tr.get("theme") or "")
+            # v2 门控：新题材必须是启动/主线；退潮/一日游/轮动不接
+            if ctx.v2_active:
+                tier = ctx.theme_tier(theme)
+                if tier not in ("启动", "主线"):
+                    continue
+                leader_state = ctx.lifecycle_state(str(tr.get("leader_code") or ""), theme)
+                if leader_state in ("分歧/首阴", "分歧", "退潮"):
+                    continue
             code = str(tr.get("leader_code") or "")
             row = ctx.row(code)
             if row is None or not _flag(row, "is_zt"):
                 continue
             boards = int(_num(row, "boards"))
-            if boards < 1 or boards > 2:
+            if boards < 2 or boards > 4:
                 continue
             if _num(row, "seal_quality") < 0.40:
                 continue
-            hist = ctx.hist(code)
-            if len(hist) >= 11 and hist["boards"].astype(int).iloc[:-1].max() >= 3:
-                continue
             if _flag(row, "is_one_word"):
                 continue
-            out.append(self._score(ctx, row, tr.to_dict(), boards, hist))
+            out.append(self._score(ctx, row, tr.to_dict(), boards, ctx.hist(code)))
         return sorted(out, key=lambda c: (-c.score, c.code))[: int(self.params.get("top_n", 5))]
 
     @staticmethod
@@ -75,6 +94,8 @@ class HighLowSwitch(Strategy):
         early_seal = _num(row, "seal_quality") * 100.0
         stage_fit = 100.0 if ctx.stage == "高潮" else 90.0
         anchor_break = 100.0 if _flag(ctx.market, "anchor_broken") else 70.0
+        anchor_boards = int(_num(ctx.market, "anchor_boards"))
+        target_boards = max(1, int(round(anchor_boards * 0.65))) if anchor_boards else 0
 
         score = weighted(
             {
@@ -93,12 +114,13 @@ class HighLowSwitch(Strategy):
             [
                 f"低位新题材 {int(theme_row.get('zt_count') or 0)} 家涨停，最高 {int(theme_row.get('max_board') or 0)} 板",
                 f"候选 {row['code']} {boards} 板，近 5 日涨幅 {ret5 * 100:.1f}%",
-                f"高位锚状态：{ctx.market.get('anchor_state')}，触发高低切",
+                f"高位锚 {anchor_boards} 板已断板，目标高度 {target_boards} 板（旧龙 0.6-0.7 倍）",
             ],
         )
         risks = [
             "高低切失败率高，若新题材次日不能延续需快速退出",
             "高潮/分歧阶段仓位上限较低",
+            "次日核心股平均高开 <5% 时取消切换",
         ]
         if _num(row, "anchor_risk") >= 0.4:
             risks.append("锚定风险偏高")
@@ -112,5 +134,11 @@ class HighLowSwitch(Strategy):
             target_pct=float(self.params.get("target", 0.08)),
             max_hold=int(self.params.get("max_hold", 3)),
             position_hint=0.10,
-            meta={"ret5": round(ret5, 4), "theme_heat": round(theme_heat, 2)},
+            meta={
+                "ret5": round(ret5, 4),
+                "theme_heat": round(theme_heat, 2),
+                "anchor_boards": anchor_boards,
+                "target_boards": target_boards,
+                "require_gap_up": 0.05,
+            },
         )

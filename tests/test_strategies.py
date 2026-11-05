@@ -145,8 +145,8 @@ def test_second_wave_after_pullback():
 def test_high_low_switch_needs_high_anchor_break():
     ctx = _ctx(
         "分歧",
-        [_bar("600001", "2024-03-01", 11.0, boards=1, zt=True, theme="机器人")],
-        [_theme("机器人", leader_code="600001", leader_boards=1, max_board=1, zt_count=4, prev_zt_count=2, heat=70)],
+        [_bar("600001", "2024-03-01", 11.0, boards=2, zt=True, theme="机器人")],
+        [_theme("机器人", leader_code="600001", leader_boards=2, max_board=3, zt_count=4, prev_zt_count=2, heat=70)],
         anchor_broken=True,
         anchor_state="断板",
     )

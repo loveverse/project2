@@ -47,6 +47,14 @@ def basic_frame(codes_industries: dict[str, tuple[str, str]]) -> pd.DataFrame:
     )
 
 
+@pytest.fixture(autouse=True)
+def _reset_intraday_sources():
+    """行情源熔断状态是进程级缓存，逐用例重置，避免测试相互影响。"""
+    from qd.sync.intraday_sync import reset_source_state
+
+    reset_source_state()
+
+
 @pytest.fixture()
 def tmp_db(tmp_path) -> Database:
     db = Database(str(tmp_path / "test.duckdb"))

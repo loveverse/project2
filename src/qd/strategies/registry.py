@@ -8,11 +8,13 @@ from qd.strategies import resonance
 from qd.strategies.base import FORBIDDEN_STAGES, Candidate, Strategy, StrategyContext
 from qd.strategies.catch_up import CatchUp
 from qd.strategies.dragon_capture import DragonCapture
+from qd.strategies.front_row import FrontRowLimitUp
 from qd.strategies.high_low_switch import HighLowSwitch
+from qd.strategies.mainline_swing import MainlineSwing
 from qd.strategies.scoring import fuse
 from qd.strategies.second_wave import SecondWave
 
-_CLASSES = (DragonCapture, SecondWave, HighLowSwitch, CatchUp)
+_CLASSES = (DragonCapture, SecondWave, HighLowSwitch, CatchUp, MainlineSwing, FrontRowLimitUp)
 
 
 def build_registry(cfg: dict[str, Any]) -> list[Strategy]:

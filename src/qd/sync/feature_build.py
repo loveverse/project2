@@ -8,14 +8,17 @@ import pandas as pd
 
 from qd.features.anchor import compute_anchors
 from qd.features.cycle import build_market_stages
-from qd.features.ladder import compute_theme_daily
+from qd.features.ladder import THEME_COLS, compute_concept_theme_daily, compute_theme_daily
 from qd.features.limit import add_limit_fields
 from qd.features.sentiment import build_market_daily
 from qd.features.stock import add_stock_fields, attach_anchor_relations
+from qd.features.theme_cycle import enrich_theme_cycle
+from qd.features.theme_membership import load_membership, primary_theme_map
 from qd.learn.regime import compute_regime
 from qd.logging import get_logger
 from qd.store.db import Database
 from qd.store.repository import Repository
+from qd.sync.theme_index import fill_equal_weight_index, load_theme_index
 from qd.utils.calendar import to_date
 
 log = get_logger("sync.feature_build")
@@ -23,19 +26,11 @@ log = get_logger("sync.feature_build")
 STOCK_COLS = [
     "date", "code", "name", "close", "open", "high", "low", "preclose", "pct_chg",
     "amount", "turnover", "boards", "is_zt", "is_dt", "is_broken", "is_one_word",
-    "zt_5d", "zt_10d", "theme", "industry", "theme_source", "anchor_relation",
+    "zt_5d", "zt_10d", "theme", "theme_primary", "industry", "theme_source", "anchor_relation",
     "anchor_alignment", "anchor_risk", "seal_quality", "auction_pct",
     "auction_amount_ratio", "is_st",
     "official_seal_amount", "official_first_seal", "official_boards",
     "official_broken_times", "pool_quality",
-]
-THEME_COLS = [
-    "date", "theme", "zt_count", "broken_count", "max_board", "avg_board",
-    "zt_1", "zt_2", "zt_3", "zt_4plus", "zt_1_ratio", "theme_days",
-    "theme_state", "breadth_score", "persistence_score",
-    "leader_code", "leader_boards",
-    "assist_count", "assist_avg_ret", "assist_score", "ladder_score", "heat",
-    "divergence_flag", "prev_zt_count",
 ]
 ANCHOR_COLS = ["date", "code", "role", "boards", "state", "ret", "is_zt", "broken"]
 REGIME_COLS = [
@@ -57,6 +52,7 @@ MARKET_COLS = [
     "index_ret", "index_amount", "limit_amount_ratio", "amount_chg_5d",
     "theme_top_concentration", "theme_hhi", "theme_count_ge3",
     "theme_regime", "mainline_theme", "mainline_state", "first_board_ratio", "rotation_flag",
+    "concept_regime", "concept_mainline_theme", "concept_rotation_flag",
     "assist_score", "theme_leader_break_count",
     "anchor_code", "anchor_boards", "anchor_is_zt", "anchor_broken",
     "anchor_state", "anchor_ret", "anchor_amount_chg", "max_board_drop",
@@ -199,6 +195,66 @@ def filter_universe(
     return df.reset_index(drop=True)
 
 
+def attach_theme_primary(features: pd.DataFrame, membership: pd.DataFrame | None) -> pd.DataFrame:
+    """为个股补充兼容旧策略的单一主题材 ``theme_primary``。
+
+    概念优先（``source=eastmoney`` 的概念板块），没有概念归属的股票退回
+    ``features["theme"]``（行业映射），保证旧策略仍能按单字段读取题材。
+    """
+    if features is None or features.empty:
+        return pd.DataFrame() if features is None else features.copy()
+    df = features.copy()
+    df["code"] = df["code"].astype(str).str.zfill(6)
+    mapping = primary_theme_map(membership)
+    picked = df["code"].map(lambda code: mapping.get(str(code), {}) or {})
+    theme = picked.map(lambda item: str(item.get("theme") or ""))
+    source = picked.map(lambda item: str(item.get("theme_source") or ""))
+    code = picked.map(lambda item: str(item.get("theme_code") or ""))
+    concept = source.ne("industry") & code.ne("") & theme.ne("")
+    fallback = (
+        df["theme"].fillna("").astype(str)
+        if "theme" in df.columns
+        else df.get("industry", pd.Series("", index=df.index)).fillna("").astype(str)
+    )
+    df["theme_primary"] = theme.where(concept, fallback)
+    df["theme_primary"] = df["theme_primary"].where(df["theme_primary"].ne(""), "未分类")
+    return df
+
+
+def _industry_theme_daily(features: pd.DataFrame, themes: dict) -> pd.DataFrame:
+    """行业口径题材日线，并补齐 theme_code/theme_source/quality 供合并使用。"""
+    daily = compute_theme_daily(features, themes)
+    if daily is None or daily.empty:
+        return pd.DataFrame()
+    out = daily.copy()
+    out["theme_code"] = ["IND_" + str(theme) for theme in out["theme"]]
+    out["theme_source"] = "industry"
+    out["quality"] = "industry"
+    return out
+
+
+def combine_theme_daily(concept_daily: pd.DataFrame | None, industry_daily: pd.DataFrame | None) -> pd.DataFrame:
+    """合并概念与行业题材日线：概念行在前，同 ``(date, theme)`` 时概念优先。"""
+    frames = [f for f in (concept_daily, industry_daily) if f is not None and not f.empty]
+    if not frames:
+        return pd.DataFrame()
+    out = pd.concat(frames, ignore_index=True, sort=False)
+    out["date"] = out["date"].astype(str).str[:10]
+    out = out.drop_duplicates(["date", "theme"], keep="first")
+    return out.sort_values(["date", "theme"], kind="stable").reset_index(drop=True)
+
+
+def _active_theme_codes(db: Database) -> set[str]:
+    """读取启用中的概念板块代码；注册表缺失或为空时返回空集（表示不过滤）。"""
+    try:
+        rows = db.query("SELECT theme_code FROM theme_registry WHERE is_active = TRUE")
+    except Exception:  # noqa: BLE001 - 表缺失/查询失败时退回不过滤
+        return set()
+    if rows is None or rows.empty:
+        return set()
+    return {str(code).strip() for code in rows["theme_code"].tolist() if str(code).strip()}
+
+
 def build_features(
     db: Database,
     cfg: dict,
@@ -206,12 +262,14 @@ def build_features(
     end: str = "2999-12-31",
     index_code: str = "sh000001",
     warmup_days: int = WARMUP_DAYS,
+    theme_v2: bool = False,
 ) -> dict:
     """构建全部派生特征并写入数据库，返回目标区间各表行数。
 
     无论 start/end 是单日还是区间，都会先加载 start 之前 warmup_days 个交易日
     的日线，让连板、滚动分位、regime 与情绪阶段基于完整历史计算；
-    所有派生表写库前统一裁剪为 date ∈ [start, end]。
+    所有派生表写库前统一裁剪为 date ∈ [start, end]；
+    ``theme_v2=True`` 时在旧派生表写完后额外重建 v2 题材强度与归属。
     """
     repo = Repository(db)
     basic = repo.stock_basic()
@@ -239,7 +297,19 @@ def build_features(
     features = add_limit_fields(bars, basic)
     features = attach_official_pool(features, db, load_start, to_date(end).isoformat())
     features = add_stock_fields(features, cfg.get("themes", {}))
-    theme_daily = compute_theme_daily(features, cfg.get("themes", {}))
+
+    # 多标签题材归属：概念板块优先，行业映射兜底；概念失败不阻塞旧口径
+    membership = load_membership(db, cfg)
+    active_codes = _active_theme_codes(db)
+    features = attach_theme_primary(features, membership)
+    industry_daily = _industry_theme_daily(features, cfg.get("themes", {}))
+    try:
+        concept_daily = compute_concept_theme_daily(features, membership, active_codes)
+    except Exception as exc:  # noqa: BLE001 - 概念数据异常时保留行业行
+        log.warning("概念题材日线聚合失败，跳过 concept 行: %s", exc)
+        concept_daily = pd.DataFrame()
+    theme_daily = combine_theme_daily(concept_daily, industry_daily)
+
     anchors, market_anchors = compute_anchors(features)
     features = attach_anchor_relations(features, theme_daily, market_anchors, anchors)
     index_bars = repo.db.query(
@@ -258,6 +328,23 @@ def build_features(
     )
     market = build_market_stages(market, regime, cfg.get("risk", {}).get("stage_position_cap", {}))
 
+    # 板块指数与六阶段周期：始终补齐缺失日期，已有官方/等权指数不覆盖
+    end_iso = to_date(end).isoformat()
+    try:
+        fill_equal_weight_index(
+            db, cfg, load_start, end_iso, membership=membership, features=features
+        )
+    except Exception as exc:  # noqa: BLE001 - 指数回补失败时周期字段退化为涨停强度口径
+        log.warning("板块等权指数回补失败: %s", exc)
+    theme_index = load_theme_index(db, load_start, end_iso)
+    theme_daily = enrich_theme_cycle(
+        theme_daily,
+        theme_index,
+        index_bars,
+        market,
+        cfg.get("risk", {}).get("stage_position_cap", {}),
+    )
+
     counts = {
         "stock_daily_features": _write_table(
             db, "stock_daily_features", features, STOCK_COLS, start, end
@@ -268,4 +355,15 @@ def build_features(
         "market_daily": _write_table(db, "market_daily", market, MARKET_COLS, start, end),
     }
     log.info("特征写入完成: %s", counts)
+    if theme_v2:
+        # v2 题材重建只读写新表，失败不阻塞旧 theme_daily 流程
+        try:
+            from qd.features.theme_rebuild import rebuild_theme_v2
+
+            v2 = rebuild_theme_v2(db, cfg, start, end)
+            counts["theme_strength_daily"] = v2["theme_strength_daily"]
+            counts["theme_membership_daily"] = v2["theme_membership_daily"]
+            log.info("题材 v2 写入完成: %s", v2)
+        except Exception as exc:  # noqa: BLE001 - v2 失败不影响旧特征
+            log.warning("题材 v2 重建失败（旧特征已写入）: %s", exc)
     return counts

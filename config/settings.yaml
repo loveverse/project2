@@ -24,6 +24,8 @@ backtest:
   transfer_fee: 0.00001
   auction_mode: archive_first
   adaptive: false
+  # 回测题材口径：false=使用 v2 题材表（为空时自动回退旧 theme_daily），true=强制旧行业口径
+  legacy_industry: false
 
 holdout:
   forecast_min_samples: 20
@@ -36,3 +38,48 @@ schedule:
   daily_stats: "17:00"
   daily_report: "17:30"
   weekly_calibrate: "FRI 17:30"
+  # 盘中实时：交易时段每 N 分钟抓取一次快照（集合竞价与午休自动跳过）
+  intraday_interval_minutes: 3
+  # 需要保存全市场快照的时间点（其余 tick 只保存活跃股、池内与成交额 Top 200）
+  intraday_full_times: ["10:00", "11:00", "13:30", "14:30"]
+  # 轻量 tick 表保留天数（0 = 不清理）
+  intraday_retention_days: 20
+  # 收盘定稿快照与收盘完整性校验（校验失败时自动补拉一次）
+  intraday_close: "15:00"
+  close_verify: "15:40"
+  # 分钟线保留天数（0 = 不清理）
+  minute_retention_days: 10
+
+trading:
+  initial_cash: 100000
+
+# 同花顺涨停原因（免费接口仅覆盖近 12 个月）
+limit_reason:
+  enabled: true
+  provider: ths
+  free_window_days: 370
+  request_interval: 0.3
+  retries: 3
+
+# 东财概念题材：独立于 themes（theme_map.yaml 会整体覆盖 themes）
+concept:
+  enabled: true
+  history_start: "2023-01-01"
+  max_boards: 0          # 0=全部
+  request_interval: 0.2  # 每个板块请求间隔秒数
+  retries: 3
+  cache_dir: "data/cache/concept_boards"
+  # 活跃板块过滤：剔除宽泛风格/指数/事件类板块，避免污染周期与轮动排名
+  min_members: 8         # 成分股数量下限
+  max_members: 1000      # 成分股数量上限（融资融券/QFII 等宽泛板块通常远超）
+  exclude_keywords:      # 名称命中任一关键词即不活跃（大小写不敏感）
+    ["融资融券","深股通","沪股通","机构","基金","私募","外资","QFII","社保","保险","券商","信托",
+     "MSCI","富时","标普","标准普尔","中证","上证","深成","深证","创业板","科创","HS300","沪深300",
+     "AH股","AH","B股","H股","红筹","中概",
+     "昨日","今日","最近","热股","东方财富","人气","题材股","多板","首板","连板","涨停","跌停",
+     "高振幅","低振幅","换手","量能","新高","新低","百日","年内","历史","活跃股","热门股",
+     "强势股","弱势股","调研","连涨","连跌","成份","成分","标的","样本","连续亏损","亏损","扭亏","预增","预亏","预减","业绩",
+     "中报","年报","季报","高送转","分红","股息",
+     "次新股","次新","新股","转债","ST","举牌","重仓","增仓","减仓","加仓","增持","减持",
+     "回购","定增","增发","股权","破发","破净","破增发","超跌","小盘","中盘","大盘","微盘",
+     "低价","高价","百元","市盈率","市净率","贬值受益","外资背景","创投","参股","激励"]

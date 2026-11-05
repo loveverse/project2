@@ -15,7 +15,7 @@ RUN_COLS = [
 TRADE_COLS = [
     "run_id", "seq", "code", "name", "strategy", "stage", "buy_date", "sell_date",
     "buy_price", "sell_price", "shares", "ret", "hold_days", "auction_quality",
-    "param_version", "risk_amount", "reason",
+    "param_version", "risk_amount", "reason", "theme_tier", "role", "theme_confidence",
 ]
 EQUITY_COLS = ["run_id", "date", "equity", "cash", "market_value", "gross_exposure", "drawdown"]
 
@@ -85,6 +85,9 @@ def persist_run(db, cfg: dict, result: dict) -> None:
                 "param_version": t.get("param_version"),
                 "risk_amount": float(t.get("risk_amount", 0)),
                 "reason": t.get("reason"),
+                "theme_tier": t.get("theme_tier"),
+                "role": t.get("role"),
+                "theme_confidence": t.get("theme_confidence"),
             })
         db.upsert("backtest_trades", pd.DataFrame(rows), TRADE_COLS)
 

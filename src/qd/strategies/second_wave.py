@@ -31,12 +31,25 @@ class SecondWave(Strategy):
         ]
         for _, row in live.iterrows():
             code = str(row["code"])
+            theme = str(row.get("theme") or "")
             hist = ctx.hist(code)
             if len(hist) < 14:
                 continue
             setup = self._setup(hist, code, ctx)
             if setup is None:
+                setup = self._first_yin_setup(hist, code, ctx)
+            if setup is None:
                 continue
+            # v2 门控：退潮题材不做；无「二波启动」时必须有异动空间且资金认可达标
+            if ctx.v2_active:
+                if ctx.theme_tier(theme) == "退潮":
+                    continue
+                state = ctx.lifecycle_state(code, theme)
+                life = ctx.lifecycle_row(code, theme)
+                headroom = _num(life, "anomaly_headroom")
+                money = _num(life, "money_score")
+                if not (state == "二波启动" or (headroom > 0 and money >= 60.0)):
+                    continue
             out.append(self._score(ctx, row, setup))
         return sorted(out, key=lambda c: (-c.score, c.code))[: int(self.params.get("top_n", 5))]
 
@@ -92,6 +105,93 @@ class SecondWave(Strategy):
             "pullback_days": pullback_days,
             "trigger_zt": today_zt,
             "prior_anchor": is_prior_anchor,
+            "mode": "回调二波",
+        }
+
+    def _first_yin_setup(self, hist, code: str, ctx: StrategyContext) -> dict | None:
+        """首阴 → 次日放量阳包阴反包，或首阴后 3–5 日平台/MA10 企稳二波。"""
+        if len(hist) < 16:
+            return None
+        data = hist.reset_index(drop=True)
+        closes = data["close"].astype(float)
+        amounts = data["amount"].astype(float)
+        is_zt = data["is_zt"].astype(bool)
+        pct = data["pct_chg"].astype(float)
+        prev_closes = closes.iloc[:-1]
+        prev_pct = pct.iloc[:-1]
+        yin_indexes = [index for index in range(len(prev_pct)) if prev_pct.iloc[index] < 0]
+        if not yin_indexes:
+            return None
+        yin_idx = yin_indexes[-1]
+        run_start = yin_idx
+        while run_start > 0 and (
+            prev_pct.iloc[run_start - 1] > 0 or is_zt.iloc[run_start - 1]
+        ):
+            run_start -= 1
+        if yin_idx - run_start < 4:
+            return None
+        yin_close = float(prev_closes.iloc[yin_idx])
+        if float(prev_pct.iloc[yin_idx]) < -5.0:
+            return None
+        ma5 = float(prev_closes.iloc[max(0, yin_idx - 4): yin_idx + 1].mean())
+        ma10 = float(prev_closes.iloc[max(0, yin_idx - 9): yin_idx + 1].mean())
+        if yin_close < ma5:
+            return None
+        base_amount = float(amounts.iloc[max(0, yin_idx - 5): yin_idx].mean())
+        yin_amount = float(amounts.iloc[yin_idx])
+        if base_amount > 0 and yin_amount > base_amount * 0.8:
+            return None
+
+        offset = len(data) - 1 - yin_idx
+        if offset < 1 or offset > 5:
+            return None
+        today = data.iloc[-1]
+        today_close = float(today["close"])
+        today_pct = float(today["pct_chg"])
+        today_amount = float(today["amount"])
+        today_zt = bool(today["is_zt"])
+        prior_high = float(closes.iloc[max(0, yin_idx - 9): yin_idx + 1].max())
+        drawdown = 1 - today_close / prior_high if prior_high > 0 else 0
+        mode = ""
+        if offset == 1:
+            # 反包：放量阳包阴
+            if (
+                today_pct > 0
+                and today_close >= yin_close
+                and today_amount >= yin_amount * 1.3
+                and (today_zt or today_pct >= 5.0)
+            ):
+                mode = "首阴反包"
+        else:
+            boards_today = int(today["boards"])
+            if (
+                3 <= offset <= 5
+                and today_close >= ma10
+                and today_close >= prior_high * 0.9
+                and boards_today <= 2
+                and (today_zt or (today_pct >= 5.0 and today_amount >= base_amount * 1.3))
+            ):
+                mode = "首阴调整二波"
+        if not mode:
+            return None
+        if mode == "首阴反包":
+            if not (-0.05 <= drawdown <= 0.40):
+                return None
+        elif not (-0.03 <= drawdown <= 0.40):
+            return None
+        peak_board = int(data["boards"].astype(int).iloc[max(0, yin_idx - 9): yin_idx + 1].max())
+        pullback = data.iloc[yin_idx + 1:]
+        return {
+            "peak_board": peak_board,
+            "peak_idx": yin_idx,
+            "drawdown": drawdown,
+            "shrink": yin_amount / base_amount if base_amount > 0 else 1.0,
+            "pullback_low": float(pullback["low"].astype(float).min()) if not pullback.empty else yin_close,
+            "pullback_days": offset,
+            "trigger_zt": today_zt,
+            "prior_anchor": code in ctx.anchor_codes,
+            "mode": mode,
+            "first_yin_date": str(data.iloc[yin_idx].get("date") or ""),
         }
 
     def _score(self, ctx: StrategyContext, row, setup: dict) -> Candidate:
@@ -121,12 +221,21 @@ class SecondWave(Strategy):
             ctx,
             theme,
             [
-                f"首波最高 {setup['peak_board']} 板，回调 {setup['pullback_days']} 日，回撤 {setup['drawdown'] * 100:.0f}%",
+                f"形态「{setup.get('mode', '二波')}」：首波最高 {setup['peak_board']} 板，"
+                f"回调 {setup['pullback_days']} 日，回撤 {setup['drawdown'] * 100:.0f}%",
                 f"回调量能缩至峰值的 {setup['shrink'] * 100:.0f}%",
                 "今日涨停确认二波启动" if setup["trigger_zt"] else "今日涨幅≥5%且放量 1.3 倍，二波启动迹象",
             ],
         )
         risks = []
+        if ctx.v2_active:
+            life = ctx.lifecycle_row(str(row["code"]), theme)
+            headroom = _num(life, "anomaly_headroom")
+            state = str(life.get("state") or "")
+            if headroom > 0:
+                reasons.append(f"异动安全垫：距 10 日异动阈值仍有 {headroom:.1f}% 空间")
+            if state == "二波启动":
+                reasons.append("龙头生命周期「二波启动」：分歧后重新涨停且保留异动空间")
         if _flag(row, "is_one_word"):
             risks.append("一字板次日可能无法买入")
         if setup["shrink"] > 0.6:

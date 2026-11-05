@@ -76,6 +76,28 @@ def index_blocked(ctx: StrategyContext, params: dict[str, Any] | None) -> bool:
     return index_ret(ctx) < _index_threshold(ctx, params)
 
 
+def _theme_exempt(ctx: StrategyContext, theme: str) -> bool:
+    """启动/确认日的题材豁免指数共振闸门。"""
+    regime = str(ctx.market.get("reason_regime") or "")
+    if regime == "启动":
+        return True
+    return ctx.theme_tier(theme) in ("启动", "主线")
+
+
+def _zt_percentile(ctx: StrategyContext, theme: str) -> float:
+    """题材涨停家数在当日横截面上的分位；无数据返回 0。"""
+    themes = ctx.themes
+    if themes is None or themes.empty or "zt_count" not in themes.columns:
+        return 0.0
+    values = pd.to_numeric(themes["zt_count"], errors="coerce").fillna(0.0)
+    if len(values) < 5:
+        return 0.0
+    target = _num(ctx.theme_row(theme).get("zt_count"))
+    if target <= 0:
+        return 0.0
+    return float((values <= target).mean())
+
+
 def _evaluate(ctx: StrategyContext, cand: Candidate, params: dict[str, Any]) -> dict[str, Any]:
     """单只候选的共振检查；passed=False 表示 T 日收盘后放弃。"""
     theme = str(cand.theme or "")
@@ -85,6 +107,8 @@ def _evaluate(ctx: StrategyContext, cand: Candidate, params: dict[str, Any]) -> 
     cm20 = theme_20cm(ctx, theme)
     ret5 = ret_over(ctx.hist(cand.code), 5)
     amp = amplitude_10d(ctx, cand.code)
+    zt_pct = _zt_percentile(ctx, theme)
+    exempt = _theme_exempt(ctx, theme)
 
     min_zt = int(params.get("min_theme_zt", 8))
     min_board = int(params.get("min_theme_board", 0))
@@ -92,10 +116,14 @@ def _evaluate(ctx: StrategyContext, cand: Candidate, params: dict[str, Any]) -> 
     max_ret5 = float(params.get("max_ret5", 0.40))
     amp_limit = float(params.get("amplitude_10d_max", 0.09))
     amp_mult = float(params.get("amplitude_size_mult", 0.5))
+    zt_ok = zt_count >= min_zt or (zt_pct >= 0.90 and zt_count >= 3)
 
     reason = ""
-    if not tr or zt_count < min_zt:
-        reason = f"题材「{theme}」涨停 {zt_count} 家，不足批量涨停阈值 {min_zt}"
+    if not tr or not zt_ok:
+        reason = (
+            f"题材「{theme}」涨停 {zt_count} 家（横截面分位 {zt_pct:.0%}），"
+            f"未进入当日抱团前 10% 且不足 {min_zt} 家"
+        )
     elif min_board and max_board < min_board:
         reason = f"题材最高 {max_board} 板，不足抱团高度 {min_board}"
     elif require_20cm and cm20 < 1:
@@ -109,6 +137,8 @@ def _evaluate(ctx: StrategyContext, cand: Candidate, params: dict[str, Any]) -> 
         "reason": reason,
         "index_ret": round(index_ret(ctx), 4),
         "theme_zt": zt_count,
+        "theme_zt_pct": round(zt_pct, 4),
+        "exempt": exempt,
         "theme_20cm": cm20,
         "theme_max_board": max_board,
         "ret5": round(ret5, 4),
@@ -129,27 +159,36 @@ def apply(
 
     threshold = _index_threshold(ctx, params)
     current = index_ret(ctx)
-    if current < threshold:
+    has_exempt = any(_theme_exempt(ctx, str(cand.theme or "")) for cand in candidates)
+    if current < threshold and not has_exempt:
         return []
 
     out: list[Candidate] = []
+    index_ok = current >= threshold
     for cand in candidates:
+        if not index_ok and not _theme_exempt(ctx, str(cand.theme or "")):
+            continue
         info = _evaluate(ctx, cand, params)
         if not info["passed"]:
             continue
         cand.meta["resonance"] = {
             key: info[key]
             for key in (
-                "index_ret", "theme_zt", "theme_20cm", "theme_max_board",
-                "ret5", "amplitude_10d",
+                "index_ret", "theme_zt", "theme_zt_pct", "theme_20cm",
+                "theme_max_board", "ret5", "amplitude_10d",
             )
         }
         cand.meta["size_mult"] = info["size_mult"]
         cand.position_hint = round(float(cand.position_hint) * info["size_mult"], 4)
-        cand.reasons.append(
-            f"T 日指数 +{current:.2f}% 共振，题材「{cand.theme}」涨停 {info['theme_zt']} 家"
-            f"（20cm {info['theme_20cm']} 只），符合拿先手条件"
-        )
+        if info["exempt"]:
+            cand.reasons.append(
+                f"题材「{cand.theme}」处于启动/确认阶段，豁免指数共振闸门"
+            )
+        else:
+            cand.reasons.append(
+                f"T 日指数 +{current:.2f}% 共振，题材「{cand.theme}」涨停 {info['theme_zt']} 家"
+                f"（20cm {info['theme_20cm']} 只），符合拿先手条件"
+            )
         if info["size_mult"] < 1.0:
             cand.risks.append(
                 f"近 10 日平均振幅 {info['amplitude_10d'] * 100:.1f}%，波动偏大，仓位按 {info['size_mult']:.0%} 执行"

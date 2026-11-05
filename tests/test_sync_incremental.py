@@ -130,3 +130,43 @@ def test_sync_history_job_endpoint(client, monkeypatch):
     assert status is not None
     assert status["status"] == "done"
     assert status["result"]["daily_bars"] == 5
+
+
+def test_repair_day_gaps_includes_bj_and_is_idempotent(tmp_db, monkeypatch):
+    """收盘后缺口回补：覆盖北交所缺失代码，停牌股空结果不报错。"""
+    from qd.sync.daily_sync import repair_day_gaps
+
+    basic = basic_frame({"600000": ("A", "半导体"), "600001": ("B", "半导体")})
+    basic = pd.concat([
+        basic,
+        pd.DataFrame([{
+            "code": "830799", "name": "北交所股", "board": "bj", "industry": "",
+            "list_date": "2020-01-01", "out_date": "", "is_st": False, "source": "test",
+        }]),
+    ], ignore_index=True)
+    tmp_db.upsert("stock_basic", basic, BASIC_COLS)
+    tmp_db.upsert(
+        "daily_bars",
+        pd.DataFrame([make_bar(D2, "600000", "A", 10.0, 10.0)]),
+        BARS_COLS,
+    )
+    seen: dict[str, list[tuple[str, str]]] = {}
+
+    def fake_gap_many(gaps, workers=6, on_progress=None, is_st=None, timeout=None):
+        seen.update(gaps)
+        # 830799 在上游无数据（模拟老代码/停牌），只有 600001 能回补
+        if "600001" not in gaps:
+            return pd.DataFrame()
+        return pd.DataFrame([make_bar(D2, "600001", "B", 10.0, 10.0)])
+
+    monkeypatch.setattr(history_sync.akshare_history, "daily_gap_many", fake_gap_many)
+
+    result = repair_day_gaps(tmp_db, D2)
+    assert result == {"missing": 2, "written": 1, "empty": 1}
+    assert set(seen) == {"600001", "830799"}
+    assert int(tmp_db.query(
+        "SELECT COUNT(*) AS n FROM daily_bars WHERE date = ?", (D2,)
+    ).iloc[0]["n"]) == 2
+
+    # 再次执行只剩上游永久无数据的 830799，不重复写库
+    assert repair_day_gaps(tmp_db, D2) == {"missing": 1, "written": 0, "empty": 1}

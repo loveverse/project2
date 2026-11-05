@@ -6,11 +6,28 @@ export const STAGE_COLORS: Record<string, string> = {
   高潮: '#ef4444',
   分歧: '#eab308',
   退潮: '#22c55e',
-  混沌: '#a855f7'
+  混沌: '#a855f7',
+  数据不足: '#64748b',
+  // 盘中预估阶段（不改动已有键）
+  升温: '#f97316',
+  延续: '#38bdf8',
+  降温: '#22c55e'
 }
 
 export function stageColor(stage?: string) {
   return STAGE_COLORS[stage || ''] || '#a855f7'
+}
+
+// 板块六阶段顺序：与后端 cycle_stage 取值一致，数据不足排最后
+export const CYCLE_STAGE_ORDER = ['冰点', '启动', '发酵', '高潮', '分歧', '退潮', '数据不足']
+
+export function cycleStageColor(stage?: string) {
+  return STAGE_COLORS[stage || ''] || STAGE_COLORS['数据不足']
+}
+
+export function cycleStageIndex(stage?: string) {
+  const index = CYCLE_STAGE_ORDER.indexOf(stage || '')
+  return index < 0 ? CYCLE_STAGE_ORDER.length - 1 : index
 }
 
 export function num(value: any, digits = 0) {

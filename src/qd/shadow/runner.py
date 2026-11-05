@@ -32,18 +32,21 @@ def run_shadow(
     write: bool = True,
 ) -> dict[str, Any]:
     """返回 passed / old / new / comparison；异常一律视为不通过。"""
+    from qd.backtest.data import MarketData
     from qd.backtest.engine import run_backtest
 
     start, stop = shadow_window(db, end, window)
     shadow_id = f"sh_{str(stop).replace('-', '')}_{int(window)}"
     try:
+        # 旧/新参数共用同一份行情数据，省掉一次完整的数据准备
+        md = MarketData.load(db, start, stop, cfg=cfg)
         old_res = run_backtest(
             db, apply_params(cfg, old_params), start, stop, write=False,
-            run_id=f"{shadow_id}_old", adaptive=False,
+            run_id=f"{shadow_id}_old", adaptive=False, md=md,
         )
         new_res = run_backtest(
             db, apply_params(cfg, new_params), start, stop, write=False,
-            run_id=f"{shadow_id}_new", adaptive=False,
+            run_id=f"{shadow_id}_new", adaptive=False, md=md,
         )
         comparison = compare_metrics(old_res.get("metrics", {}), new_res.get("metrics", {}), cfg)
         result = {

@@ -1,0 +1,90 @@
+# 三层题材分类：L1 大方向 / L2 炒作题材（唯一计数单位）/ L3 个股催化标签。
+# 风格、指数、资金属性只作为个股属性展示，不进入 L2 炒作题材计数。
+# L2 的 parent 用于 theme_rows 的 parent_id；index_code 为现有板块代码，可留空。
+version: "2026.1"
+style_keywords: [HS300_, HS300, 上证50_, 沪深300, 融资融券, 沪股通, 深股通, MSCI, MSCI中国,
+  富时罗素, 标普, 标准普尔, 基金重仓, 基金增仓, 基金减仓, 机构重仓, 券商金股, 百元股,
+  大盘股, 小盘股, 微利股, 权重股, 行业龙头, 高成长股, 破增发价股, 独角兽, 中特估, 贬值受益,
+  央视50_, 深成500, 深证100R, 创业成份, 创业板综, 宁组合, 茅指数, AH股, 大盘成长,
+  外资背景, 股权分散, 保险新进, 东方财富热股, 科技风格, 医药医疗风格]
+l1:
+  - name: 科技
+    aliases: [科技, TMT, 数字经济]
+  - name: 高端制造
+    aliases: [高端制造, 智能制造, 新质生产力]
+  - name: 通信
+    aliases: [通信技术, 5G概念, F5G概念, 光纤概念, 光通信, 激光通信, 通信]
+  - name: 新能源
+    aliases: [新能源, 新能源车, 电池技术, 锂电池概念, 储能概念, 光伏概念, 风能, 绿色电力]
+  - name: 医药
+    aliases: [医药, 生物医药, 医疗器械概念, 医疗服务, 中药概念, 减肥药]
+  - name: 消费
+    aliases: [消费, 大消费, 白酒, 食品饮料, 新零售, 电商概念, 宠物经济, 婴童概念, 养老概念, 文娱消费]
+  - name: 农业
+    aliases: [农业, 农产品加工]
+  - name: 化工
+    aliases: [化工, 化学制品, 新材料]
+  - name: 地产基建
+    aliases: [地产, 房地产, 基建, 建筑, 水泥, 钢铁]
+  - name: 金融
+    aliases: [金融, 券商, 银行, 保险]
+  - name: 政策区域
+    aliases: [一带一路, 西部大开发, 长江三角, 雄安新区, 国企改革, 中特估, 央企, 国企, 国资, 海峡两岸]
+  - name: 汽车
+    aliases: [汽车, 汽车整车, 乘用车, 商用车]
+  - name: 有色
+    aliases: [有色金属, 小金属, 贵金属]
+  - name: 环保
+    aliases: [环保, 节能环保, 碳中和, 污水处理]
+l2:
+  - {name: 人工智能, aliases: [AI, 人工智能, AI应用, 大模型, 多模态AI, AIGC概念, ChatGPT概念, AI智能体, 端侧AI, AI Agent, 智能体], parent: 科技}
+  - {name: 半导体, aliases: [半导体, 半导体概念, 芯片, 国产芯片, 集成电路], parent: 科技}
+  - {name: 算力, aliases: [算力, 算力概念, 数据中心, 服务器, 东数西算], parent: 科技}
+  - {name: 机器人, aliases: [机器人, 机器人概念, 人形机器人, 工业机器人, 服务机器人], parent: 高端制造}
+  - {name: 军工, aliases: [军工, 军工概念, 大军工, 国防军工], parent: 高端制造}
+  - {name: 商业航天, aliases: [商业航天, 航天, 火箭, 卫星互联网, 卫星通信, 低轨卫星], parent: 高端制造}
+  - {name: 传媒, aliases: [传媒, 游戏, 影视, 短剧, 文化传媒], parent: 消费}
+  - {name: 光模块, aliases: [光模块, 光通信模块, CPO, CPO概念, 光模块(CPO), 800G, 1.6T], index_code: BK1128, parent: 通信}
+  - {name: PCB, aliases: [PCB, 印制电路板], index_code: BK0877, parent: 半导体}
+  - {name: 液冷, aliases: [液冷, 液冷服务器], index_code: BK1138, parent: 算力}
+  - {name: 并购重组, aliases: [并购重组, 重组, 资产重组, 借壳, 收购, 拟收购, 跨界转型, 资产出售, 资产注入, 定增, 再融资], event: true}
+  - {name: 生肖炒作, aliases: [生肖, 蛇年, 马年, 龙年, 生肖炒作, “羊”字辈, 羊字辈, 字辈], event: true}
+  - {name: 业绩预增, aliases: [业绩预增, 业绩超预期, 预增, 三季报增长, 三季报高增, 三季报预增, 第三季度净利增长, 半年报增长, 年报增长, 业绩增长, 净利润增长, 扭亏为盈, 业绩扭亏, 一季报增长, 中报增长, 中报扭亏, 年报扭亏, 一季报扭亏, 净利润扭亏], event: true}
+  - {name: 摘帽, aliases: [摘帽, 撤销ST], event: true}
+  - {name: 次新股, aliases: [次新股, 新股], event: true}
+  - {name: 高送转, aliases: [高送转, 分红送转], event: true}
+  - {name: 创新药, aliases: [创新药, 创新药概念, 新药, 生物制品], parent: 医药}
+  - {name: CRO, aliases: [CRO, CXO], parent: 医药}
+  - {name: 固态电池, aliases: [固态电池, 半固态电池], parent: 新能源}
+  - {name: 种业, aliases: [种业, 转基因, 粮食安全], parent: 农业}
+  - {name: 养殖, aliases: [养殖业, 生猪, 禽类, 水产], parent: 农业}
+  - {name: 黄金, aliases: [黄金, 黄金概念, 金价], parent: 有色}
+  - {name: 存储芯片, aliases: [存储芯片, HBM, DRAM, 闪存芯片], parent: 半导体}
+  - {name: 半导体设备, aliases: [半导体设备, 光刻机, 刻蚀机, 薄膜沉积], parent: 半导体}
+  - {name: 先进封装, aliases: [先进封装, Chiplet, 封装测试], parent: 半导体}
+  - {name: 算力租赁, aliases: [算力租赁, IDC, 智算中心], parent: 算力}
+  - {name: 铜缆高速连接, aliases: [铜缆高速连接, 高速铜连接, 铜缆], parent: 算力}
+  - {name: 华为概念, aliases: [华为概念, 华为产业链, 鸿蒙, 鸿蒙概念, 欧拉], parent: 人工智能}
+  - {name: 消费电子, aliases: [消费电子, 苹果概念, AI手机, AI眼镜, 智能穿戴], parent: 消费}
+  - {name: 低空经济, aliases: [低空经济, 飞行汽车, eVTOL, 无人机], parent: 军工}
+  - {name: 机器人执行器, aliases: [机器人执行器, 减速器, 谐波减速器, 灵巧手], parent: 机器人}
+  - {name: 稀土永磁, aliases: [稀土永磁, 稀土, 永磁], parent: 有色}
+  - {name: 电力, aliases: [电力, 虚拟电厂, 智能电网, 特高压], parent: 新能源}
+  - {name: 充电桩, aliases: [充电桩, 换电概念, 快充], parent: 新能源}
+  - {name: 汽车零部件, aliases: [汽车零部件, 一体化压铸, 线控底盘], parent: 汽车}
+  - {name: 卫星互联网, aliases: [卫星互联网, 卫星通信, 低轨卫星], parent: 军工}
+  - {name: 核聚变, aliases: [核聚变, 可控核聚变], parent: 新能源}
+  - {name: 合成生物, aliases: [合成生物, 合成生物学], parent: 医药}
+  - {name: 谷子经济, aliases: [谷子经济, 二次元, IP经济], parent: 消费}
+  - {name: 化债, aliases: [化债, 地方债务], parent: 金融}
+  - {name: 水利建设, aliases: [水利建设, 水利, 抽水蓄能], parent: 地产基建}
+l3_keywords: [中标, 签署, 订单, 合同, 涨价, 提价, 停产, 复产, 获批, 临床, 专利, 新品, 发布,
+  量产, 供货, 合作, 投资, 增资, 设立, 分拆, 上市, 回购, 定增, 股权转让, 补贴, 政策, 规划,
+  突破, 首台, 首套]
+aliases:
+  光通信模块: 光模块
+  CPO概念: 光模块
+  CPO: 光模块
+  光通信: 通信
+  液冷服务器: 液冷
+  HS300: HS300_

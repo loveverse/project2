@@ -9,6 +9,10 @@ from typing import Any
 
 import pandas as pd
 
+from qd.logging import get_logger
+
+log = get_logger("chan.segments")
+
 _CN_NUM = ("一", "二", "三", "四", "五", "六", "七", "八", "九", "十")
 
 
@@ -21,13 +25,25 @@ def _num(value) -> float | None:
         return None
 
 
-def _prepare(bars: pd.DataFrame) -> pd.DataFrame:
+def _fractal_brief(fractal: dict[str, Any] | None) -> str:
+    if not fractal:
+        return "无"
+    return f"{fractal.get('type')}@{fractal.get('date')}:{fractal.get('price')}"
+
+
+def prepare_bars(bars: pd.DataFrame) -> pd.DataFrame:
     """标准化输入：date 转 ISO 字符串，high/low 转数值，过滤空值并按日期升序。"""
     if bars is None or not isinstance(bars, pd.DataFrame):
+        log.warning("K 线标准化：输入不是 DataFrame，返回空 K 线")
         return pd.DataFrame(columns=["date", "high", "low", "open", "close"])
     if any(col not in bars.columns for col in ("date", "high", "low")):
+        log.warning(
+            "K 线标准化：缺少必要列 date/high/low，实际列=%s",
+            list(bars.columns),
+        )
         return pd.DataFrame(columns=["date", "high", "low", "open", "close"])
 
+    source_rows = len(bars)
     frame = bars.copy()
     frame["date"] = frame["date"].astype(str).str.slice(0, 10)
     for col in ("high", "low", "open", "close"):
@@ -37,8 +53,16 @@ def _prepare(bars: pd.DataFrame) -> pd.DataFrame:
     frame = frame.dropna(subset=["high", "low"])
     frame = frame[frame["high"] >= frame["low"]]
     if frame.empty:
+        log.warning("K 线标准化：输入 %d 行，过滤后为空", source_rows)
         return pd.DataFrame(columns=["date", "high", "low", "open", "close"])
     frame = frame.sort_values("date", kind="stable").reset_index(drop=True)
+    log.debug(
+        "K 线标准化：输入 %d 行 → 有效 %d 行，%s ~ %s",
+        source_rows,
+        len(frame),
+        frame["date"].iloc[0],
+        frame["date"].iloc[-1],
+    )
     return frame
 
 
@@ -55,8 +79,14 @@ def _default_direction(row: pd.Series) -> str:
     return "up" if high > low else "down"
 
 
-def _merge_prepared(frame: pd.DataFrame) -> list[dict[str, Any]]:
+def merge_bars(frame: pd.DataFrame) -> list[dict[str, Any]]:
     """包含关系合并。合并 K 线记录极端价格对应的真实日期。"""
+    if frame is None or not isinstance(frame, pd.DataFrame) or frame.empty:
+        log.debug("包含处理：输入为空，返回 0 根合并 K 线")
+        return []
+    if any(col not in frame.columns for col in ("date", "high", "low")):
+        log.warning("包含处理：缺少 date/high/low 列，返回 0 根合并 K 线")
+        return []
     merged: list[dict[str, Any]] = []
     for idx in range(len(frame)):
         row = frame.iloc[idx]
@@ -125,17 +155,27 @@ def _merge_prepared(frame: pd.DataFrame) -> list[dict[str, Any]]:
             "high_date": high_date, "low_date": low_date,
             "direction": trend, "end_idx": idx,
         })
+    log.debug(
+        "包含处理：原始 K 线 %d 根 → 合并 K 线 %d 根，%s ~ %s",
+        len(frame),
+        len(merged),
+        merged[0]["high_date"] if merged else "",
+        merged[-1]["high_date"] if merged else "",
+    )
     return merged
 
 
 def _merge_contained(bars: pd.DataFrame) -> list[dict[str, Any]]:
     """测试用入口：对原始 bars 做标准化并返回包含处理后的合并 K 线。"""
-    frame = _prepare(bars)
-    return _merge_prepared(frame)
+    frame = prepare_bars(bars)
+    return merge_bars(frame)
 
 
-def _fractals(merged: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def detect_fractals(merged: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """三根合并 K 线识别顶/底分型，并压缩为顶底交替序列。"""
+    if not merged or len(merged) < 3:
+        log.debug("分型识别：合并 K 线不足 3 根（实际 %d 根），返回空", len(merged or []))
+        return []
     raw: list[dict[str, Any]] = []
     for idx in range(1, len(merged) - 1):
         left, mid, right = merged[idx - 1], merged[idx], merged[idx + 1]
@@ -163,6 +203,16 @@ def _fractals(merged: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 compressed[-1] = fractal
             continue
         compressed.append(fractal)
+    log.debug(
+        "分型识别：合并 K 线 %d 根 → 原始分型 %d 个 → 顶底交替 %d 个，首%s 末%s",
+        len(merged),
+        len(raw),
+        len(compressed),
+        _fractal_brief(compressed[0]) if compressed else "无",
+        _fractal_brief(compressed[-1]) if compressed else "无",
+    )
+    for index, fractal in enumerate(compressed, start=1):
+        log.debug("分型%d：%s", index, _fractal_brief(fractal))
     return compressed
 
 
@@ -172,9 +222,12 @@ def _more_extreme(candidate: dict[str, Any], current: dict[str, Any]) -> bool:
     return candidate["price"] < current["price"]
 
 
-def _strokes(fractals: list[dict[str, Any]], min_stroke_gap: int) -> list[dict[str, Any]]:
+def build_strokes(
+    fractals: list[dict[str, Any]], min_stroke_gap: int = 4
+) -> list[dict[str, Any]]:
     """分型连笔：同类型取更极端，异类型需满足最小间隔与价格方向。"""
     if not fractals:
+        log.debug("笔构建：分型为空，返回 0 根笔")
         return []
     gap = max(1, int(min_stroke_gap))
     strokes: list[dict[str, Any]] = []
@@ -209,7 +262,27 @@ def _strokes(fractals: list[dict[str, Any]], min_stroke_gap: int) -> list[dict[s
             "end_price": fractal["price"],
         })
         current = fractal
+    log.debug(
+        "笔构建：分型 %d 个 → 笔 %d 根（最小间隔 %d），首%s 末%s",
+        len(fractals),
+        len(strokes),
+        gap,
+        _stroke_brief(strokes[0]) if strokes else "无",
+        _stroke_brief(strokes[-1]) if strokes else "无",
+    )
+    for index, stroke in enumerate(strokes, start=1):
+        log.debug("笔%d：%s", index, _stroke_brief(stroke))
     return strokes
+
+
+def _stroke_brief(stroke: dict[str, Any] | None) -> str:
+    if not stroke:
+        return "无"
+    return (
+        f"{stroke.get('direction')} "
+        f"{stroke.get('start_date')}@{stroke.get('start_price')}"
+        f"→{stroke.get('end_date')}@{stroke.get('end_price')}"
+    )
 
 
 def _group_direction(group: list[dict[str, Any]]) -> str:
@@ -263,9 +336,17 @@ def _finalize(
     return result
 
 
-def _build_segments(
-    strokes: list[dict[str, Any]], frame: pd.DataFrame, min_segment_strokes: int
+def build_segments(
+    strokes: list[dict[str, Any]],
+    frame: pd.DataFrame,
+    min_segment_strokes: int = 3,
 ) -> list[dict[str, Any]]:
+    if frame is None or not isinstance(frame, pd.DataFrame) or "date" not in frame.columns:
+        log.warning("段构建：frame 缺少 date 列，按空 frame 处理")
+        frame = pd.DataFrame(columns=["date", "high", "low"])
+    if not strokes:
+        log.debug("段构建：笔为空，返回 0 个段")
+        return []
     size = max(1, int(min_segment_strokes))
     parsed: list[dict[str, Any]] = []
     total = len(strokes)
@@ -314,7 +395,30 @@ def _build_segments(
     elif parsed:
         parsed[-1]["is_open"] = False
 
-    return _finalize(parsed, frame)
+    result = _finalize(parsed, frame)
+    log.debug(
+        "段构建：笔 %d 根 → 段 %d 个（最小 %d 笔），首%s 末%s",
+        total,
+        len(result),
+        size,
+        _segment_brief(result[0]) if result else "无",
+        _segment_brief(result[-1]) if result else "无",
+    )
+    for segment in result:
+        log.debug("段%d：%s", segment["index"], _segment_brief(segment))
+    return result
+
+
+def _segment_brief(segment: dict[str, Any] | None) -> str:
+    if not segment:
+        return "无"
+    return (
+        f"{segment.get('label')} {segment.get('direction')} "
+        f"{segment.get('start_date')}@{segment.get('start_price')}"
+        f"→{segment.get('end_date')}@{segment.get('end_price')}"
+        f" 幅{segment.get('change_pct')}% 笔{segment.get('strokes')}"
+        f"{' 未完成' if segment.get('is_open') else ''}"
+    )
 
 
 def compute_segments(
@@ -324,18 +428,40 @@ def compute_segments(
 ) -> list[dict]:
     """简化缠论段识别；数据不足或无有效结构时返回空列表，不抛异常。"""
     try:
-        frame = _prepare(bars)
+        frame = prepare_bars(bars)
         if frame.empty or len(frame) < 10:
+            log.debug("段计算：K 线 %d 根，少于最小样本 10 根，返回空", len(frame))
             return []
-        merged = _merge_prepared(frame)
+        merged = merge_bars(frame)
         if len(merged) < 3:
+            log.debug("段计算：合并 K 线仅 %d 根，少于 3 根，返回空", len(merged))
             return []
-        fractals = _fractals(merged)
+        fractals = detect_fractals(merged)
         if not fractals:
+            log.debug("段计算：未识别到有效分型，返回空")
             return []
-        strokes = _strokes(fractals, min_stroke_gap)
+        strokes = build_strokes(fractals, min_stroke_gap)
         if not strokes:
+            log.debug("段计算：未形成有效笔，返回空")
             return []
-        return _build_segments(strokes, frame, min_segment_strokes)
+        result = build_segments(strokes, frame, min_segment_strokes)
+        log.debug(
+            "段计算完成：K线%d → 合并%d → 分型%d → 笔%d → 段%d",
+            len(frame),
+            len(merged),
+            len(fractals),
+            len(strokes),
+            len(result),
+        )
+        return result
     except Exception:  # noqa: BLE001 - 算法接口约定：任何异常都降级为空结果
+        log.warning("段计算异常，降级为空结果", exc_info=True)
         return []
+
+
+# 兼容既有私有入口（测试与历史调用）
+_prepare = prepare_bars
+_merge_prepared = merge_bars
+_fractals = detect_fractals
+_strokes = build_strokes
+_build_segments = build_segments

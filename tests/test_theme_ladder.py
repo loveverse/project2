@@ -127,3 +127,22 @@ def test_ladder_empty_date(client):
     assert body["available"] is False
     assert body["themes"] == []
     assert body["stocks"] == []
+
+
+def test_ladder_accepts_new_theme_columns(client):
+    """新增概念/周期字段不影响旧字段与排序。"""
+    _seed()
+    db = deps.get_database()
+    db.execute(
+        "UPDATE theme_daily SET theme_code = 'IND_机器人', theme_source = 'industry', "
+        "quality = 'industry', leader_state = '涨停', catch_up_count = 4, "
+        "cycle_stage = '发酵', cycle_score = 80, heat_pct = 0.8 WHERE theme = '机器人'"
+    )
+    body = client.get(f"/api/themes/ladder?date={DAY}").json()
+    assert body["available"] is True
+    assert body["total_zt"] == 8
+    assert body["active_themes"] == 2
+    labels = {t["theme"]: t for t in body["themes"]}
+    assert labels["机器人"]["zt_count"] == 5
+    assert labels["机器人"]["leader_code"] == "600001"
+    assert body["stocks"][0]["code"] == "600001"

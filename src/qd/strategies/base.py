@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 import pandas as pd
 
+from qd.features.theme_view import attach_primary_theme, parse_json, strength_view
 from qd.store.db import Database
 from qd.utils.symbols import limit_percent
 
@@ -83,6 +84,17 @@ def _flag(row: Any, key: str) -> bool:
     return bool(value) if value is not None and not pd.isna(value) else False
 
 
+def _text(value: Any) -> str:
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return str(value).strip()
+
+
 @dataclass
 class StrategyContext:
     date: str
@@ -95,11 +107,22 @@ class StrategyContext:
     config: dict[str, Any]
     lookback: int = 45
     history_fn: Callable[[str], pd.DataFrame] | None = None
+    theme_v2: pd.DataFrame = field(default_factory=pd.DataFrame)
+    theme_roles: pd.DataFrame = field(default_factory=pd.DataFrame)
+    mainline: pd.DataFrame = field(default_factory=pd.DataFrame)
+    lifecycle: pd.DataFrame = field(default_factory=pd.DataFrame)
+    membership: pd.DataFrame = field(default_factory=pd.DataFrame)
+    catchup: pd.DataFrame = field(default_factory=pd.DataFrame)
 
     # -- 查询 ---------------------------------------------------------
     @property
     def stage(self) -> str:
         return str(self.market.get("stage") or "混沌")
+
+    @property
+    def v2_active(self) -> bool:
+        """v2 强度表非空时，四个策略才启用新的题材/角色/生命周期门控。"""
+        return self.theme_v2 is not None and not self.theme_v2.empty
 
     def row(self, code: str) -> pd.Series | None:
         if self.features.empty:
@@ -113,6 +136,119 @@ class StrategyContext:
         hit = self.themes[self.themes["theme"].astype(str) == str(theme)]
         return {} if hit.empty else hit.iloc[0].to_dict()
 
+    @staticmethod
+    def _theme_hit(frame: pd.DataFrame, theme: str) -> dict[str, Any]:
+        """在任意 v2 表中按题材名或题材 ID 命中一行；找不到返回空字典。"""
+        if frame is None or frame.empty or not theme:
+            return {}
+        key = str(theme)
+        for col in ("theme", "theme_name"):
+            if col in frame.columns:
+                hit = frame[frame[col].astype(str) == key]
+                if not hit.empty:
+                    return hit.iloc[0].to_dict()
+        for col in ("theme_code", "theme_id"):
+            if col in frame.columns:
+                hit = frame[frame[col].astype(str) == key]
+                if not hit.empty:
+                    return hit.iloc[0].to_dict()
+        return {}
+
+    def theme_v2_row(self, theme: str) -> dict[str, Any]:
+        return self._theme_hit(self.theme_v2, theme)
+
+    def theme_tier(self, theme: str) -> str:
+        """主线状态：优先 ``theme_mainline_daily``，缺失时退回 v2 强度的 theme_state。"""
+        row = self._theme_hit(self.mainline, theme)
+        if row:
+            return _text(row.get("tier"))
+        row = self.theme_v2_row(theme)
+        return _text(row.get("theme_state")) or _text(row.get("tier"))
+
+    def is_mainline(self, theme: str) -> bool:
+        return self.theme_tier(theme) == "主线"
+
+    def _lifecycle_hit(self, code: str, theme: str = "") -> dict[str, Any]:
+        if self.lifecycle is None or self.lifecycle.empty:
+            return {}
+        life = self.lifecycle
+        mask = life["code"].astype(str) == str(code) if "code" in life.columns else None
+        if mask is None:
+            return {}
+        if theme:
+            key = str(theme)
+            theme_mask = pd.Series(False, index=life.index)
+            for col in ("theme_name", "theme_id"):
+                if col in life.columns:
+                    theme_mask |= life[col].astype(str) == key
+            hit = life[mask & theme_mask]
+            if not hit.empty:
+                return hit.iloc[0].to_dict()
+        hit = life[mask]
+        return {} if hit.empty else hit.iloc[0].to_dict()
+
+    def lifecycle_row(self, code: str, theme: str = "") -> dict[str, Any]:
+        return self._lifecycle_hit(code, theme)
+
+    def lifecycle_state(self, code: str, theme: str = "") -> str:
+        return _text(self._lifecycle_hit(code, theme).get("state"))
+
+    def theme_role(self, code: str, theme: str) -> dict[str, Any]:
+        if self.theme_roles is None or self.theme_roles.empty:
+            return {}
+        roles = self.theme_roles
+        if "code" not in roles.columns:
+            return {}
+        mask = roles["code"].astype(str) == str(code)
+        key = str(theme)
+        theme_mask = pd.Series(False, index=roles.index)
+        for col in ("theme_id", "theme_name"):
+            if col in roles.columns:
+                theme_mask |= roles[col].astype(str) == key
+        hit = roles[mask & theme_mask]
+        if hit.empty and theme and "theme_id" in roles.columns:
+            # theme_role_daily 只有 theme_id；用 v2 强度/主线表把题材名解析成 ID 再查
+            v2_row = self.theme_v2_row(theme)
+            resolved = (
+                _text(v2_row.get("theme_code"))
+                or _text(v2_row.get("theme_id"))
+                or _text(self._theme_hit(self.mainline, theme).get("theme_id"))
+            )
+            if resolved:
+                hit = roles[mask & (roles["theme_id"].astype(str) == resolved)]
+        if hit.empty:
+            return {}
+        hit = hit.sort_values("role_rank", kind="stable") if "role_rank" in hit.columns else hit
+        return hit.iloc[0].to_dict()
+
+    def quadrant(self, code: str, theme: str) -> str:
+        """从 ``theme_role_daily.metrics_json`` 取双轴四象限；解析失败退回生命周期表。"""
+        metrics = parse_json(self.theme_role(code, theme).get("metrics_json"))
+        label = _text(metrics.get("quadrant"))
+        if label:
+            return label
+        return _text(self._lifecycle_hit(code, theme).get("quadrant"))
+
+    def role_of(self, code: str, theme: str) -> str:
+        return _text(self.theme_role(code, theme).get("role"))
+
+    def primary_theme_of(self, code: str) -> str:
+        code = str(code)
+        if self.membership is not None and not self.membership.empty:
+            mem = self.membership
+            if {"code", "membership_type"}.issubset(mem.columns):
+                core = mem[
+                    (mem["code"].astype(str) == code)
+                    & (mem["membership_type"].astype(str).str.lower() == "core")
+                ]
+                if not core.empty:
+                    row = core.iloc[0]
+                    name = _text(row.get("theme_name")) or _text(row.get("theme_id"))
+                    if name:
+                        return name
+        row = self.row(code)
+        return "" if row is None else _text(row.get("theme"))
+
     def hist(self, code: str) -> pd.DataFrame:
         code = str(code)
         df = self.history.get(code)
@@ -123,6 +259,35 @@ class StrategyContext:
         return pd.DataFrame()
 
     # -- 构造 ---------------------------------------------------------
+    @staticmethod
+    def _query_or_empty(db: Database, sql: str, params: tuple) -> pd.DataFrame:
+        try:
+            frame = db.query(sql, params)
+            return pd.DataFrame() if frame is None else frame
+        except Exception:  # noqa: BLE001 - v2 表尚未建好时降级为空
+            return pd.DataFrame()
+
+    @classmethod
+    def _load_v2(
+        cls, db: Database, date: str
+    ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        strength = cls._query_or_empty(
+            db, "SELECT * FROM theme_strength_daily WHERE date = ?", (date,)
+        )
+        roles = cls._query_or_empty(
+            db, "SELECT * FROM theme_role_daily WHERE date = ?", (date,)
+        )
+        mainline = cls._query_or_empty(
+            db, "SELECT * FROM theme_mainline_daily WHERE date = ?", (date,)
+        )
+        lifecycle = cls._query_or_empty(
+            db, "SELECT * FROM leader_lifecycle_daily WHERE date = ?", (date,)
+        )
+        membership = cls._query_or_empty(
+            db, "SELECT * FROM theme_membership_daily WHERE date = ?", (date,)
+        )
+        return strength, roles, mainline, lifecycle, membership
+
     @classmethod
     def load(cls, db: Database, cfg: dict[str, Any], date: str, lookback: int = 45) -> "StrategyContext":
         date = str(date)[:10]
@@ -134,8 +299,30 @@ class StrategyContext:
         regime_df = db.query("SELECT * FROM regime_daily WHERE date = ?", (date,))
         regime = {} if regime_df.empty else regime_df.iloc[0].to_dict()
 
-        themes = db.query("SELECT * FROM theme_daily WHERE date = ? ORDER BY heat DESC", (date,))
+        # 旧策略只读取行业题材行；概念题材行（theme_source='concept'）走新的板块研究 API，
+        # 避免概念板块候选混入旧策略导致回测口径漂移。
+        legacy_themes = db.query(
+            "SELECT * FROM theme_daily WHERE date = ? "
+            "AND COALESCE(theme_source, '') <> 'concept' ORDER BY heat DESC",
+            (date,),
+        )
         features = db.query("SELECT * FROM stock_daily_features WHERE date = ?", (date,))
+
+        # v2 题材表：强度/角色/主线/生命周期/归属；任一表缺失时按空表降级
+        theme_v2, theme_roles, mainline, lifecycle, membership = cls._load_v2(db, date)
+        if theme_v2.empty:
+            themes = legacy_themes
+        else:
+            if not mainline.empty and "tier" not in theme_v2.columns:
+                theme_v2 = theme_v2.merge(
+                    mainline[["theme_id", "tier"]].drop_duplicates("theme_id"),
+                    on="theme_id",
+                    how="left",
+                    sort=False,
+                )
+            themes = strength_view(theme_v2, lifecycle)
+        if not membership.empty:
+            features = attach_primary_theme(features, membership)
 
         cal = db.query(
             "SELECT date FROM trade_calendar WHERE date <= ? ORDER BY date DESC LIMIT ?",
@@ -157,6 +344,15 @@ class StrategyContext:
             (start, date),
         )
         anchor_codes = set(anchors["code"].astype(str).tolist()) if not anchors.empty else set()
+        catchup = cls._query_or_empty(
+            db,
+            "SELECT date, theme_id, theme_name, cycle_id, leader_code, leader_name, "
+            "leader_boards, node_date, batch, code, name, boards, is_zt, score, "
+            "authentic_score, money_score, low_position_score, support_score, "
+            "target_boards, evidence_json FROM theme_catchup_daily "
+            "WHERE date = ? ORDER BY score DESC",
+            (date,),
+        )
 
         return cls(
             date=date,
@@ -168,6 +364,12 @@ class StrategyContext:
             anchor_codes=anchor_codes,
             config=cfg,
             lookback=lookback,
+            theme_v2=theme_v2,
+            theme_roles=theme_roles,
+            mainline=mainline,
+            lifecycle=lifecycle,
+            membership=membership,
+            catchup=catchup,
         )
 
 

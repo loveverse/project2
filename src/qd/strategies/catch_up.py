@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import pandas as pd
+
+from qd.features.theme_view import parse_json
 from qd.strategies.base import Candidate, Strategy, StrategyContext, _flag, _num
 from qd.strategies.scoring import describe_reasons, ret_over, stage_weights, theme_heat_score, weighted
 
@@ -17,10 +20,66 @@ MIN_LAG = 0.15
 
 class CatchUp(Strategy):
     name = "catch_up"
-    stages = ("发酵", "高潮")
+    # 高潮阶段追补涨历史期望为负；v2 下只在发酵期做主线扩散
+    stages = ("发酵",)
 
     def generate(self, ctx: StrategyContext) -> list[Candidate]:
         out: list[Candidate] = []
+        # v2：优先使用断板节点补涨池（含正宗度/资金/低位/承接四维打分）
+        pool = ctx.catchup
+        if (
+            ctx.v2_active
+            and pool is not None
+            and not pool.empty
+            and {"date", "code", "score"}.issubset(pool.columns)
+        ):
+            day = pool[pool["date"].astype(str).str[:10] == str(ctx.date)[:10]]
+            min_score = float(self.params.get("min_pool_score", 60.0))
+            for _, prow in day.sort_values("score", ascending=False).iterrows():
+                score = _num(prow, "score")
+                if score < min_score:
+                    continue
+                code = str(prow["code"])
+                theme = str(prow.get("theme_name") or "")
+                if ctx.theme_tier(theme) == "退潮":
+                    continue
+                row = ctx.row(code)
+                if row is None:
+                    continue
+                if ctx.quadrant(code, theme) == "放弃":
+                    continue
+                hist = ctx.hist(code)
+                ret5 = ret_over(hist, 5)
+                evidence = parse_json(prow.get("evidence_json"))
+                leader_ret5 = evidence.get("leader_ret5")
+                gap = (
+                    (float(leader_ret5) / 100.0 - ret5)
+                    if isinstance(leader_ret5, (int, float))
+                    else 0.0
+                )
+                cand = self._score(ctx, row, ctx.theme_row(theme), gap, ret5)
+                cand.score = round(max(cand.score, score), 2)
+                cand.meta.update(
+                    {
+                        "catchup_pool_score": round(score, 2),
+                        "catchup_batch": str(prow.get("batch") or ""),
+                        "catchup_node": str(prow.get("node_date") or ""),
+                        "catchup_leader": str(prow.get("leader_code") or ""),
+                        "authentic_score": round(_num(prow, "authentic_score"), 2),
+                        "target_boards": int(_num(prow, "target_boards")),
+                    }
+                )
+                cand.reasons.append(
+                    f"断板节点 {prow.get('node_date')}（{prow.get('batch')}）补涨池："
+                    f"正宗度 {_num(prow, 'authentic_score'):.0f}，综合 {score:.0f}，"
+                    f"目标 {int(_num(prow, 'target_boards'))} 板"
+                )
+                out.append(cand)
+            if out:
+                return sorted(out, key=lambda c: (-c.score, c.code))[
+                    : int(self.params.get("top_n", 5))
+                ]
+
         themes = ctx.themes
         if themes is None or themes.empty or ctx.features.empty:
             return out
@@ -31,11 +90,18 @@ class CatchUp(Strategy):
         ]
         # 补涨只做有持续性的主线；首板潮/轮动里补涨容易一日游
         if "theme_state" in live.columns:
-            live = live[live["theme_state"].astype(str).isin(["小主线", "大主线"])]
+            live = live[live["theme_state"].astype(str).isin(["小主线", "大主线", "主线"])]
+        if ctx.v2_active:
+            # v2 门控：只做主线题材，龙头未断板且生命周期允许补涨
+            live = live[live["theme"].map(ctx.theme_tier).eq("主线")]
+            if "leader_broken" in live.columns:
+                live = live[~live["leader_broken"].map(lambda value: bool(value) if pd.notna(value) else False)]
         live = live.sort_values(["heat", "zt_count", "theme"], ascending=[False, False, True])
         for _, tr in live.head(5).iterrows():
             theme = str(tr.get("theme") or "")
             leader_code = str(tr.get("leader_code") or "")
+            if ctx.v2_active and not self._catch_up_allowed(ctx, theme, leader_code):
+                continue
             leader = ctx.row(leader_code)
             if leader is None or not _flag(leader, "is_zt"):
                 continue
@@ -48,6 +114,12 @@ class CatchUp(Strategy):
             ]
             for _, row in members.iterrows():
                 code = str(row["code"])
+                # v2 门控：候选角色必须是补涨/跟风，双轴放弃的跳过
+                if ctx.v2_active:
+                    if ctx.role_of(code, theme) not in ("补涨", "跟风"):
+                        continue
+                    if ctx.quadrant(code, theme) == "放弃":
+                        continue
                 hist = ctx.hist(code)
                 if len(hist) >= 11 and hist["boards"].astype(int).iloc[:-1].max() >= 3:
                     continue
@@ -59,6 +131,25 @@ class CatchUp(Strategy):
                     continue
                 out.append(self._score(ctx, row, tr.to_dict(), gap, ret5))
         return sorted(out, key=lambda c: (-c.score, c.code))[: int(self.params.get("top_n", 5))]
+
+    @staticmethod
+    def _catch_up_allowed(ctx: StrategyContext, theme: str, leader_code: str) -> bool:
+        """从 ``leader_lifecycle_daily.evidence_json`` 读取补涨许可；找不到记录视为不允许。"""
+        life = ctx.lifecycle
+        if life is None or life.empty:
+            return False
+        row = ctx.lifecycle_row(leader_code, theme) if leader_code else {}
+        if row:
+            return bool(parse_json(row.get("evidence_json")).get("catch_up_allowed"))
+        theme_id = str(ctx.theme_v2_row(theme).get("theme_code") or "")
+        if "theme_id" in life.columns:
+            mask = life["theme_id"].astype(str) == theme_id
+            if "theme_name" in life.columns:
+                mask = mask | (life["theme_name"].astype(str) == str(theme))
+            hit = life[mask]
+            if not hit.empty:
+                return bool(parse_json(hit.iloc[0].get("evidence_json")).get("catch_up_allowed"))
+        return False
 
     def _score(self, ctx: StrategyContext, row, theme_row: dict, gap: float, ret5: float) -> Candidate:
         theme = str(row.get("theme") or "")
