@@ -53,6 +53,7 @@ def _seed(db: Database) -> None:
             "index_close": 1000.0 + index * 10.0,
             "leader_code": "600001",
             "confidence": "exact",
+            "persistence": 8 if day == LATEST else 3,
         }
         for index, day in enumerate(DATES)
     ]
@@ -60,7 +61,7 @@ def _seed(db: Database) -> None:
         "theme_strength_daily",
         pd.DataFrame(strength),
         ["date", "theme_id", "theme_name", "zt_count", "max_board", "index_close",
-         "leader_code", "confidence"],
+         "leader_code", "confidence", "persistence"],
     )
 
     closes = {
@@ -155,6 +156,50 @@ def _seed(db: Database) -> None:
         pd.DataFrame(mainline),
         ["date", "theme_id", "theme_name", "tier", "score", "percentile", "zt_count",
          "max_board", "rs_5d", "confidence"],
+    )
+
+    identities = [
+        {"date": LATEST, "theme_id": THEME_ID, "theme_name": THEME_NAME, "code": "600001",
+         "name": "甲", "identities": '["总龙", "先于", "绕异动"]', "primary_identity": "总龙",
+         "is_early": True, "is_cross": False, "is_anomaly_ok": True, "leader_state": "确认"},
+        {"date": LATEST, "theme_id": THEME_ID, "theme_name": THEME_NAME, "code": "600002",
+         "name": "乙", "identities": '["补涨"]', "primary_identity": "补涨",
+         "is_early": False, "is_cross": False, "is_anomaly_ok": False, "leader_state": "候选"},
+        {"date": LATEST, "theme_id": THEME_ID, "theme_name": THEME_NAME, "code": "600003",
+         "name": "丙", "identities": '["情绪先锋", "伴生"]', "primary_identity": "情绪先锋",
+         "is_early": False, "is_cross": False, "is_anomaly_ok": False, "leader_state": ""},
+    ]
+    db.upsert(
+        "stock_identity_daily",
+        pd.DataFrame(identities),
+        ["date", "theme_id", "theme_name", "code", "name", "identities", "primary_identity",
+         "is_early", "is_cross", "is_anomaly_ok", "leader_state"],
+    )
+
+    ends = [{
+        "date": LATEST, "theme_id": "BK1130", "theme_name": "算力",
+        "end_date": LATEST, "end_reason": "龙头双跌停", "exit_only_until": "2024-07-05",
+    }]
+    db.upsert(
+        "theme_end_daily",
+        pd.DataFrame(ends),
+        ["date", "theme_id", "theme_name", "end_date", "end_reason", "exit_only_until"],
+    )
+
+    dragons = [
+        {"date": LATEST, "theme_id": THEME_ID, "theme_name": THEME_NAME, "dragon_type": "总龙",
+         "code": "600001", "name": "甲", "role": "前排/空间龙", "boards": 4,
+         "score": 88.5, "leader_state": "确认",
+         "score_json": '{"boards": 25, "rs": 20, "drive": 15, "defense": 8, "support": 12}'},
+        {"date": LATEST, "theme_id": THEME_ID, "theme_name": THEME_NAME, "dragon_type": "板块龙",
+         "code": "600002", "name": "乙", "role": "补涨", "boards": 2,
+         "score": 61.0, "leader_state": "候选", "score_json": "{}"},
+    ]
+    db.upsert(
+        "theme_dragon_daily",
+        pd.DataFrame(dragons),
+        ["date", "theme_id", "theme_name", "dragon_type", "code", "name", "role", "boards",
+         "score", "leader_state", "score_json"],
     )
 
 
@@ -295,7 +340,8 @@ def test_mainline_include_weak_returns_all(seeded_client):
     )
     assert resp.status_code == 200
     names = [item["theme_name"] for item in resp.json()["mainlines"]]
-    assert names == [THEME_NAME, "算力", "机器人"]
+    # 已终结题材排在最后，其余仍按分数降序
+    assert names == [THEME_NAME, "机器人", "算力"]
 
 
 def test_mainline_empty_degrades(empty_client):
@@ -332,7 +378,7 @@ def test_theme_groups_default_and_include_weak(seeded_client):
         "/api/research/theme-groups", params={"date": LATEST, "include_weak": "true"}
     )
     assert [group["theme_name"] for group in weak.json()["groups"]] == [
-        THEME_NAME, "算力", "机器人",
+        THEME_NAME, "机器人", "算力",
     ]
 
 
@@ -340,3 +386,72 @@ def test_theme_groups_empty_degrades(empty_client):
     resp = empty_client.get("/api/research/theme-groups")
     assert resp.status_code == 200
     assert resp.json() == {"date": None, "groups": []}
+
+
+# ---------------------------------------------------------------------------
+# Task 6：定位、持续性与题材终结展示
+# ---------------------------------------------------------------------------
+def test_mainline_identity_persistence_and_end_fields(seeded_client):
+    resp = seeded_client.get(
+        "/api/research/mainline", params={"date": LATEST, "include_weak": "true"}
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+
+    lead = body["mainlines"][0]
+    assert lead["theme_name"] == THEME_NAME
+    assert lead["persistence"] == 8
+    assert lead["ended"] is False
+    assert lead["end_date"] == ""
+    assert lead["end_reason"] == ""
+
+    core = next(stock for stock in lead["core"] if stock["code"] == "600001")
+    assert core["identities"] == ["总龙", "先于", "绕异动"]
+    assert core["primary_identity"] == "总龙"
+    assert core["is_early"] is True
+    assert core["is_cross"] is False
+    assert core["is_anomaly_ok"] is True
+    assert core["leader_state"] == "确认"
+
+    ended = next(item for item in body["mainlines"] if item["theme_name"] == "算力")
+    assert ended["ended"] is True
+    assert ended["end_date"] == LATEST
+    assert ended["end_reason"] == "龙头双跌停"
+
+    dragon = next(item for item in body["dragons"] if item["dragon_type"] == "总龙")
+    assert dragon["score"] == pytest.approx(88.5)
+    assert dragon["leader_state"] == "确认"
+    assert dragon["score_parts"]["boards"] == 25
+    assert dragon["score_parts"]["support"] == 12
+    assert dragon["identities"] == ["总龙", "先于", "绕异动"]
+    assert dragon["primary_identity"] == "总龙"
+
+    assert body["relations"], "主线内应输出关系链"
+    chain = body["relations"][0]["chain"]
+    assert any(item.get("primary_identity") for item in chain)
+
+
+def test_theme_groups_persistence_identity_and_end_fields(seeded_client):
+    resp = seeded_client.get(
+        "/api/research/theme-groups", params={"date": LATEST, "include_weak": "true"}
+    )
+    assert resp.status_code == 200
+    groups = resp.json()["groups"]
+    assert [group["theme_name"] for group in groups] == [THEME_NAME, "机器人", "算力"]
+
+    lead = groups[0]
+    assert lead["persistence"] == 8
+    assert lead["persistence_label"] == "长周期"
+    assert lead["ended"] is False
+
+    leader = next(stock for stock in lead["stocks"] if stock["code"] == "600001")
+    assert leader["identities"] == ["总龙", "先于", "绕异动"]
+    assert leader["primary_identity"] == "总龙"
+    assert leader["is_early"] is True
+    assert leader["is_anomaly_ok"] is True
+    assert leader["leader_state"] == "确认"
+
+    ended = groups[-1]
+    assert ended["theme_name"] == "算力"
+    assert ended["ended"] is True
+    assert ended["end_date"] == LATEST

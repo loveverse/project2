@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 from dataclasses import asdict
 from typing import Any
 
@@ -11,7 +12,7 @@ import pandas as pd
 from qd.backtest import broker
 from qd.backtest.book import Book, Position
 from qd.backtest.data import MarketData
-from qd.backtest.metrics import compute_metrics
+from qd.backtest.metrics import attach_ended_check, compute_dragon_premium, compute_metrics
 from qd.learn.params import apply_params, params_from_config
 from qd.predict.auction_adjust import decide_action, proxy_decision
 from qd.predict.forecast import compute_forecast, save_forecast
@@ -57,20 +58,66 @@ def _force_stage_exit(book: Book, bars: dict[str, dict], date: str, idx: int, st
         book.sell(pos, shares, price, reason, date, idx, cfg)
 
 
-def _run_exits(book: Book, bars: dict[str, dict], date: str, idx: int, cfg: dict) -> None:
+def _frame_cell(frame, code: str, column: str) -> float | None:
+    if frame is None or frame.empty or column not in frame.columns:
+        return None
+    sub = frame[frame["code"].astype(str) == str(code)]
+    if sub.empty:
+        return None
+    try:
+        value = float(sub[column].iloc[0])
+    except (TypeError, ValueError):
+        return None
+    return value if value == value else None
+
+
+def _enrich_exit_bar(md: MarketData, date: str, pos: Position, raw: dict | None) -> dict:
+    """补齐卖出规则需要的均线、量能、异动空间与题材终结标记。"""
+    bar = dict(raw or {})
+    hist = md.history_by_code.get(str(pos.code))
+    if hist is not None and not hist.empty and {"date", "close"}.issubset(hist.columns):
+        window = hist[hist["date"] <= date]
+        if not window.empty:
+            closes = pd.to_numeric(window["close"], errors="coerce").dropna()
+            if len(closes) >= 5:
+                bar["ma5"] = float(closes.tail(5).mean())
+            if len(closes) >= 10:
+                bar["ma10"] = float(closes.tail(10).mean())
+        prior = hist[hist["date"] < date]
+        if "amount" in prior.columns:
+            amounts = pd.to_numeric(prior["amount"], errors="coerce").dropna()
+            if not amounts.empty:
+                bar["avg_amount_5"] = float(amounts.tail(5).mean())
+                bar["max_amount_20"] = float(amounts.tail(20).max())
+    headroom = _frame_cell(md.features_by_date.get(date), pos.code, "anomaly_headroom")
+    if headroom is None:
+        headroom = _frame_cell(md.lifecycle_by_date.get(date), pos.code, "anomaly_headroom")
+    bar["headroom"] = headroom
+    bar["theme_ended"] = md.theme_ended(pos.theme, date)
+    return bar
+
+
+def _run_exits(book: Book, md: MarketData, bars: dict[str, dict], date: str, idx: int, cfg: dict) -> None:
     for pos in list(book.positions.values()):
         if pos.buy_date >= date:
             continue
-        bar = bars.get(pos.code)
-        if bar is None or not broker.can_sell(bar):
+        rich = _enrich_exit_bar(md, date, pos, bars.get(pos.code))
+        if not broker.can_sell(rich):
             continue
-        decision = evaluate_exit(pos, bar, idx - pos.buy_idx, cfg)
+        decision = evaluate_exit(pos, rich, idx - pos.buy_idx, cfg)
         if decision.shares <= 0:
             continue
         price = broker.sell_price(decision.price, cfg)
         book.sell(pos, decision.shares, price, decision.reason, date, idx, cfg)
         if decision.mark_tp1:
             pos.tp1_done = True
+        if decision.mark_volume_half:
+            pos.volume_half_done = True
+            low = float(rich.get("low") or 0)
+            if low > 0:  # 剩余仓位止损上移至爆量日最低价
+                pos.stop_price = max(pos.stop_price, low)
+        if decision.mark_broken_half:
+            pos.broken_half_done = True
 
 
 def _entry_mode_of(cand: dict) -> str:
@@ -108,6 +155,26 @@ def _fill_candidate_meta(cands, ctx) -> None:
                 continue
             value = row.get(key) if key in row.index else ""
             meta[key] = "" if value is None or pd.isna(value) else str(value).strip()
+
+
+def _fill_identity_meta(cands, ctx) -> None:
+    """用 T 日上下文补齐镜头/定位/总龙状态/离场提示，供成交明细归因。"""
+    for cand in cands:
+        meta = cand.meta
+        theme = str(cand.theme or "")
+        if not meta.get("setup"):
+            meta["setup"] = str(cand.setup or "")
+        if not meta.get("identities"):
+            meta["identities"] = json.dumps(
+                list(cand.identity_labels or []), ensure_ascii=False
+            )
+        if not meta.get("dragon_state"):
+            state = ""
+            if theme:
+                state = str(ctx.identity_row(cand.code, theme).get("leader_state") or "").strip()
+            meta["dragon_state"] = state
+        if not meta.get("exit_hint") and theme:
+            meta["exit_hint"] = ctx.exit_hint(theme)
 
 
 def _auction_entry(
@@ -225,6 +292,17 @@ def _execute_buys(
         if bar is None:
             continue
         entry_mode = _entry_mode_of(cand)
+        setup = str(cand.get("setup") or meta.get("setup") or "")
+        if entry_mode != "limit_seal" and setup:
+            preclose = float(bar.get("preclose") or 0)
+            open_ = float(bar.get("open") or 0)
+            if preclose > 0 and open_ > 0:
+                gap = open_ / preclose - 1
+                # 镜头买点：1进2 要求高开 2%~7%；先于/绕异动二波高开不超过 7%
+                if setup == "低位1进2" and not (0.02 <= gap <= 0.07):
+                    continue
+                if setup in ("先于", "绕异动二波") and gap > 0.07:
+                    continue
         if entry_mode == "limit_seal":
             entry = _limit_seal_entry(bar, cfg)
         else:
@@ -301,6 +379,14 @@ def _execute_buys(
         lifecycle_state = str(meta.get("lifecycle_state") or bar.get("lifecycle_state") or "")
         role = str(meta.get("role") or bar.get("role") or "")
         theme_confidence = str(meta.get("theme_confidence") or "")
+        take_profit_mode = str(meta.get("take_profit_mode") or cand.get("take_profit_mode") or "").strip()
+        theme_ended = bool(meta.get("theme_ended") or bar.get("theme_ended"))
+        setup = str(cand.get("setup") or meta.get("setup") or "").strip()
+        identities = str(meta.get("identities") or "")
+        if not identities:
+            identities = json.dumps(list(cand.get("identity_labels") or []), ensure_ascii=False)
+        dragon_state = str(meta.get("dragon_state") or "").strip()
+        exit_hint = str(meta.get("exit_hint") or "")
         pos = Position(
             code=code,
             name=str(cand.get("name") or ""),
@@ -326,6 +412,12 @@ def _execute_buys(
             lifecycle_state=lifecycle_state,
             role=role,
             theme_confidence=theme_confidence,
+            take_profit_mode=take_profit_mode,
+            theme_ended=theme_ended,
+            setup=setup,
+            identities=identities,
+            dragon_state=dragon_state,
+            exit_hint=exit_hint,
         )
         if not book.buy(pos, price, cfg):
             book.positions.pop(code, None)
@@ -373,6 +465,10 @@ def run_backtest(
     md 可由调用方预加载复用（影子回测的旧/新参数共用同一份数据）。
     """
     bt_cfg = cfg.get("backtest", {}) or {}
+    # 回测专用风险覆盖：验收窗口用更小单笔风险，不改动实盘风险参数
+    risk_override = bt_cfg.get("risk_override") or {}
+    if risk_override:
+        cfg = {**cfg, "risk": {**(cfg.get("risk") or {}), **risk_override}}
     start = str(start or bt_cfg.get("start", "2023-01-01"))[:10]
     end = str(end or bt_cfg.get("end", "2999-12-31"))[:10]
     if end == "latest":
@@ -404,7 +500,7 @@ def run_backtest(
         bars = md.bars_by_date.get(date, {})
         stage_prev = prev_stage
         _force_stage_exit(book, bars, date, idx, stage_prev, cfg_current)
-        _run_exits(book, bars, date, idx, cfg_current)
+        _run_exits(book, md, bars, date, idx, cfg_current)
 
         brake = evaluate_brakes(book.drawdown(), risk_cfg)
         consecutive = _consecutive_losses(book.closed)
@@ -462,6 +558,7 @@ def run_backtest(
             ctx = md.context(date, cfg_current)
             cands = collect(ctx, cfg_current)
             _fill_candidate_meta(cands, ctx)
+            _fill_identity_meta(cands, ctx)
             pending = [c.to_dict() for c in cands]
         if write:
             try:
@@ -510,7 +607,18 @@ def run_backtest(
 
     equity_df = pd.DataFrame(book.equity_rows)
     trades = [asdict(t) for t in book.closed]
-    metrics = compute_metrics(equity_df, trades, md.index, capital, start, last_date)
+    try:
+        ended_theme_trades = attach_ended_check(db, trades)
+    except Exception:  # noqa: BLE001 - 终结表缺失时按 0 处理
+        ended_theme_trades = 0
+    metrics = compute_metrics(
+        equity_df, trades, md.index, capital, start, last_date,
+        ended_theme_trades=ended_theme_trades,
+    )
+    try:
+        metrics["dragon_premium"] = compute_dragon_premium(db, start, last_date)
+    except Exception:  # noqa: BLE001 - 总龙表缺失时降级为空
+        metrics["dragon_premium"] = {}
     result = {
         "run_id": run_id,
         "start": start,

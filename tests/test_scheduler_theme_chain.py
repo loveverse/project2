@@ -9,6 +9,8 @@ def test_theme_v2_chain_order_and_failure_isolation(tmp_db, monkeypatch):
     import qd.features.dual_axis as dual_axis
     import qd.features.leader_lifecycle as leader_lifecycle
     import qd.features.mainline as mainline
+    import qd.features.stock_identity as stock_identity
+    import qd.features.theme_end as theme_end
     import qd.features.theme_rebuild as theme_rebuild
     import qd.features.theme_roles as theme_roles
     import qd.sync.reason_sync as reason_sync
@@ -30,14 +32,17 @@ def test_theme_v2_chain_order_and_failure_isolation(tmp_db, monkeypatch):
     monkeypatch.setattr(theme_roles, "rebuild_theme_roles", fake("theme_roles"))
     monkeypatch.setattr(dual_axis, "rebuild_dual_axis", fake("dual_axis"))
     monkeypatch.setattr(leader_lifecycle, "rebuild_leader_lifecycle", fake("leader_lifecycle"))
+    monkeypatch.setattr(stock_identity, "rebuild_stock_identity", fake("stock_identity"))
     monkeypatch.setattr(catchup_pool, "rebuild_catchup_pool", fake("catchup"))
+    monkeypatch.setattr(theme_end, "rebuild_theme_end", fake("theme_end"))
 
     result = scheduler._theme_v2_chain(tmp_db, {}, "2024-01-03")
 
     assert calls == [
         "limit_reason", "theme_v2", "mainline", "theme_roles",
-        "dual_axis", "leader_lifecycle", "catchup",
+        "dual_axis", "leader_lifecycle", "stock_identity", "catchup", "theme_end",
     ]
     assert "error" in result["theme_v2"]
     assert result["mainline"] == {"step": "mainline"}
-    assert result["catchup"] == {"step": "catchup"}
+    assert result["stock_identity"] == {"step": "stock_identity"}
+    assert result["theme_end"] == {"step": "theme_end"}

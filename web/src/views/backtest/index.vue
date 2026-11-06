@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { api, qs } from '../api'
-import EChart from '../components/EChart.vue'
-import MetricCard from '../components/MetricCard.vue'
-import { gradeClass, num, pct, pctNum, signed, trendClass } from '../format'
+import { api, qs } from '../../api'
+import EChart from '../../components/EChart.vue'
+import MetricCard from '../../components/MetricCard.vue'
+import { daysAgoIso, formatDate, formatDateTime, formatMonthDay, gradeClass, num, pct, pctNum, signed, trendClass } from '../../format'
 
 const start = ref('')
 const end = ref('')
@@ -44,29 +44,19 @@ const recentTrades = computed(() =>
     .slice(0, 120)
 )
 
-function shiftDays(iso: string, days: number) {
-  const d = new Date(iso + 'T00:00:00')
-  d.setDate(d.getDate() - days)
-  const pad = (v: number) => String(v).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
-}
-
 async function initDates() {
   let latest = ''
   try {
     const health = await api.get('/api/health')
-    latest = String(health?.latest?.daily || health?.latest?.market || '').slice(0, 10)
+    latest = formatDate(health?.latest?.daily || health?.latest?.market, '')
   } catch {
     latest = ''
   }
   if (latest) {
-    if (!start.value) start.value = shiftDays(latest, 365)
+    if (!start.value) start.value = daysAgoIso(latest, 365)
     if (!end.value) end.value = latest
   } else if (!start.value) {
-    const now = new Date()
-    const pad = (v: number) => String(v).padStart(2, '0')
-    const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
-    start.value = shiftDays(today, 365)
+    start.value = daysAgoIso(formatDate(new Date()), 365)
   }
 }
 
@@ -164,7 +154,7 @@ const equityOption = computed(() => {
     grid: { left: 56, right: 48, top: 30, bottom: 26 },
     xAxis: {
       type: 'category', data: rows.map((r) => r.date),
-      axisLabel: { color: '#93a4bd', fontSize: 10, formatter: (v: string) => String(v).slice(5) },
+      axisLabel: { color: '#93a4bd', fontSize: 10, formatter: (v: string) => formatMonthDay(v) },
       axisLine: { lineStyle: { color: 'rgba(148,163,184,0.3)' } }
     },
     yAxis: [
@@ -294,7 +284,7 @@ onBeforeUnmount(() => {
               <tr v-for="r in runs" :key="r.run_id" @click="selectRun(r.run_id)" style="cursor:pointer"
                 :class="{ highlight: r.run_id === selected }">
                 <td class="mono tiny nowrap">{{ r.run_id }}</td>
-                <td class="tiny muted nowrap">{{ r.created_at }}</td>
+                <td class="tiny muted nowrap">{{ formatDateTime(r.created_at) }}</td>
                 <td class="tiny nowrap">{{ r.start_date }} ~ {{ r.end_date }}</td>
                 <td class="num">{{ num(r.capital, 0) }}</td>
                 <td><span class="badge" :class="r.adaptive ? 'info' : 'muted'">{{ r.adaptive ? '开' : '关' }}</span></td>

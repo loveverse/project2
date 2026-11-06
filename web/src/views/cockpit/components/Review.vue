@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { api, qs } from '../api'
-import EChart from '../components/EChart.vue'
-import MetricCard from '../components/MetricCard.vue'
-import StageBadge from '../components/StageBadge.vue'
-import { money, num, pct, pctNum, stageColor, trendClass } from '../format'
+import { api, qs } from '../../../api'
+import EChart from '../../../components/EChart.vue'
+import MetricCard from '../../../components/MetricCard.vue'
+import StageBadge from '../../../components/StageBadge.vue'
+import { daysAgoIso, formatMonthDay, money, num, pct, pctNum, stageColor, trendClass } from '../../../format'
 
 const date = ref('')
 const code = ref('')
@@ -23,12 +23,6 @@ const metrics = computed(() => cycle.value.metrics || {})
 const recent = computed(() => history.value.slice(-20).reverse())
 const themesTop = computed(() => themes.value.slice(0, 12))
 
-function daysAgo(iso: string, days: number) {
-  const d = new Date(iso + 'T00:00:00')
-  d.setDate(d.getDate() - days)
-  return d.toISOString().slice(0, 10)
-}
-
 async function load() {
   loading.value = true
   error.value = ''
@@ -41,7 +35,7 @@ async function load() {
       return
     }
     const [hist, themeData, statusData, forecastData] = await Promise.all([
-      api.get(`/api/market/history${qs({ start: daysAgo(day, 120), end: day })}`),
+      api.get(`/api/market/history${qs({ start: daysAgoIso(day, 120), end: day })}`),
       api.get(`/api/themes${qs({ date: day })}`),
       api.get('/api/data/status'),
       api.get(`/api/forecast${qs({ date: day })}`)
@@ -84,7 +78,7 @@ const periodOption = computed(() => {
     grid: { left: 44, right: 50, top: 32, bottom: 28 },
     xAxis: {
       type: 'category', data: rows.map((r) => r.date),
-      axisLabel: { color: '#93a4bd', fontSize: 10, formatter: (v: string) => v.slice(5) },
+      axisLabel: { color: '#93a4bd', fontSize: 10, formatter: (v: string) => formatMonthDay(v) },
       axisLine: { lineStyle: { color: 'rgba(148,163,184,0.3)' } }
     },
     yAxis: [
@@ -111,7 +105,7 @@ const stockOption = computed(() => {
     grid: { left: 52, right: 20, top: 20, bottom: 26 },
     xAxis: {
       type: 'category', data: rows.map((r) => r.date),
-      axisLabel: { color: '#93a4bd', fontSize: 10, formatter: (v: string) => v.slice(5) },
+      axisLabel: { color: '#93a4bd', fontSize: 10, formatter: (v: string) => formatMonthDay(v) },
       axisLine: { lineStyle: { color: 'rgba(148,163,184,0.2)' } }
     },
     yAxis: { type: 'value', scale: true, axisLabel: { color: '#93a4bd', fontSize: 10 }, splitLine: { lineStyle: { color: 'rgba(148,163,184,0.10)' } } },

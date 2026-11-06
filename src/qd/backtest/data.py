@@ -178,7 +178,11 @@ class MarketData:
     lifecycle_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
     membership_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
     catchup_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
+    identity_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
+    theme_end_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
     v2_active: bool = False
+    theme_end_by_id: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    theme_end_by_name: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     _avg_cache: dict[tuple[str, str, int], float] = field(default_factory=dict, repr=False)
 
     @classmethod
@@ -269,10 +273,26 @@ class MarketData:
             "WHERE date BETWEEN ? AND ? ORDER BY date",
             (window_start, end),
         )
+        try:
+            theme_ends = db.query(
+                "SELECT theme_id, theme_name, end_date, exit_only_until, end_reason "
+                "FROM theme_end_daily WHERE end_date <= ? AND exit_only_until >= ? "
+                "ORDER BY end_date",
+                (end, window_start),
+            )
+        except Exception:  # noqa: BLE001 - 表未建时按无终结事件处理
+            theme_ends = pd.DataFrame()
+        try:
+            identity = db.query(
+                "SELECT * FROM stock_identity_daily WHERE date BETWEEN ? AND ? ORDER BY date",
+                (window_start, end),
+            )
+        except Exception:  # noqa: BLE001 - 表未建时按无定位标签处理
+            identity = pd.DataFrame()
 
         for frame in (
             features, v2_strength, v2_roles, v2_mainline, v2_lifecycle, v2_membership,
-            anchors, index, auction, v2_catchup,
+            anchors, index, auction, v2_catchup, identity,
         ):
             if not frame.empty and "date" in frame.columns:
                 frame["date"] = frame["date"].astype(str).str[:10]
@@ -345,6 +365,44 @@ class MarketData:
                 running = running | {anchor_map[d]}
             anchor_codes_by_date[d] = set(running)
 
+        theme_end_by_id: dict[str, list[tuple[str, str]]] = {}
+        theme_end_by_name: dict[str, list[tuple[str, str]]] = {}
+        end_records: list[dict] = []
+        for record in theme_ends.to_dict("records"):
+            end_date = _text(record.get("end_date"))[:10]
+            if not end_date:
+                continue
+            until = _text(record.get("exit_only_until"))[:10] or end_date
+            theme_id = _text(record.get("theme_id"))
+            theme_name = _text(record.get("theme_name"))
+            if theme_id:
+                theme_end_by_id.setdefault(theme_id, []).append((end_date, until))
+            if theme_name:
+                theme_end_by_name.setdefault(theme_name, []).append((end_date, until))
+            end_records.append(
+                {
+                    "theme_id": theme_id,
+                    "theme_name": theme_name,
+                    "end_date": end_date,
+                    "exit_only_until": until,
+                    "end_reason": _text(record.get("end_reason")),
+                }
+            )
+
+        identity_by_date: dict[str, pd.DataFrame] = {}
+        if not identity.empty:
+            identity_by_date = {
+                str(d): g.reset_index(drop=True) for d, g in identity.groupby("date", sort=True)
+            }
+        theme_end_by_date: dict[str, pd.DataFrame] = {}
+        for day in all_dates:
+            active = [
+                record for record in end_records
+                if record["end_date"] <= day <= record["exit_only_until"]
+            ]
+            if active:
+                theme_end_by_date[day] = pd.DataFrame(active)
+
         return cls(
             dates=dates,
             calendar=all_dates,
@@ -362,7 +420,11 @@ class MarketData:
             lifecycle_by_date=lifecycle_by_date,
             membership_by_date=membership_by_date,
             catchup_by_date=catchup_by_date,
+            identity_by_date=identity_by_date,
+            theme_end_by_date=theme_end_by_date,
             v2_active=v2_active,
+            theme_end_by_id=theme_end_by_id,
+            theme_end_by_name=theme_end_by_name,
         )
 
     # -- 访问 ---------------------------------------------------------
@@ -371,6 +433,15 @@ class MarketData:
 
     def auction(self, date: str, code: str) -> dict | None:
         return self.auction_by_date.get(str(date)[:10], {}).get(str(code))
+
+    def theme_ended(self, theme: str, date: str) -> bool:
+        """题材是否处于终结窗口（end_date ≤ date ≤ exit_only_until）；名称或 ID 均可命中。"""
+        key = _text(theme)
+        if not key:
+            return False
+        target = str(date)[:10]
+        windows = self.theme_end_by_id.get(key, []) + self.theme_end_by_name.get(key, [])
+        return any(end and end <= target <= (until or end) for end, until in windows)
 
     def avg_amount(self, code: str, date: str, days: int = 20) -> float:
         key = (str(code), str(date)[:10], days)
@@ -404,6 +475,10 @@ class MarketData:
             membership = self.membership_by_date.get(date, _EMPTY)
         else:
             theme_v2 = theme_roles = mainline = lifecycle = membership = _EMPTY
+        index_returns = {
+            str(row["date"])[:10]: float(row.get("pct_chg") or 0.0)
+            for row in self.index.to_dict("records")
+        } if self.index is not None and not self.index.empty else {}
         return StrategyContext(
             date=date,
             market=self.market.get(date, {}),
@@ -421,4 +496,7 @@ class MarketData:
             lifecycle=lifecycle,
             membership=membership,
             catchup=self.catchup_by_date.get(date, _EMPTY),
+            index_returns=index_returns,
+            identity=self.identity_by_date.get(date, _EMPTY),
+            theme_end=self.theme_end_by_date.get(date, _EMPTY),
         )

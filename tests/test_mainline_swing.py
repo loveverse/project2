@@ -67,6 +67,7 @@ def _theme(
     rs_5d: float = 6.0,
     heat: float = 80.0,
     theme_days: int = 0,
+    max_board: int = 0,
 ) -> dict:
     return {
         "theme": THEME,
@@ -76,6 +77,7 @@ def _theme(
         "rs_5d": rs_5d,
         "heat": heat,
         "theme_days": theme_days,
+        "max_board": max_board,
     }
 
 
@@ -110,6 +112,9 @@ def _ctx(
     themes: list[dict],
     roles: list[dict],
     history: dict[str, pd.DataFrame],
+    *,
+    identity: list[dict] | None = None,
+    theme_end: list[dict] | None = None,
 ) -> StrategyContext:
     cfg = load_config()
     return StrategyContext(
@@ -126,6 +131,8 @@ def _ctx(
         mainline=pd.DataFrame(),
         lifecycle=pd.DataFrame(),
         membership=pd.DataFrame(),
+        identity=pd.DataFrame(identity or []),
+        theme_end=pd.DataFrame(theme_end or []),
     )
 
 
@@ -206,6 +213,55 @@ def test_mainline_swing_rejects_overextended_one_word_and_illiquid():
         {"600001": _history("600001", _steady_closes(), amount=4e7)},
     )
     assert _run(illiquid_ctx) == []
+
+
+def test_mainline_swing_labels_early_and_strongest_setup():
+    early = _ctx(
+        [_bar("600002", 11.0, pct=2.5)],
+        [_theme(max_board=2)],
+        [_role("600002", "前排/空间龙")],
+        {"600002": _history("600002", [11.0 * (1 + 0.004 * i) for i in range(10)])},
+        identity=[
+            {
+                "date": DATE,
+                "theme_id": THEME_CODE,
+                "theme_name": THEME,
+                "code": "600002",
+                "identities": json.dumps(["先于"], ensure_ascii=False),
+            }
+        ],
+    )
+    cands = _run(early)
+    assert [c.setup for c in cands] == ["先于"]
+    assert cands[0].identity_labels == ["先于"]
+
+    strongest = _ctx(
+        [_bar("600002", 11.0, pct=2.5, boards=2, zt=True)],
+        [_theme(max_board=2)],
+        [_role("600002", "前排/空间龙")],
+        {"600002": _history("600002", [11.0 * (1 + 0.004 * i) for i in range(10)])},
+    )
+    cands = _run(strongest)
+    assert [c.setup for c in cands] == ["启动最强"]
+
+
+def test_mainline_swing_skips_exit_only_theme():
+    ctx = _ctx(
+        [_bar("600001", 10.45, pct=3.0)],
+        [_theme()],
+        [_role("600001", "中军/容量核心")],
+        {"600001": _history("600001", _steady_closes())},
+        theme_end=[
+            {
+                "date": DATE,
+                "theme_id": THEME_CODE,
+                "theme_name": THEME,
+                "end_date": DATE,
+                "exit_only_until": "2024-03-15",
+            }
+        ],
+    )
+    assert _run(ctx) == []
 
 
 def test_mainline_swing_allows_chasing_front_on_startup():

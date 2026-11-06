@@ -6,6 +6,7 @@ hfq = raw * factor，qfq = raw * factor / 该股票最新 factor。
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -35,6 +36,12 @@ SINCE_2023 = date(2023, 1, 3)  # 个股 K 线默认区间起点下限
 # 行情工作台接口约束
 MINUTE_PERIODS = (5, 15, 30, 60)
 MAX_COMPARE = 5
+INDEX_NAMES = {
+    "sh000001": "上证指数",
+    "sz399001": "深证成指",
+    "sz399006": "创业板指",
+    "sh000688": "科创50",
+}
 MAX_PICKS_LIMIT = 50
 NO_PICKS_REASON = "当日暂无符合条件的强势股"
 MAINLINE_TIERS = {"主线", "启动", "mainline", "launch"}
@@ -248,50 +255,134 @@ def _compare_codes(raw: str) -> list[str]:
     return codes[:MAX_COMPARE]
 
 
-def _close_map(frame: pd.DataFrame) -> dict[str, float]:
-    result: dict[str, float] = {}
+def _ohlc_map(frame: pd.DataFrame) -> dict[str, dict[str, float]]:
+    """date -> 开高低收；缺少开/高/低时用收盘价兜底，保证柱体可绘制。"""
+    result: dict[str, dict[str, float]] = {}
     if frame is None or frame.empty:
         return result
     for item in frame.to_dict("records"):
         day = _text(item.get("date"))
-        value = _num(item.get("close"), 6)
-        if day and value is not None and value > 0:
-            result[day] = value
+        close = _num(item.get("close"), 6)
+        if not day or close is None or close <= 0:
+            continue
+        ohlc = {"close": close}
+        for key in ("open", "high", "low"):
+            value = _num(item.get(key), 6)
+            ohlc[key] = value if value is not None and value > 0 else close
+        ohlc["high"] = max(ohlc["high"], ohlc["open"], ohlc["close"])
+        ohlc["low"] = min(ohlc["low"], ohlc["open"], ohlc["close"])
+        result[day] = ohlc
     return result
 
 
+def _continuous_bars(frame: pd.DataFrame) -> dict[str, dict[str, float]]:
+    """题材指数跨数据源拼接：量级跳变时按比例接续，避免叠加柱体出现断层。"""
+    if frame is None or frame.empty:
+        return {}
+    records = sorted(frame.to_dict("records"), key=lambda item: str(item.get("date") or ""))
+    factor = 1.0
+    prev_close: float | None = None
+    prev_source = ""
+    result: dict[str, dict[str, float]] = {}
+    for item in records:
+        day = _text(item.get("date"))
+        close = _num(item.get("close"), 6)
+        if not day or close is None or close <= 0:
+            continue
+        source = _text(item.get("source"))
+        if prev_close and prev_close > 0 and source != prev_source:
+            ratio = close / prev_close
+            if ratio > 3 or ratio < 1 / 3:
+                factor *= prev_close / close
+        prev_close, prev_source = close, source
+        ohlc = {"close": close}
+        for key in ("open", "high", "low"):
+            value = _num(item.get(key), 6)
+            ohlc[key] = value if value is not None and value > 0 else close
+        ohlc = {key: value * factor for key, value in ohlc.items()}
+        ohlc["high"] = max(ohlc["high"], ohlc["open"], ohlc["close"])
+        ohlc["low"] = min(ohlc["low"], ohlc["open"], ohlc["close"])
+        result[day] = ohlc
+    return result
+
+
+def _theme_index_code(db, theme_id: str) -> str:
+    """从题材强度证据里取对应的概念指数代码（BKxxxx），用于板块柱体开高低收。"""
+    if not theme_id:
+        return ""
+    try:
+        row = db.query(
+            "SELECT evidence_json FROM theme_strength_daily WHERE theme_id = ? "
+            "ORDER BY date DESC LIMIT 1",
+            (theme_id,),
+        )
+    except Exception:  # noqa: BLE001 - 缺表时按无指数处理
+        return ""
+    if row.empty:
+        return ""
+    raw = row.iloc[0]["evidence_json"]
+    try:
+        payload = json.loads(raw) if isinstance(raw, str) else {}
+    except (TypeError, ValueError):
+        return ""
+    return _raw(payload.get("index_code"))
+
+
 def _compare_series(
-    key: str, code: str, name: str, dates: list[str], closes: dict[str, float]
+    key: str, code: str, name: str, dates: list[str], bars: dict[str, dict[str, float]]
 ) -> tuple[dict, list[float | None]]:
-    """按窗口内首个有效收盘价归一化为 100，缺口保留 null。"""
-    values = [closes.get(day) for day in dates]
-    base = next((value for value in values if value is not None and value > 0), None)
+    """按窗口内首个有效收盘价归一化为 100，并输出归一化开高低收（叠加柱体）。"""
+    closes = [(bars.get(day) or {}).get("close") for day in dates]
+    base = next((value for value in closes if value is not None and value > 0), None)
     if base is None:
-        points = [{"date": day, "value": None} for day in dates]
+        points = [
+            {"date": day, "value": None, "open": None, "high": None, "low": None, "close": None}
+            for day in dates
+        ]
         last_ret = None
     else:
-        points = [
-            {"date": day, "value": round(value / base * 100, 4) if value and value > 0 else None}
-            for day, value in zip(dates, values)
-        ]
-        valid = [value for value in values if value is not None and value > 0]
+        points = []
+        for day, bar in zip(dates, (bars.get(day) for day in dates)):
+            if not bar or bar.get("close") is None:
+                points.append(
+                    {"date": day, "value": None, "open": None, "high": None, "low": None, "close": None}
+                )
+                continue
+            points.append({
+                "date": day,
+                "value": round(bar["close"] / base * 100, 4),
+                "open": round(bar["open"] / base * 100, 4),
+                "high": round(bar["high"] / base * 100, 4),
+                "low": round(bar["low"] / base * 100, 4),
+                "close": round(bar["close"] / base * 100, 4),
+            })
+        valid = [value for value in closes if value is not None and value > 0]
         last_ret = round((valid[-1] / base - 1) * 100, 4) if valid else None
-    return {"key": key, "code": code, "name": name, "points": points, "last_ret": last_ret}, values
+    return {"key": key, "code": code, "name": name, "points": points, "last_ret": last_ret}, closes
 
 
 @router.get("/stocks/compare")
 def compare_stocks(
     codes: str = Query(default=""),
     window: int = Query(default=60, ge=1, le=250),
+    start: str | None = Query(default=None),
     end: str | None = Query(default=None),
     include_index: bool = Query(default=True),
+    index_code: str = Query(default="sh000001"),
+    theme_id: str = Query(default=""),
+    theme_name: str = Query(default=""),
 ) -> dict:
-    """多股走势对比：窗口内首个有效收盘价归一化为 100，默认含上证指数。"""
+    """走势叠加：窗口内首个有效收盘价归一化为 100，支持指数/板块/个股。
+
+    ``start`` 与 ``end`` 同时提供时按主 K 线区间取交易日，保证叠加与上方筛选一致。
+    """
     db = get_database()
     selected = _compare_codes(codes)
     empty = {"dates": [], "base_date": "", "window": int(window), "series": []}
-    # 未提供个股时仍可单独展示指数；只有既无个股又关闭指数才返回空。
-    if not selected and not include_index:
+    theme_key = _raw(theme_id)
+    theme_label = _raw(theme_name)
+    # 未提供任何叠加对象时返回空。
+    if not selected and not include_index and not theme_key and not theme_label:
         return empty
 
     latest = db.query("SELECT MAX(date) AS date FROM daily_bars")
@@ -299,37 +390,109 @@ def compare_stocks(
     end_day = _parse_date(end, "end").isoformat() if end else db_latest
     if not end_day:
         return empty
+    start_day = _parse_date(start, "start").isoformat() if start else ""
 
-    rows = db.query(
-        "SELECT DISTINCT date FROM daily_bars WHERE date <= ? ORDER BY date DESC LIMIT ?",
-        (end_day, int(window)),
-    )
+    if start_day:
+        rows = db.query(
+            "SELECT DISTINCT date FROM daily_bars WHERE date BETWEEN ? AND ? ORDER BY date",
+            (start_day, end_day),
+        )
+    else:
+        rows = db.query(
+            "SELECT DISTINCT date FROM daily_bars WHERE date <= ? ORDER BY date DESC LIMIT ?",
+            (end_day, int(window)),
+        )
     dates = [] if rows.empty else rows["date"].astype(str).str[:10].tolist()
-    dates.reverse()
+    if not start_day:
+        dates.reverse()
     if not dates:
         return empty
 
     series: list[dict] = []
     raw_values: dict[str, list[float | None]] = {}
     if include_index:
+        code = _raw(index_code) or "sh000001"
         index_rows = db.query(
-            "SELECT date, close FROM index_bars WHERE code = ? AND date BETWEEN ? AND ?",
-            ("sh000001", dates[0], dates[-1]),
+            "SELECT date, open, high, low, close FROM index_bars "
+            "WHERE code = ? AND date BETWEEN ? AND ?",
+            (code, dates[0], dates[-1]),
         )
         entry, values = _compare_series(
-            "index", "sh000001", "上证指数", dates, _close_map(index_rows)
+            "index", code, INDEX_NAMES.get(code, code), dates, _ohlc_map(index_rows)
         )
         series.append(entry)
-        raw_values["index"] = values
+        raw_values[f"index:{code}"] = values
+
+    if theme_key or theme_label:
+        resolved = theme_key
+        if not resolved and theme_label:
+            registry = db.query(
+                "SELECT theme_code FROM theme_registry WHERE theme_name = ? LIMIT 1",
+                (theme_label,),
+            )
+            if not registry.empty:
+                resolved = _raw(registry.iloc[0]["theme_code"])
+            else:
+                strength = db.query(
+                    "SELECT theme_id FROM theme_strength_daily WHERE theme_name = ? "
+                    "ORDER BY date DESC LIMIT 1",
+                    (theme_label,),
+                )
+                if not strength.empty:
+                    resolved = _raw(strength.iloc[0]["theme_id"])
+        theme_display = theme_label
+        theme_bars: dict[str, dict[str, float]] = {}
+        if resolved:
+            # 优先取题材对应的概念指数（含官方开高低收），再退回题材自身指数
+            for index_code in (_theme_index_code(db, resolved), resolved):
+                if not index_code:
+                    continue
+                index_rows = db.query(
+                    "SELECT date, open, high, low, close, source FROM theme_index_daily "
+                    "WHERE theme_code = ? AND date BETWEEN ? AND ?",
+                    (index_code, dates[0], dates[-1]),
+                )
+                theme_bars = _continuous_bars(index_rows)
+                if theme_bars:
+                    break
+            if not theme_display:
+                registry = db.query(
+                    "SELECT theme_name FROM theme_registry WHERE theme_code = ? LIMIT 1",
+                    (resolved,),
+                )
+                if not registry.empty:
+                    theme_display = _raw(registry.iloc[0]["theme_name"])
+            if not theme_bars:
+                # 概念指数缺失时退回题材强度表的等权指数收盘
+                fallback = db.query(
+                    "SELECT date, index_close AS close FROM theme_strength_daily "
+                    "WHERE theme_id = ? AND date BETWEEN ? AND ?",
+                    (resolved, dates[0], dates[-1]),
+                )
+                theme_bars = _ohlc_map(fallback)
+                if not theme_display:
+                    name_row = db.query(
+                        "SELECT theme_name FROM theme_strength_daily WHERE theme_id = ? "
+                        "ORDER BY date DESC LIMIT 1",
+                        (resolved,),
+                    )
+                    if not name_row.empty:
+                        theme_display = _raw(name_row.iloc[0]["theme_name"])
+        entry, values = _compare_series(
+            "theme", resolved, theme_display or resolved or "板块", dates, theme_bars
+        )
+        series.append(entry)
+        raw_values[f"theme:{resolved}"] = values
 
     for code in selected:
         stock_rows = db.query(
-            "SELECT date, close FROM daily_bars WHERE code = ? AND date BETWEEN ? AND ?",
+            "SELECT date, open, high, low, close FROM daily_bars "
+            "WHERE code = ? AND date BETWEEN ? AND ?",
             (code, dates[0], dates[-1]),
         )
         basic = db.query("SELECT name FROM stock_basic WHERE code = ?", (code,))
         name = "" if basic.empty else _text(basic.iloc[0]["name"])
-        entry, values = _compare_series("stock", code, name, dates, _close_map(stock_rows))
+        entry, values = _compare_series("stock", code, name, dates, _ohlc_map(stock_rows))
         series.append(entry)
         raw_values[code] = values
 

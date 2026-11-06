@@ -66,6 +66,39 @@ def _seed(db) -> None:
     ]
     db.upsert("index_bars", pd.DataFrame(index_rows), ["code", "date", "close"])
 
+    theme_index_rows = [
+        {"theme_code": "TH_ROBOT", "date": day, "open": open_, "high": high, "low": low, "close": close}
+        for day, (open_, high, low, close) in zip(COMPARE_DATES, [
+            (999.0, 1005.0, 996.0, 1000.0),
+            (1002.0, 1012.0, 1001.0, 1010.0),
+            (1008.0, 1022.0, 1006.0, 1020.0),
+            (1021.0, 1032.0, 1019.0, 1030.0),
+            (1035.0, 1102.0, 1030.0, 1100.0),
+        ])
+    ]
+    db.upsert(
+        "theme_index_daily", pd.DataFrame(theme_index_rows),
+        ["theme_code", "date", "open", "high", "low", "close"],
+    )
+
+    # 数据源切换导致量级跳变，叠加柱体需按前收接续
+    semi_rows = [
+        {"theme_code": "TH_SEMI", "date": COMPARE_DATES[0], "open": 995.0, "high": 1010.0,
+         "low": 990.0, "close": 1000.0, "source": "eastmoney"},
+        {"theme_code": "TH_SEMI", "date": COMPARE_DATES[1], "open": 1004.0, "high": 1020.0,
+         "low": 1000.0, "close": 1010.0, "source": "eastmoney"},
+        {"theme_code": "TH_SEMI", "date": COMPARE_DATES[2], "open": 49.8, "high": 51.0,
+         "low": 49.0, "close": 50.5, "source": "equal_weight"},
+        {"theme_code": "TH_SEMI", "date": COMPARE_DATES[3], "open": 50.6, "high": 52.0,
+         "low": 50.0, "close": 51.5, "source": "equal_weight"},
+        {"theme_code": "TH_SEMI", "date": COMPARE_DATES[4], "open": 51.6, "high": 53.0,
+         "low": 51.0, "close": 52.0, "source": "equal_weight"},
+    ]
+    db.upsert(
+        "theme_index_daily", pd.DataFrame(semi_rows),
+        ["theme_code", "date", "open", "high", "low", "close", "source"],
+    )
+
     features = [
         _feature("600100", "主线龙头", 9.9, 3.0e8, boards=3, is_zt=True, theme="机器人"),
         _feature("600101", "启动跟随", 6.5, 2.4e8, boards=1, theme="机器人"),
@@ -189,6 +222,80 @@ def test_compare_without_index(client):
     ).json()
     assert _series(body, "index") == []
     assert len(_series(body, "stock")) == 1
+
+
+def test_compare_theme_series_aligned_to_range(client):
+    body = client.get(
+        "/api/stocks/compare",
+        params={
+            "include_index": "false",
+            "theme_name": "机器人",
+            "start": "2024-12-26",
+            "end": "2024-12-31",
+        },
+    ).json()
+    assert body["dates"] == COMPARE_DATES[1:]
+    themes = _series(body, "theme")
+    assert len(themes) == 1
+    assert themes[0]["name"] == "机器人"
+    assert themes[0]["points"][0]["value"] == 100.0
+    assert themes[0]["last_ret"] == pytest.approx(8.91, abs=0.01)
+
+
+def test_compare_index_can_switch(client):
+    body = client.get(
+        "/api/stocks/compare",
+        params={"include_index": "true", "index_code": "sz399001"},
+    ).json()
+    index_series = _series(body, "index")
+    assert len(index_series) == 1
+    assert index_series[0]["name"] == "深证成指"
+
+
+def test_compare_points_carry_normalized_ohlc(client):
+    """叠加按柱体绘制：每个点需带归一化开高低收。"""
+    body = client.get(
+        "/api/stocks/compare", params={"include_index": "false", "theme_name": "机器人"}
+    ).json()
+    points = _series(body, "theme")[0]["points"]
+    assert points[0]["value"] == 100.0
+    day2 = points[1]
+    assert day2["open"] == pytest.approx(100.2)
+    assert day2["high"] == pytest.approx(101.2)
+    assert day2["low"] == pytest.approx(100.1)
+    assert day2["close"] == pytest.approx(101.0)
+    assert day2["value"] == pytest.approx(101.0)
+
+    # 仅有收盘价的标的（测试里的个股）开高低收退化为收盘价，仍可画柱。
+    stock_body = client.get(
+        "/api/stocks/compare", params={"codes": "600519", "include_index": "false"}
+    ).json()
+    stock_point = _series(stock_body, "stock")[0]["points"][0]
+    assert stock_point["open"] == stock_point["high"] == stock_point["low"] == stock_point["close"]
+    assert stock_point["close"] == stock_point["value"]
+
+    # 缺口日开高低收全部为 null，前端画空柱。
+    gap = _series(
+        client.get("/api/stocks/compare", params={"codes": "000858", "include_index": "false"}).json(),
+        "stock",
+    )[0]["points"][1]
+    assert gap["open"] is None and gap["high"] is None and gap["low"] is None and gap["close"] is None
+
+
+def test_compare_theme_series_stitches_source_scale_break(client):
+    """题材指数换源后量级跳变：按前收接续，柱体涨跌保持连续。"""
+    body = client.get(
+        "/api/stocks/compare", params={"include_index": "false", "theme_name": "半导体"}
+    ).json()
+    points = _series(body, "theme")[0]["points"]
+    assert points[0]["value"] == pytest.approx(100.0)
+    assert points[1]["value"] == pytest.approx(101.0)
+    assert points[2]["value"] == pytest.approx(101.0, abs=0.01)
+    assert points[3]["value"] == pytest.approx(103.0, abs=0.01)
+    assert points[4]["value"] == pytest.approx(104.0, abs=0.01)
+    assert points[2]["open"] == pytest.approx(99.6, abs=0.01)
+    assert points[2]["high"] == pytest.approx(102.0, abs=0.01)
+    assert points[2]["low"] == pytest.approx(98.0, abs=0.01)
 
 
 def test_compare_empty_codes_returns_index(client):

@@ -6,7 +6,9 @@ import pandas as pd
 import pytest
 
 from qd.backtest import engine
+from qd.backtest.book import Book, Position
 from qd.backtest.broker import can_buy, limit_prices_of
+from qd.backtest.data import MarketData
 from qd.config import load_config
 
 DATES = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-08"]
@@ -20,7 +22,14 @@ FEATURE_COLS = [
 MARKET_COLS = ["date", "zt_count", "dt_count", "max_board", "heat", "stage", "raw_stage"]
 
 
-def _seed(db, closes: list[float], opens: list[float] | None = None, stage: str = "启动") -> None:
+def _seed(
+    db,
+    closes: list[float],
+    opens: list[float] | None = None,
+    stage: str = "启动",
+    amounts: list[float] | None = None,
+    turnovers: list[float] | None = None,
+) -> None:
     opens = opens or list(closes)
     db.upsert("trade_calendar", pd.DataFrame({"date": DATES}), ["date"])
     bars = []
@@ -34,7 +43,8 @@ def _seed(db, closes: list[float], opens: list[float] | None = None, stage: str 
                 "low": min(opens[i], closes[i]) - 0.2,
                 "preclose": preclose,
                 "pct_chg": round((closes[i] / preclose - 1) * 100, 4),
-                "amount": 1e8, "turnover": 1.0, "boards": 0,
+                "amount": amounts[i] if amounts else 1e8,
+                "turnover": turnovers[i] if turnovers else 1.0, "boards": 0,
                 "is_zt": False, "is_dt": False, "is_broken": False, "is_one_word": False,
                 "theme": "半导体", "industry": "半导体", "is_st": False,
             }
@@ -125,3 +135,53 @@ def test_forbidden_stage_blocks_new_positions(tmp_db, monkeypatch):
 
     assert result["trades"] == []
     assert result["equity"]["equity"].iloc[-1] == pytest.approx(100000.0, abs=0.01)
+
+
+def test_closed_trade_carries_identity_columns():
+    cfg = load_config()
+    book = Book(cash=100000)
+    pos = Position(
+        code="600000", name="测试股", strategy="second_wave", stage="启动",
+        theme="半导体", shares=1000, orig_shares=1000, buy_date=DATES[0], buy_idx=0,
+        cost_price=10.0, buy_cost=10000.0, stop_price=9.5, tp1_price=10.6,
+        target_price=11.0, max_hold=10, risk_amount=0.0, last_price=10.0,
+        setup="绕异动二波", identities='["总龙", "绕异动"]',
+        dragon_state="确认", exit_hint="题材已终结，反抽即离场",
+    )
+    assert book.buy(pos, 10.0, cfg)
+    book.sell(pos, pos.shares, 10.5, "测试离场", DATES[1], 1, cfg)
+
+    trade = book.closed[0]
+    assert trade.setup == "绕异动二波"
+    assert trade.identities == '["总龙", "绕异动"]'
+    assert trade.dragon_state == "确认"
+    assert trade.exit_hint == "题材已终结，反抽即离场"
+
+
+def test_run_exits_staged_reduction(tmp_db):
+    cfg = load_config()
+    _seed(
+        tmp_db,
+        closes=[10.0, 10.0, 10.2, 10.3, 10.0],
+        amounts=[1e8, 1e8, 3e8, 1e8, 1e8],
+        turnovers=[1.0, 1.0, 22.0, 1.0, 1.0],
+    )
+    md = MarketData.load(tmp_db, DATES[0], DATES[-1], cfg=cfg)
+    book = Book(cash=100000)
+    pos = Position(
+        code="600000", name="测试股", strategy="dragon_capture", stage="启动",
+        theme="半导体", shares=1000, orig_shares=1000, buy_date=DATES[0], buy_idx=0,
+        cost_price=10.0, buy_cost=10000.0, stop_price=9.5, tp1_price=10.6,
+        target_price=11.0, max_hold=10, risk_amount=0.0, last_price=10.0,
+    )
+    assert book.buy(pos, 10.0, cfg)
+
+    engine._run_exits(book, md, md.bars_by_date[DATES[2]], DATES[2], 2, cfg)
+    assert pos.shares == 500
+    assert pos.volume_half_done is True
+    assert pos.stop_price == pytest.approx(10.0)  # 止损上移至爆量日最低价
+
+    engine._run_exits(book, md, md.bars_by_date[DATES[3]], DATES[3], 3, cfg)
+    assert pos.shares == 300
+    assert pos.broken_half_done is True
+    assert book.closed == []

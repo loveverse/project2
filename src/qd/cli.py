@@ -341,6 +341,54 @@ def refresh_leader_lifecycle(
     typer.echo(json.dumps(result, ensure_ascii=False, default=str))
 
 
+@app.command("refresh-stock-identity")
+def refresh_stock_identity(
+    start: str = typer.Option("2023-01-01", help="开始日期"),
+    end: str = typer.Option("latest", help="结束日期，latest=最新特征日"),
+    warmup_days: int = typer.Option(30, help="向前多读的交易日数（首板起点/历史行数）"),
+) -> None:
+    """只重算多标签个股定位，不重跑个股特征。"""
+    from qd.features.stock_identity import rebuild_stock_identity as run
+
+    cfg, db = _db()
+    if end == "latest":
+        latest = db.query("SELECT MAX(date) AS date FROM stock_daily_features")
+        end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            latest = db.query("SELECT MAX(date) AS date FROM theme_role_daily")
+            end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            from qd.utils.calendar import now_cn
+
+            end = now_cn().date().isoformat()
+    result = run(db, start, end, warmup_days=warmup_days)
+    typer.echo(json.dumps(result, ensure_ascii=False, default=str))
+
+
+@app.command("refresh-theme-end")
+def refresh_theme_end(
+    start: str = typer.Option("2023-01-01", help="开始日期"),
+    end: str = typer.Option("latest", help="结束日期，latest=最新特征日"),
+    warmup_days: int = typer.Option(10, help="向前多读的交易日数（3 日跌停窗口/5 日均额）"),
+) -> None:
+    """只重算题材终结事件，不重跑个股特征。"""
+    from qd.features.theme_end import rebuild_theme_end as run
+
+    cfg, db = _db()
+    if end == "latest":
+        latest = db.query("SELECT MAX(date) AS date FROM stock_daily_features")
+        end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            latest = db.query("SELECT MAX(date) AS date FROM theme_strength_daily")
+            end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            from qd.utils.calendar import now_cn
+
+            end = now_cn().date().isoformat()
+    result = run(db, start, end, warmup_days=warmup_days)
+    typer.echo(json.dumps(result, ensure_ascii=False, default=str))
+
+
 @app.command("sync-themes")
 def sync_themes(
     limit: int = typer.Option(0, help="仅同步前 N 个板块成分（0=全部）"),

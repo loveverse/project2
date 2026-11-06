@@ -26,6 +26,11 @@ backtest:
   adaptive: false
   # 回测题材口径：false=使用 v2 题材表（为空时自动回退旧 theme_daily），true=强制旧行业口径
   legacy_industry: false
+  # 回测专用风险覆盖：仅影响回测，不改动实盘 risk.yaml
+  risk_override:
+    risk_per_trade: 0.005
+    max_risk_per_trade: 0.010
+    max_single_position: 0.12
 
 holdout:
   forecast_min_samples: 20

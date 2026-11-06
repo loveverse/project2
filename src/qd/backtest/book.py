@@ -39,6 +39,16 @@ class Position:
     lifecycle_state: str = ""
     role: str = ""
     theme_confidence: str = ""
+    take_profit_mode: str = ""
+    volume_half_done: bool = False
+    broken_half_done: bool = False
+    ma10_break_days: int = 0
+    theme_ended: bool = False
+    dt_exit_pending: bool = False
+    setup: str = ""
+    identities: str = ""
+    dragon_state: str = ""
+    exit_hint: str = ""
 
 
 @dataclass
@@ -64,6 +74,10 @@ class ClosedTrade:
     lifecycle_state: str = ""
     role: str = ""
     theme_confidence: str = ""
+    setup: str = ""
+    identities: str = ""
+    dragon_state: str = ""
+    exit_hint: str = ""
 
 
 @dataclass
@@ -143,6 +157,10 @@ class Book:
                 lifecycle_state=pos.lifecycle_state,
                 role=pos.role,
                 theme_confidence=pos.theme_confidence,
+                setup=pos.setup,
+                identities=pos.identities,
+                dragon_state=pos.dragon_state,
+                exit_hint=pos.exit_hint,
             )
         )
         self.positions.pop(pos.code, None)

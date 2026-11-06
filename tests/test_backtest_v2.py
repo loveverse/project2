@@ -6,9 +6,11 @@ import json
 
 import pandas as pd
 
+from qd.backtest import engine
 from qd.backtest.data import MarketData
-from qd.backtest.metrics import compute_metrics
+from qd.backtest.metrics import attach_ended_check, compute_dragon_premium, compute_metrics
 from qd.config import load_config
+from qd.strategies.base import Candidate
 
 DATES = ["2024-03-01", "2024-03-04", "2024-03-05"]
 CODE = "600000"
@@ -39,6 +41,10 @@ LIFECYCLE_COLS = [
     "stage_days", "money_score", "sector_score", "quadrant",
 ]
 INDEX_COLS = ["code", "date", "close", "preclose", "pct_chg"]
+THEME_END_COLS = [
+    "date", "theme_id", "theme_name", "end_date", "end_reason",
+    "leader_code", "leader_name", "exit_only_until", "evidence_json",
+]
 
 # 每个交易日的 v2 标注：用不同值验证未来行不会渗入 T 日 features
 TIERS = {DATES[0]: "主线", DATES[1]: "一日游", DATES[2]: "轮动"}
@@ -215,6 +221,27 @@ def test_empty_v2_falls_back_to_old_theme_daily(tmp_db):
     assert _row(md, DATES[0]).get("theme_tier", "") == ""
 
 
+def test_theme_end_window_marks_theme_ended(tmp_db):
+    _seed_base(tmp_db)
+    _seed_v2(tmp_db)
+    tmp_db.upsert(
+        "theme_end_daily",
+        pd.DataFrame(
+            [{"date": DATES[1], "theme_id": THEME_ID, "theme_name": THEME_NAME,
+              "end_date": DATES[1], "end_reason": "龙头双跌停", "leader_code": CODE,
+              "leader_name": "测试股", "exit_only_until": DATES[2], "evidence_json": "{}"}]
+        ),
+        THEME_END_COLS,
+    )
+
+    md = MarketData.load(tmp_db, DATES[0], DATES[-1], cfg=load_config())
+
+    assert md.theme_ended(THEME_NAME, DATES[0]) is False
+    assert md.theme_ended(THEME_NAME, DATES[1]) is True
+    assert md.theme_ended(THEME_ID, DATES[2]) is True
+    assert md.theme_ended("其他题材", DATES[1]) is False
+
+
 def test_compute_metrics_mainline_and_lifecycle():
     equity = pd.DataFrame(
         [
@@ -253,6 +280,145 @@ def test_compute_metrics_mainline_and_lifecycle():
 
     legacy_trades = [{"ret": 0.01, "hold_days": 1}]
     assert compute_metrics(equity, legacy_trades, pd.DataFrame(), 100000.0)["mainline_hit_rate"] == 0.0
+
+
+def test_layered_splits_by_setup_identity_and_exit_reason():
+    equity = pd.DataFrame(
+        [
+            {"date": DATES[0], "equity": 100000.0, "drawdown": 0.0, "gross_exposure": 0.5},
+            {"date": DATES[1], "equity": 101000.0, "drawdown": 0.0, "gross_exposure": 0.5},
+        ]
+    )
+    trades = [
+        {"ret": 0.06, "hold_days": 3, "setup": "先于", "identities": '["总龙", "先于"]',
+         "reason": "爆天量减半"},
+        {"ret": -0.02, "hold_days": 2, "setup": "启动最强", "identities": '["前排"]',
+         "reason": "止损"},
+        {"ret": 0.03, "hold_days": 4, "setup": "先于", "identities": '["总龙"]',
+         "reason": "爆天量减半"},
+        {"ret": 0.01, "hold_days": 1, "setup": "", "identities": "",
+         "reason": "阶段转退潮清仓"},
+    ]
+    metrics = compute_metrics(equity, trades, pd.DataFrame(), 100000.0, DATES[0], DATES[1])
+
+    split = metrics["setup_split"]
+    assert list(split) == ["启动最强", "先于", "未标注"]
+    assert split["先于"]["trades"] == 2
+    assert split["先于"]["expectancy"] == 0.045
+    assert split["先于"]["avg_return"] == 0.045
+    assert split["先于"]["win_rate"] == 1.0
+    assert split["先于"]["avg_hold"] == 3.5
+    assert split["未标注"]["trades"] == 1
+
+    identity = metrics["identity_split"]
+    assert identity["总龙"]["trades"] == 2
+    assert identity["其他"]["trades"] == 2
+
+    reasons = metrics["exit_reason_split"]
+    assert reasons["爆天量减半"]["trades"] == 2
+    assert reasons["爆天量减半"]["expectancy"] == 0.045
+    assert reasons["止损"]["trades"] == 1
+    assert metrics["ended_theme_trades"] == 0
+
+    empty = compute_metrics(equity, [], pd.DataFrame(), 100000.0)
+    assert empty["setup_split"] == {}
+    assert empty["identity_split"] == {}
+    assert empty["exit_reason_split"] == {}
+    assert empty["ended_theme_trades"] == 0
+
+
+def test_attach_ended_check_counts_buys_inside_exit_only_window(tmp_db):
+    tmp_db.upsert(
+        "theme_end_daily",
+        pd.DataFrame(
+            [{"date": DATES[1], "theme_id": THEME_ID, "theme_name": THEME_NAME,
+              "end_date": DATES[1], "end_reason": "龙头双跌停", "leader_code": CODE,
+              "leader_name": "测试股", "exit_only_until": DATES[2], "evidence_json": "{}"}]
+        ),
+        THEME_END_COLS,
+    )
+    trades = [
+        {"theme": THEME_NAME, "buy_date": DATES[1]},   # 终结当日不属窗口（end_date < buy_date）
+        {"theme": THEME_NAME, "buy_date": DATES[2]},   # 终结后 10 日内禁买
+        {"theme": THEME_ID, "buy_date": DATES[2]},     # theme_id 亦可命中
+        {"theme": "其他题材", "buy_date": DATES[2]},
+    ]
+    assert attach_ended_check(tmp_db, trades) == 2
+    assert attach_ended_check(tmp_db, []) == 0
+    assert attach_ended_check(tmp_db, [{"theme": "其他题材", "buy_date": DATES[2]}]) == 0
+
+
+def test_compute_dragon_premium_beats_theme_median(tmp_db):
+    _seed_base(tmp_db)
+    dragons = pd.DataFrame(
+        [{"date": DATES[0], "theme_id": THEME_ID, "theme_name": THEME_NAME,
+          "dragon_type": "总龙", "code": CODE, "name": "测试股", "leader_state": "确认"}]
+    )
+    tmp_db.upsert("theme_dragon_daily", dragons,
+                  ["date", "theme_id", "theme_name", "dragon_type", "code", "name",
+                   "leader_state"])
+    others = [("600001", 0.0, True), ("600002", -2.0, True), ("600003", 1.0, False)]
+    rows = []
+    for code, pct, zt in others:
+        for date, value in ((DATES[0], 0.0), (DATES[1], pct)):
+            rows.append(
+                {"date": date, "code": code, "name": "测试股", "close": 10.0, "open": 10.0,
+                 "high": 10.2, "low": 9.8, "preclose": 10.0, "pct_chg": value,
+                 "amount": 1e8, "turnover": 1.0, "boards": 1 if zt else 0,
+                 "is_zt": zt if date == DATES[0] else False, "is_dt": False,
+                 "is_broken": False, "is_one_word": False, "seal_quality": 0.0,
+                 "theme": THEME_NAME, "industry": THEME_NAME,
+                 "anchor_relation": "none", "anchor_risk": 0.0, "is_st": False}
+            )
+    tmp_db.upsert("stock_daily_features", pd.DataFrame(rows), FEATURE_COLS)
+    # 总龙 D 日涨停、D+1 涨 8%，同题材 D 日涨停股 D+1 中位数 0%
+    tmp_db.execute(
+        "UPDATE stock_daily_features SET is_zt = TRUE WHERE date = ? AND code = ?",
+        (DATES[0], CODE),
+    )
+    tmp_db.execute(
+        "UPDATE stock_daily_features SET pct_chg = 8.0 WHERE date = ? AND code = ?",
+        (DATES[1], CODE),
+    )
+    tmp_db.upsert(
+        "theme_role_daily",
+        pd.DataFrame(
+            [{"date": DATES[0], "theme_id": THEME_ID, "code": code, "name": "测试股",
+              "role": "前排/空间龙", "role_rank": 1, "proxy": False, "metrics_json": "{}"}
+             for code in (CODE, "600001", "600002")]
+        ),
+        ROLE_COLS,
+    )
+
+    out = compute_dragon_premium(tmp_db, DATES[0], DATES[1])
+
+    assert out["samples"] == 1
+    assert out["days"] == 1
+    assert out["dragon_premium"] == 8.0
+    assert out["hit_rate"] == 1.0
+
+
+class _FakeCtx:
+    def identity_row(self, code: str, theme: str = "") -> dict:
+        return {"leader_state": "确认"}
+
+    def exit_hint(self, theme: str) -> str:
+        return "题材已终结，反抽即离场"
+
+
+def test_fill_identity_meta_carries_setup_labels_and_state():
+    cand = Candidate(
+        code=CODE, name="测试股", strategy="second_wave", score=80.0, grade="核心",
+        stage="启动", theme=THEME_NAME, anchor_relation="none", buy_condition="",
+        ref_price=10.0, stop_price=9.5, target_price=11.0, max_hold=5,
+        setup="绕异动二波", identity_labels=["总龙", "绕异动"],
+    )
+    engine._fill_identity_meta([cand], _FakeCtx())
+
+    assert cand.meta["setup"] == "绕异动二波"
+    assert json.loads(cand.meta["identities"]) == ["总龙", "绕异动"]
+    assert cand.meta["dragon_state"] == "确认"
+    assert cand.meta["exit_hint"] == "题材已终结，反抽即离场"
 
 
 def test_mainline_hit_rate_uses_core_roles_and_confidence_split():

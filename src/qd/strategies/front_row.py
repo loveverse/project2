@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 
 from qd.features.ladder import first_seal_minutes
+from qd.features.theme_view import parse_json
 from qd.strategies.base import (
     FORBIDDEN_STAGES,
     Candidate,
@@ -20,12 +21,14 @@ from qd.strategies.base import (
     _flag,
     _num,
     _text,
+    shot_setup,
 )
 from qd.strategies.scoring import describe_reasons
 from qd.utils.symbols import is_st_name
 
-_MAINLINE_TIERS = ("主线", "启动")
-_TIER_WEIGHT = {"主线": 25.0, "启动": 18.0, "轮动": 8.0}
+_MAINLINE_TIERS = ("主线", "启动", "确认")
+_TIER_WEIGHT = {"主线": 25.0, "确认": 20.0, "启动": 18.0, "轮动": 8.0}
+_MIN_SEAL_RATIO = 0.003
 _STAGE_HINT = {"修复": 0.15, "启动": 0.25, "发酵": 0.25, "高潮": 0.20, "分歧": 0.10}
 
 
@@ -77,6 +80,17 @@ class FrontRowLimitUp(Strategy):
             if amount < min_amount:
                 continue
             theme = _text(row.get("theme"))
+            # 已终结题材禁止买入
+            if ctx.is_exit_only(theme):
+                continue
+            # 选强镜头排除项：一字板、封单/流通 <0.3%
+            if _flag(row, "is_one_word"):
+                continue
+            metrics = parse_json(ctx.theme_role(code, theme).get("metrics_json"))
+            seal = _num(row, "official_seal_amount") or _num(metrics, "seal_amount")
+            cap = _num(metrics, "float_market_cap")
+            if seal > 0 and cap > 0 and seal / cap < _MIN_SEAL_RATIO:
+                continue
             if require_mainline:
                 tier = ctx.theme_tier(theme)
                 if tier and tier not in _MAINLINE_TIERS:
@@ -123,8 +137,11 @@ class FrontRowLimitUp(Strategy):
         tier: str,
     ) -> Candidate:
         theme = _text(row.get("theme"))
+        code = _text(row.get("code"))
         minutes = first_seal_minutes(row.get("official_first_seal"))
         seal_amount = _num(row, "official_seal_amount")
+        setup = shot_setup(ctx, row, tier)
+        labels = ctx.identity_labels(code, theme)
         first_text = self._fmt_first_seal(minutes)
         reasons = describe_reasons(
             ctx,
@@ -160,7 +177,11 @@ class FrontRowLimitUp(Strategy):
                 "theme_tier": tier,
                 "official_seal_amount": round(seal_amount, 2),
                 "official_first_seal": first_text,
+                "setup": setup,
+                "identity_labels": labels,
             },
+            setup=setup,
+            identity_labels=labels,
         )
         cand.entry_mode = "limit_seal"
         cand.buy_condition = "T+1 封板时按涨停价买入；一字板不买；收盘炸板次日止损"

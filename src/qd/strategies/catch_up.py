@@ -41,7 +41,7 @@ class CatchUp(Strategy):
                     continue
                 code = str(prow["code"])
                 theme = str(prow.get("theme_name") or "")
-                if ctx.theme_tier(theme) == "退潮":
+                if ctx.theme_tier(theme) == "退潮" or ctx.is_exit_only(theme):
                     continue
                 row = ctx.row(code)
                 if row is None:
@@ -99,6 +99,8 @@ class CatchUp(Strategy):
         live = live.sort_values(["heat", "zt_count", "theme"], ascending=[False, False, True])
         for _, tr in live.head(5).iterrows():
             theme = str(tr.get("theme") or "")
+            if ctx.is_exit_only(theme):
+                continue
             leader_code = str(tr.get("leader_code") or "")
             if ctx.v2_active and not self._catch_up_allowed(ctx, theme, leader_code):
                 continue
@@ -195,6 +197,7 @@ class CatchUp(Strategy):
                 "竞价超过触发上限或接近涨停则放弃"
             )
         position_hint = 0.12 if boards >= 2 else 0.18
+        labels = ctx.identity_labels(str(row["code"]), theme)
         return self.make_candidate(
             ctx,
             row,
@@ -205,6 +208,7 @@ class CatchUp(Strategy):
             target_pct=float(self.params.get("target", 0.08)),
             max_hold=int(self.params.get("max_hold", 4)),
             position_hint=position_hint,
+            identity_labels=labels,
             meta={
                 "lag": round(gap, 4),
                 "ret5": round(ret5, 4),

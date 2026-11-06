@@ -9,7 +9,14 @@ from __future__ import annotations
 import pandas as pd
 
 from qd.features.theme_view import parse_json
-from qd.strategies.base import Candidate, Strategy, StrategyContext, _flag, _num
+from qd.strategies.base import (
+    Candidate,
+    Strategy,
+    StrategyContext,
+    _flag,
+    _num,
+    shot_setup,
+)
 from qd.strategies.scoring import ret_over
 from qd.utils.symbols import is_st_name
 
@@ -56,7 +63,7 @@ class MainlineSwing(Strategy):
             theme_code = str(tr.get("theme_code") or tr.get("theme_id") or "")
             if not theme:
                 continue
-            if ctx.theme_tier(theme) == "退潮":
+            if ctx.theme_tier(theme) == "退潮" or ctx.is_exit_only(theme):
                 continue
 
             picked = 0
@@ -251,6 +258,9 @@ class MainlineSwing(Strategy):
         is_zt = _flag(row, "is_zt")
         if is_zt:
             risks.append("确认日打板追前排：仅限启动段，次日不能延续即刻离场")
+        tier = ctx.theme_tier(theme)
+        setup = shot_setup(ctx, row, tier)
+        labels = ctx.identity_labels(code, theme)
         return self.make_candidate(
             ctx,
             row,
@@ -263,6 +273,8 @@ class MainlineSwing(Strategy):
             target_pct=0.08 if is_zt else float(self.params.get("target", 0.12)),
             max_hold=5 if is_zt else int(self.params.get("max_hold", 8)),
             position_hint=0.08 if is_zt else 0.10,
+            setup=setup,
+            identity_labels=labels,
             meta={
                 "theme_code": str(theme_row.get("theme_code") or ""),
                 "role": role,

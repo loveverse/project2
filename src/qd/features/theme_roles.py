@@ -51,11 +51,19 @@ DRAGON_COLS = [
     "date", "code", "name", "theme_id", "theme_name", "role", "dragon_type",
     "boards", "seal_amount", "first_seal_time",
     "cycle_id", "cycle_start_date", "relation_json",
+    "score", "leader_state", "score_json",
 ]
 
 DRAGON_TOTAL = "总龙"
 DRAGON_SECTOR = "板块龙"
 DRAGON_CATCHUP = "补涨龙"
+
+LEADER_STATE_CANDIDATE = "候选"
+LEADER_STATE_CONFIRMED = "确认"
+LEADER_STATE_ACKNOWLEDGED = "公认总龙"
+LEADER_STATE_ENDED = "结束"
+DRAGON_SCORE_MIN = 60.0
+DRAGON_SCORE_STREAK = 70.0
 
 _FEATURE_COLS = [
     "date", "code", "name", "close", "amount", "pct_chg", "boards",
@@ -72,6 +80,7 @@ _STRENGTH_COLS = [
     "max_board", "persistence", "leader_seal", "leader_broken", "rs_5d", "confidence",
 ]
 _MAINLINE_COLS = ["date", "theme_id", "tier"]
+_END_COLS = ["date", "theme_id", "end_date", "exit_only_until"]
 
 CATCHUP_MIN_GAP = 5.0
 CATCHUP_LIMIT = 5
@@ -236,6 +245,43 @@ def _normalize_mainline(mainline: pd.DataFrame | None) -> pd.DataFrame:
     df["tier"] = df["tier"].map(_text)
     df = df[df["date"].ne("") & df["theme_id"].ne("")]
     return df.drop_duplicates(["date", "theme_id"], keep="last").reset_index(drop=True)[_MAINLINE_COLS]
+
+
+def _normalize_theme_ends(ends: pd.DataFrame | None) -> pd.DataFrame:
+    if ends is None or ends.empty or not {"theme_id", "end_date"}.issubset(ends.columns):
+        return _empty(_END_COLS)
+    df = ends.copy()
+    for col, default in (("date", ""), ("exit_only_until", "")):
+        if col not in df.columns:
+            df[col] = default
+    for col in _END_COLS:
+        df[col] = df[col].map(_date_text)
+    df = df[df["theme_id"].map(_text).ne("") & df["end_date"].ne("")]
+    df["theme_id"] = df["theme_id"].map(_text)
+    return df[_END_COLS].drop_duplicates(["date", "theme_id"], keep="last").reset_index(drop=True)
+
+
+def _active_theme_ends(ends: pd.DataFrame | None) -> dict[str, list[tuple[str, str]]]:
+    """题材 -> [(end_date, exit_only_until)]，用于判定某日是否处于终结窗口。"""
+    df = _normalize_theme_ends(ends)
+    out: dict[str, list[tuple[str, str]]] = {}
+    if df.empty:
+        return out
+    for row in df.to_dict("records"):
+        out.setdefault(str(row["theme_id"]), []).append(
+            (str(row["end_date"]), str(row["exit_only_until"]))
+        )
+    return out
+
+
+def _theme_ended(active: dict[str, list[tuple[str, str]]], theme_id: str, date: str) -> bool:
+    for end_date, exit_until in active.get(theme_id, []):
+        if date < end_date:
+            continue
+        if exit_until and date > exit_until:
+            continue
+        return True
+    return False
 
 
 def _normalize_roles(roles: pd.DataFrame | None) -> pd.DataFrame:
@@ -851,6 +897,152 @@ def _sector_order(row: dict) -> tuple[int, int, str]:
     )
 
 
+def _pct_value(value) -> float:
+    """兼容 0-1 与 0-100 两种百分比写法。"""
+    number = _num(value, np.nan)
+    if np.isnan(number):
+        return np.nan
+    return number * 100.0 if abs(number) <= 1.0 else number
+
+
+def score_dragon(
+    candidate: dict,
+    *,
+    market_max_board: float,
+    zt_count: float,
+    prev_zt_count: float,
+    sector_pct_median: float,
+    stock_ret5: float,
+    sector_ret5: float,
+    divergence: bool,
+    persistence: float,
+    tier: str,
+    ended: bool,
+    drag_boards: float = 0.0,
+) -> tuple[float, dict]:
+    """总龙四要素打分（0-100），返回 ``(总分, 分项)``。
+
+    ``stock_ret5`` / ``sector_ret5`` 用小数（0.1 = 10%），内部换算成百分点。
+    分项含 ``boards/rs/drive/defense/support/bonus/confidence``。
+    """
+    boards = _num(candidate.get("boards"))
+    pct_chg = _num(candidate.get("pct_chg"))
+    is_zt = _truthy(candidate.get("is_zt"))
+
+    # 板高 25
+    board_score = min(1.0, boards / max(_num(market_max_board), 1.0)) * 25.0
+
+    # 强于板块 25
+    rs_pp = (_num(stock_ret5) - _num(sector_ret5)) * 100.0
+    if rs_pp >= 10.0:
+        rs_score = 25.0
+    elif rs_pp >= 5.0:
+        rs_score = 20.0
+    elif rs_pp >= 2.0:
+        rs_score = 12.0
+    elif rs_pp >= 0.0:
+        rs_score = 6.0
+    else:
+        rs_score = 0.0
+    if divergence and (is_zt or pct_chg > 0.0):
+        rs_score = 25.0
+
+    # 带动性 20
+    if zt_count >= 5:
+        drive_score = 20.0
+    elif zt_count == 4:
+        drive_score = 15.0
+    elif zt_count == 3:
+        drive_score = 10.0
+    else:
+        drive_score = 0.0
+    if _num(drag_boards) >= 2:
+        drive_score = min(20.0, drive_score + 5.0)
+
+    # 分歧抗跌 15
+    if divergence:
+        gap = pct_chg - _num(sector_pct_median)
+        if gap >= 0.0:
+            defense_score = 15.0
+        elif gap >= -2.0:
+            defense_score = 10.0
+        elif gap >= -5.0:
+            defense_score = 5.0
+        else:
+            defense_score = 0.0
+    else:
+        defense_score = 8.0
+
+    # 承接强度 15：日线代理 0-10 + 分钟增强 0-5
+    close = _num(candidate.get("close"), np.nan)
+    high = _num(candidate.get("high"), np.nan)
+    low = _num(candidate.get("low"), np.nan)
+    open_price = _num(candidate.get("open"), close if not np.isnan(close) else np.nan)
+    daily = 0.0
+    if not np.isnan(close) and close > 0 and not np.isnan(high) and not np.isnan(low):
+        if high > low:
+            position_ratio = (close - low) / (high - low)
+        else:
+            position_ratio = 1.0 if close >= high else 0.0
+        if position_ratio >= 0.8:
+            daily += 6.0
+        elif position_ratio >= 0.6:
+            daily += 4.0
+        shadow_base = open_price if not np.isnan(open_price) else close
+        shadow_ratio = (min(shadow_base, close) - low) / close
+        if shadow_ratio <= 0.01:
+            daily += 2.0
+    open_count = candidate.get("open_count")
+    if open_count is not None and pd.notna(open_count) and _num(open_count) == 0:
+        daily += 2.0
+    daily = min(10.0, daily)
+
+    has_minute = (
+        pd.notna(candidate.get("minute_drawdown"))
+        or pd.notna(candidate.get("vwap_above_ratio"))
+    )
+    if has_minute:
+        minute_score = 0.0
+        drawdown = _num(candidate.get("minute_drawdown"), np.nan)
+        if not np.isnan(drawdown) and abs(drawdown) <= 3.0:
+            minute_score += 3.0
+        above = _pct_value(candidate.get("vwap_above_ratio"))
+        if not np.isnan(above) and above >= 60.0:
+            minute_score += 2.0
+        confidence = "normal"
+    else:
+        minute_score = daily / 10.0 * 5.0
+        confidence = "low"
+    support_score = min(15.0, daily + minute_score)
+
+    # 加成：题材持续性 + 主线/确认题材
+    bonus = 0.0
+    if not ended:
+        if persistence >= 8:
+            bonus += 6.0
+        elif persistence >= 5:
+            bonus += 3.0
+    if tier == TIER_MAINLINE:
+        bonus += 3.0
+    elif tier == "确认":
+        bonus += 2.0
+
+    total = min(
+        100.0,
+        board_score + rs_score + drive_score + defense_score + support_score + bonus,
+    )
+    parts = {
+        "boards": round(board_score, 2),
+        "rs": round(rs_score, 2),
+        "drive": round(drive_score, 2),
+        "defense": round(defense_score, 2),
+        "support": round(support_score, 2),
+        "bonus": round(bonus, 2),
+        "confidence": confidence,
+    }
+    return round(total, 2), parts
+
+
 def _dragon_row(
     *,
     date: str,
@@ -866,6 +1058,9 @@ def _dragon_row(
     cycle_id: str = "",
     cycle_start_date: str = "",
     relation_json: str = "",
+    score: float | None = None,
+    leader_state: str = "",
+    score_json: str = "",
 ) -> dict:
     return {
         "date": date,
@@ -881,6 +1076,9 @@ def _dragon_row(
         "cycle_id": cycle_id,
         "cycle_start_date": cycle_start_date,
         "relation_json": relation_json,
+        "score": None if score is None else round(float(score), 2),
+        "leader_state": leader_state,
+        "score_json": score_json,
     }
 
 
@@ -890,15 +1088,29 @@ def select_dragons(
     features: pd.DataFrame | None,
     mainline: pd.DataFrame | None,
     max_focus: int = 3,
+    history: pd.DataFrame | None = None,
+    reasons: pd.DataFrame | None = None,
+    theme_ends: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """输出市场总龙 + 主线板块龙 + 补涨龙及关系链（去重，最多 ``max_focus`` 只）。"""
+    """输出市场总龙 + 主线板块龙 + 补涨龙及关系链（去重，最多 ``max_focus`` 只）。
+
+    总龙按四要素总分降序选取；``history`` 传入含 warmup 的特征用于 5 日收益，
+    ``reasons`` 提供炸板次数，``theme_ends`` 用于屏蔽已终结题材。
+    """
     feat = _normalize_features(features)
     if feat.empty:
         return _empty(DRAGON_COLS)
     role_df = _normalize_roles(roles)
     strength_df = _normalize_strength(strength)
     mainline_df = _normalize_mainline(mainline)
+    reason_df = _normalize_reasons(reasons)
     max_focus = max(0, int(max_focus))
+
+    ret5_pct_map = _ret5_map(feat, history)
+    active_ends = _active_theme_ends(theme_ends)
+    reason_by_key = {
+        (row["date"], row["code"]): row for row in reason_df.to_dict("records")
+    }
 
     strength_by_key = {
         (row["date"], row["theme_id"]): row for row in strength_df.to_dict("records")
@@ -933,57 +1145,156 @@ def select_dragons(
         (str(row["date"]), str(row["code"])): row for row in feat.to_dict("records")
     }
 
+    trade_dates = sorted(set(feat["date"].astype(str)) | set(strength_df["date"].astype(str)))
+    position = {date: index for index, date in enumerate(trade_dates)}
+    previous_date = {
+        date: (trade_dates[index - 1] if index > 0 else "")
+        for date, index in position.items()
+    }
+    market_board: dict[str, float] = {}
+    for date, day in feat.groupby("date", sort=True):
+        boards = [_num(row.get("boards")) for row in day.to_dict("records") if _truthy(row.get("is_zt"))]
+        market_board[str(date)] = max(boards) if boards else 0.0
+
+    def _theme_of(date: str, code: str) -> str:
+        role = role_by_key.get((date, code))
+        if role is not None:
+            return _text(role.get("theme_id"))
+        return leader_theme.get((date, code), ("", ""))[0]
+
+    def _ret5_frac(date: str, code: str) -> float:
+        value = ret5_pct_map.get((date, code), np.nan)
+        if pd.notna(value):
+            return float(value) / 100.0
+        role = role_by_key.get((date, code))
+        metrics = _parse_metrics(role.get("metrics_json")) if role else {}
+        fallback = _num(metrics.get("ret5"), np.nan)
+        return 0.0 if np.isnan(fallback) else float(fallback) / 100.0
+
+    streak_map: dict[tuple[str, str], int] = {}
+    drive_map: dict[tuple[str, str], float] = {}
+
     rows: list[dict] = []
     for date, day in feat.groupby("date", sort=True):
         date = str(date)
         zt_rows = [row for row in day.to_dict("records") if bool(row["is_zt"])]
         if not zt_rows:
             continue
+        day_market_board = market_board.get(date, 0.0)
 
-        # 市场总龙：题材非退潮且涨停 ≥3；板高 → 家数/RS → 资金分 → 板块分 → 成交额
-        candidates: list[dict] = []
+        zt_by_theme: dict[str, list[dict]] = {}
         for rec in zt_rows:
-            role = role_by_key.get((date, rec["code"]))
-            if role is not None:
-                theme_id = _text(role.get("theme_id"))
-            else:
-                theme_id = leader_theme.get((date, rec["code"]), ("", ""))[0]
+            zt_by_theme.setdefault(_theme_of(date, _text(rec.get("code"))), []).append(rec)
+
+        # 市场总龙：四要素打分降序；题材非退潮、涨停 ≥3、未终结、总分 ≥60
+        candidates: list[dict] = []
+        for theme_id, theme_zt in zt_by_theme.items():
             strength_row = strength_by_key.get((date, theme_id), {})
             if tier_by_key.get((date, theme_id), "") == TIER_RETREAT:
                 continue
-            if _num(strength_row.get("zt_count")) < 3:
+            zt_count = _num(strength_row.get("zt_count"))
+            if zt_count < 3:
                 continue
-            metrics = _parse_metrics(role.get("metrics_json")) if role else {}
-            seal = _num(metrics.get("seal_amount")) or _num(rec.get("seal_amount"))
-            cap = _num(metrics.get("float_market_cap")) or _est_market_cap(rec)
-            candidates.append(
-                {
-                    "rec": rec,
-                    "role": role,
-                    "metrics": metrics,
-                    "seal": seal,
-                    "theme_id": theme_id,
-                    "zt_count": _num(strength_row.get("zt_count")),
-                    "rs_5d": _num(strength_row.get("rs_5d")),
-                    "money": _num(metrics.get("money_score")),
-                    "sector": _num(metrics.get("sector_score")),
-                    "cap": cap,
-                }
+            prev_row = strength_by_key.get((previous_date.get(date, ""), theme_id), {})
+            prev_zt_count = _num(prev_row.get("zt_count"))
+            divergence = bool(prev_zt_count > 0 and zt_count <= prev_zt_count * 0.6)
+            pct_values = [_num(rec.get("pct_chg")) for rec in theme_zt]
+            sector_pct_median = float(np.median(pct_values)) if pct_values else 0.0
+            ret5_values = [_ret5_frac(date, _text(rec.get("code"))) for rec in theme_zt]
+            sector_ret5 = float(np.median(ret5_values)) if ret5_values else 0.0
+            drag_boards = sum(
+                1
+                for row in role_by_theme.get((date, theme_id), [])
+                if _text(row.get("role")) == ROLE_FOLLOWER
             )
+            persistence = _num(strength_row.get("persistence"))
+            tier = tier_by_key.get((date, theme_id), "")
+            ended = _theme_ended(active_ends, theme_id, date)
+
+            for rec in theme_zt:
+                code = _text(rec.get("code"))
+                role = role_by_key.get((date, code))
+                metrics = _parse_metrics(role.get("metrics_json")) if role else {}
+                reason_row = reason_by_key.get((date, code), {})
+                scoring_candidate = {
+                    **rec,
+                    "open_count": _num(reason_row.get("open_count")),
+                }
+                score, parts = score_dragon(
+                    scoring_candidate,
+                    market_max_board=day_market_board,
+                    zt_count=zt_count,
+                    prev_zt_count=prev_zt_count,
+                    sector_pct_median=sector_pct_median,
+                    stock_ret5=_ret5_frac(date, code),
+                    sector_ret5=sector_ret5,
+                    divergence=divergence,
+                    persistence=persistence,
+                    tier=tier,
+                    ended=ended,
+                    drag_boards=drag_boards,
+                )
+                key = (code, theme_id)
+                streak = streak_map.get(key, 0) + 1 if score >= DRAGON_SCORE_STREAK else 0
+                streak_map[key] = streak
+                previous_drive = drive_map.get(key, 0.0)
+                drive_now = _num(parts.get("drive"))
+                if ended:
+                    leader_state = LEADER_STATE_ENDED
+                elif (
+                    streak >= 3
+                    and persistence >= 5
+                    and _num(rec.get("boards")) >= day_market_board
+                ):
+                    leader_state = LEADER_STATE_ACKNOWLEDGED
+                elif streak >= 2 and (drive_now > 0 or previous_drive > 0):
+                    leader_state = LEADER_STATE_CONFIRMED
+                else:
+                    leader_state = LEADER_STATE_CANDIDATE
+                drive_map[key] = drive_now
+                candidates.append(
+                    {
+                        "rec": rec,
+                        "role": role,
+                        "metrics": metrics,
+                        "seal": _num(metrics.get("seal_amount")) or _num(rec.get("seal_amount")),
+                        "theme_id": theme_id,
+                        "zt_count": zt_count,
+                        "rs_5d": _num(strength_row.get("rs_5d")),
+                        "money": _num(metrics.get("money_score")),
+                        "sector": _num(metrics.get("sector_score")),
+                        "cap": _num(metrics.get("float_market_cap")) or _est_market_cap(rec),
+                        "score": score,
+                        "parts": parts,
+                        "leader_state": leader_state,
+                        "ended": ended,
+                    }
+                )
+
+        scored_keys = {(item["rec"]["code"], item["theme_id"]) for item in candidates}
+        for key in list(streak_map):
+            if key not in scored_keys:
+                streak_map[key] = 0
+                drive_map[key] = 0.0
+
+        eligible = [
+            item
+            for item in candidates
+            if item["score"] >= DRAGON_SCORE_MIN
+            and not item["ended"]
+            and item["leader_state"] != LEADER_STATE_ENDED
+        ]
         total = (
             min(
-                candidates,
+                eligible,
                 key=lambda item: (
+                    -item["score"],
                     -_num(item["rec"].get("boards")),
-                    -item["zt_count"],
-                    -item["rs_5d"],
-                    -item["money"],
-                    -item["sector"],
                     -_num(item["rec"].get("amount")),
                     _text(item["rec"].get("code")),
                 ),
             )
-            if candidates
+            if eligible
             else None
         )
         total_code = _text(total["rec"].get("code")) if total else ""
@@ -1090,6 +1401,9 @@ def select_dragons(
                     cycle_id=total_cycle_id,
                     cycle_start_date=total_cycle_start,
                     relation_json=total_relation,
+                    score=total["score"],
+                    leader_state=total["leader_state"],
+                    score_json=json.dumps(total["parts"], ensure_ascii=False),
                 )
             )
 
@@ -1228,7 +1542,8 @@ def rebuild_theme_roles(
 
     features = _query(
         db,
-        "SELECT date, code, name, close, amount, pct_chg, boards, is_zt, is_broken, turnover "
+        "SELECT date, code, name, close, open, high, low, amount, pct_chg, boards, "
+        "is_zt, is_broken, turnover "
         "FROM stock_daily_features WHERE date BETWEEN ? AND ?",
         (load_start, end_iso),
     )
@@ -1261,6 +1576,12 @@ def rebuild_theme_roles(
         "SELECT date, theme_id, tier FROM theme_mainline_daily WHERE date BETWEEN ? AND ?",
         (load_start, end_iso),
     )
+    theme_ends = _query(
+        db,
+        "SELECT date, theme_id, end_date, exit_only_until FROM theme_end_daily "
+        "WHERE date BETWEEN ? AND ?",
+        (load_start, end_iso),
+    )
 
     roles_all = assign_roles(features, membership, reasons, strength, mainline)
     roles = _crop(roles_all, start_iso, end_iso)
@@ -1269,6 +1590,9 @@ def rebuild_theme_roles(
         _crop(strength, start_iso, end_iso),
         _crop(features, start_iso, end_iso),
         _crop(mainline, start_iso, end_iso),
+        history=features,
+        reasons=reasons,
+        theme_ends=theme_ends,
     )
 
     written = db.upsert("theme_role_daily", roles, ROLE_COLS) if not roles.empty else 0

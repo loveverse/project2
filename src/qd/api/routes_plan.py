@@ -21,6 +21,7 @@ def _group_signals(df) -> list[dict]:
         item["risks"] = loads(item.pop("risks_json", None), []) or []
         item["invalidation"] = loads(item.pop("invalidation_json", None), []) or []
         item["fallback"] = loads(item.pop("fallback_json", None), []) or []
+        item["identities"] = loads(item.get("identities"), []) or []
         item["strategies"] = [item.get("strategy")]
         current = grouped.get(code)
         if current is None:

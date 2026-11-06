@@ -2,6 +2,10 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+.testmon_data
+.testmondata
+.testmondata-shm
+.testmondata-wal
 .ruff_cache/
 data/
 web/node_modules/

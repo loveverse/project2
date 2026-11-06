@@ -627,19 +627,109 @@ def _loads_dict(raw) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _chain_item(label: str, code: str, name: str, role: str, boards, seal, first_seal) -> dict:
+def _loads_list(raw) -> list[str]:
+    try:
+        value = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [_text(item) for item in value if _text(item)]
+
+
+def _end_events(db, target: str) -> dict[str, dict]:
+    """当日有效终结窗口（end_date <= target <= exit_only_until），按 ID/名称双键。"""
+    frame = _query(
+        db,
+        "SELECT theme_id, theme_name, end_date, end_reason FROM theme_end_daily "
+        "WHERE end_date <= ? AND exit_only_until >= ?",
+        (target, target),
+    )
+    out: dict[str, dict] = {}
+    if frame.empty:
+        return out
+    for _, row in frame.iterrows():
+        record = {
+            "ended": True,
+            "end_date": _date_text(row["end_date"]),
+            "end_reason": _text(row["end_reason"]),
+        }
+        theme_id = _text(row["theme_id"])
+        theme_name = _text(row["theme_name"])
+        if theme_id:
+            out[theme_id] = record
+        if theme_name:
+            out.setdefault(theme_name, record)
+    return out
+
+
+def _identity_lookup(
+    by_theme_code: dict[tuple[str, str], dict],
+    by_code: dict[str, dict],
+    theme_id: str,
+    code: str,
+) -> dict:
+    return by_theme_code.get((theme_id, code)) or by_code.get(code, {})
+
+
+def _identity_maps(db, target: str) -> tuple[dict[tuple[str, str], dict], dict[str, dict]]:
+    """当日个股定位，按 (theme_id, code) 精确匹配，另留 code 兜底。"""
+    frame = _query(
+        db,
+        "SELECT theme_id, theme_name, code, identities, primary_identity, "
+        "is_early, is_cross, is_anomaly_ok, leader_state "
+        "FROM stock_identity_daily WHERE date = ?",
+        (target,),
+    )
+    by_theme_code: dict[tuple[str, str], dict] = {}
+    by_code: dict[str, dict] = {}
+    if frame.empty:
+        return by_theme_code, by_code
+    for _, row in frame.iterrows():
+        code = _text(row["code"])
+        if not code:
+            continue
+        record = {
+            "identities": _loads_list(row["identities"]),
+            "primary_identity": _text(row["primary_identity"]),
+            "is_early": _flag(row["is_early"]),
+            "is_cross": _flag(row["is_cross"]),
+            "is_anomaly_ok": _flag(row["is_anomaly_ok"]),
+            "leader_state": _text(row["leader_state"]),
+        }
+        for theme in (row["theme_id"], row["theme_name"]):
+            key = _text(theme)
+            if key:
+                by_theme_code[(key, code)] = record
+        by_code.setdefault(code, record)
+    return by_theme_code, by_code
+
+
+
+def _chain_item(
+    label: str, code: str, name: str, role: str, boards, seal, first_seal,
+    primary_identity: str = "",
+) -> dict:
     return {
         "relation": label,
         "code": code,
         "name": name,
         "role": role,
+        "primary_identity": primary_identity,
         "boards": _int(boards),
         "seal_amount": _num(seal),
         "first_seal": _text(first_seal),
     }
 
 
-def _build_relations(dragons: list[dict], roles: pd.DataFrame, feat_map: dict, mainlines: list[dict]) -> list[dict]:
+def _build_relations(
+    dragons: list[dict],
+    roles: pd.DataFrame,
+    feat_map: dict,
+    mainlines: list[dict],
+    identity_by_theme_code: dict[tuple[str, str], dict] | None = None,
+    identity_by_code: dict[str, dict] | None = None,
+) -> list[dict]:
     """只主线内：总龙 → 板块龙 → 补涨龙 → 卡位 → 跟风 → 伴生。"""
     role_rows: dict[str, list[dict]] = {}
     if roles is not None and not roles.empty:
@@ -707,6 +797,11 @@ def _build_relations(dragons: list[dict], roles: pd.DataFrame, feat_map: dict, m
             ))
             used.add(code)
         primary = next((item for item in scoped if item["dragon_type"] == "板块龙"), scoped[0])
+        for item in chain:
+            record = _identity_lookup(
+                identity_by_theme_code or {}, identity_by_code or {}, theme_id, item["code"]
+            )
+            item["primary_identity"] = record.get("primary_identity", "")
         out.append({
             "theme_id": theme_id,
             "theme_name": ml["theme_name"],
@@ -734,13 +829,19 @@ def mainline(
     )
     strength = _query(
         db,
-        "SELECT theme_id, zt_20cm FROM theme_strength_daily WHERE date = ?",
+        "SELECT theme_id, zt_20cm, persistence FROM theme_strength_daily WHERE date = ?",
         (target,),
     )
     strength_map = {
         _text(row["theme_id"]): _int(row["zt_20cm"])
         for _, row in strength.iterrows()
     } if not strength.empty else {}
+    persistence_map = {
+        _text(row["theme_id"]): _int(row["persistence"])
+        for _, row in strength.iterrows()
+    } if not strength.empty else {}
+    end_map = _end_events(db, target)
+    identity_by_theme_code, identity_by_code = _identity_maps(db, target)
     cycle_rows = _query(
         db,
         "SELECT theme_id, max(cycle_start_date) AS cycle_start_date FROM theme_role_daily "
@@ -799,6 +900,9 @@ def mainline(
             feat = feat_map.get(code, {})
             ret5 = _num(metrics.get("ret5"))
             diff = None if ret5 is None or rs_5d is None else round(ret5 - rs_5d, 2)
+            identity = _identity_lookup(
+                identity_by_theme_code, identity_by_code, theme_id, code
+            )
             out.append({
                 "code": code,
                 "name": feat.get("name") or _text(row["name"]),
@@ -817,6 +921,12 @@ def mainline(
                 "rs_diff": diff,
                 "vs_sector": "" if diff is None else ("强于板块" if diff >= 0 else "弱于板块"),
                 "proxy": bool(_flag(row.get("proxy")) or metrics.get("proxy_source_date")),
+                "identities": identity.get("identities", []),
+                "primary_identity": identity.get("primary_identity", ""),
+                "is_early": bool(identity.get("is_early", False)),
+                "is_cross": bool(identity.get("is_cross", False)),
+                "is_anomaly_ok": bool(identity.get("is_anomaly_ok", False)),
+                "leader_state": identity.get("leader_state", ""),
             })
             if len(out) >= limit:
                 break
@@ -835,6 +945,7 @@ def mainline(
                 len(calendar_dates) - calendar_index.get(start, len(calendar_dates)) + 1
                 if start and start in calendar_index else None
             )
+            ended_info = end_map.get(theme_id, {})
             mainlines.append({
                 "theme_id": theme_id,
                 "theme_name": _text(row["theme_name"]),
@@ -844,12 +955,19 @@ def mainline(
                 "zt_count": _int(row["zt_count"]),
                 "max_board": _int(row["max_board"]),
                 "zt_20cm": strength_map.get(theme_id, 0),
+                "persistence": persistence_map.get(theme_id, 0),
                 "rs_5d": rs_5d,
                 "confidence": _text(row["confidence"]),
                 "cycle_start_date": start,
                 "theme_days": max(0, days) if days is not None else None,
+                "ended": bool(ended_info.get("ended", False)),
+                "end_date": ended_info.get("end_date", ""),
+                "end_reason": ended_info.get("end_reason", ""),
                 "core": _core_stocks(theme_id, rs_5d),
             })
+        mainlines.sort(
+            key=lambda item: (1 if item["ended"] else 0, -(float(item["score"] or 0.0)))
+        )
 
     life = _query(
         db,
@@ -863,7 +981,8 @@ def mainline(
     dragon_rows = _query(
         db,
         "SELECT theme_id, theme_name, dragon_type, code, name, role, cycle_id, cycle_start_date, "
-        "boards, seal_amount, first_seal_time, relation_json FROM theme_dragon_daily WHERE date = ?",
+        "boards, seal_amount, first_seal_time, relation_json, score, leader_state, score_json "
+        "FROM theme_dragon_daily WHERE date = ?",
         (target,),
     )
 
@@ -874,14 +993,21 @@ def mainline(
             code = _text(row["code"])
             feat = feat_map.get(code, {})
             life_row = life_map.get(code, {})
+            theme_id = _text(row["theme_id"])
+            identity = _identity_lookup(identity_by_theme_code, identity_by_code, theme_id, code)
             dragons.append({
                 "code": code,
                 "name": _text(row["name"]) or feat.get("name", ""),
-                "theme_id": _text(row["theme_id"]),
+                "theme_id": theme_id,
                 "theme_name": _text(row["theme_name"]),
                 "role": _text(row["role"]),
                 "dragon_type": _text(row["dragon_type"]),
                 "state": _text(life_row.get("state")),
+                "score": _num(row.get("score")),
+                "leader_state": _text(row.get("leader_state")) or _text(life_row.get("state")),
+                "score_parts": _loads_dict(row.get("score_json")),
+                "identities": identity.get("identities", []),
+                "primary_identity": identity.get("primary_identity", ""),
                 "boards": _int(row["boards"]) or _int(feat.get("boards")),
                 "seal_amount": _num(row["seal_amount"]),
                 "first_seal": _text(row["first_seal_time"]),
@@ -903,7 +1029,12 @@ def mainline(
             )
         )
         relations = _build_relations(
-            dragons, roles, feat_map, [item for item in mainlines if item["tier"] == TIER_MAINLINE]
+            dragons,
+            roles,
+            feat_map,
+            [item for item in mainlines if item["tier"] == TIER_MAINLINE],
+            identity_by_theme_code,
+            identity_by_code,
         )
     elif not life.empty:
         for _, row in life.iterrows():
@@ -911,6 +1042,8 @@ def mainline(
             feat = feat_map.get(code, {})
             boards = _int(feat.get("boards"))
             dragon_type = "总龙" if market_max_board and boards >= market_max_board else "板块龙"
+            theme_id = _text(row.get("theme_id"))
+            identity = _identity_lookup(identity_by_theme_code, identity_by_code, theme_id, code)
             dragons.append({
                 "code": code,
                 "name": _text(row["name"]) or feat.get("name", ""),
@@ -918,6 +1051,11 @@ def mainline(
                 "role": _text(row["role"]),
                 "dragon_type": dragon_type,
                 "state": _text(row["state"]),
+                "score": None,
+                "leader_state": _text(row["state"]),
+                "score_parts": {},
+                "identities": identity.get("identities", []),
+                "primary_identity": identity.get("primary_identity", ""),
                 "boards": boards,
                 "money_score": _num(row["money_score"]),
                 "sector_score": _num(row["sector_score"]),
@@ -998,13 +1136,18 @@ def theme_groups(
 
     strength = _query(
         db,
-        f"SELECT theme_id, zt_20cm FROM theme_strength_daily "
+        f"SELECT theme_id, zt_20cm, persistence FROM theme_strength_daily "
         f"WHERE date = ? AND theme_id IN ({id_ph})",
         (target, *theme_ids),
     )
     strength_map = {
         _text(row["theme_id"]): _int(row["zt_20cm"]) for _, row in strength.iterrows()
     } if not strength.empty else {}
+    persistence_map = {
+        _text(row["theme_id"]): _int(row["persistence"]) for _, row in strength.iterrows()
+    } if not strength.empty else {}
+    end_map = _end_events(db, target)
+    identity_by_theme_code, identity_by_code = _identity_maps(db, target)
     cycle_rows = _query(
         db,
         f"SELECT theme_id, max(cycle_start_date) AS cycle_start_date FROM theme_role_daily "
@@ -1104,6 +1247,9 @@ def theme_groups(
                         continue
                     seen_mid.add(code)
                 metrics = _loads_dict(row["metrics_json"])
+                identity = _identity_lookup(
+                    identity_by_theme_code, identity_by_code, theme_id, code
+                )
                 stocks.append({
                     "code": code,
                     "name": feat.get("name") or _text(row["name"]),
@@ -1121,6 +1267,12 @@ def theme_groups(
                     "quadrant": record.get("quadrant", ""),
                     "lifecycle_state": record.get("state", ""),
                     "proxy": bool(_flag(row.get("proxy")) or metrics.get("proxy_source_date")),
+                    "identities": identity.get("identities", []),
+                    "primary_identity": identity.get("primary_identity", ""),
+                    "is_early": bool(identity.get("is_early", False)),
+                    "is_cross": bool(identity.get("is_cross", False)),
+                    "is_anomaly_ok": bool(identity.get("is_anomaly_ok", False)),
+                    "leader_state": identity.get("leader_state", ""),
                     "_rank": _int(row["role_rank"], 99),
                 })
                 if len(stocks) >= 20:
@@ -1129,11 +1281,27 @@ def theme_groups(
         for stock in stocks:
             stock.pop("_rank", None)
         head = {k: v for k, v in group.items() if k != "theme_id"}
+        persistence = persistence_map.get(theme_id, 0)
+        ended_info = end_map.get(theme_id, {})
         head.update({
             "zt_20cm": strength_map.get(theme_id, 0),
             "cycle_start_date": start,
             "theme_days": max(0, days) if days is not None else None,
+            "persistence": persistence,
+            "persistence_label": (
+                "长周期" if persistence >= 8 else ("持续性强" if persistence >= 5 else "")
+            ),
+            "ended": bool(ended_info.get("ended", False)),
+            "end_date": ended_info.get("end_date", ""),
+            "end_reason": ended_info.get("end_reason", ""),
         })
         groups.append({**head, "stocks": stocks})
 
+    groups.sort(
+        key=lambda item: (
+            1 if item["ended"] else 0,
+            -(float(item["persistence"] or 0)),
+            -(float(item["score"] or 0.0)),
+        )
+    )
     return {"date": shown or None, "groups": groups}

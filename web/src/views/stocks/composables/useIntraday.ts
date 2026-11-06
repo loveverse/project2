@@ -1,0 +1,255 @@
+import { computed, ref } from 'vue'
+import type { Ref } from 'vue'
+import { api, qs } from '../../../api'
+import { intradayBarOption as buildIntradayBarOption, minuteOption as buildMinuteOption } from '../chart/minute'
+import { timeshareChartOption } from '../chart/timeshare'
+import { todayIso } from '../chart/utils'
+import { MINUTE_PERIOD_MAP } from '../constants'
+import type { ChartMode } from '../types'
+
+export interface IntradayDeps {
+  selected: Ref<any | null>
+  profile: Ref<any | null>
+  chartMode: Ref<ChartMode>
+  marketTrading: Ref<boolean>
+  getRows: () => any[]
+}
+
+export function useIntraday(deps: IntradayDeps) {
+  const { profile, selected, chartMode } = deps
+  const intradayBars = ref<any[]>([])
+  const intradayBarsDate = ref('')
+  const intradayBarsLoading = ref(false)
+  const intradayBarsError = ref('')
+  // 分时（真实 1 分钟）
+  const timeshareData = ref<any>({ available: false, bars: [], auction: {}, summary: {}, reason: '' })
+  const timeshareLoading = ref(false)
+  const timeshareError = ref('')
+  const timeshareFallback = ref(false)
+  // 分钟 K（5/15/30/60）
+  const minutesData = ref<any>({ available: false, rows: [], reason: '' })
+  const minutesLoading = ref(false)
+  const minutesError = ref('')
+  let intradaySeq = 0
+  let timeshareSeq = 0
+  let minutesSeq = 0
+
+  async function loadIntradayBars() {
+    const code = profile.value?.code || selected.value?.code
+    if (!code) return
+    const seq = ++intradaySeq
+    intradayBarsLoading.value = true
+    intradayBarsError.value = ''
+    try {
+      const data = await api.get(`/api/intraday/bars${qs({ code })}`)
+      if (seq !== intradaySeq) return
+      intradayBars.value = Array.isArray(data.rows) ? data.rows : []
+      intradayBarsDate.value = String(data.date || '')
+    } catch (e: any) {
+      if (seq !== intradaySeq) return
+      intradayBars.value = []
+      intradayBarsError.value = e?.message || '盘中 K 加载失败'
+    } finally {
+      if (seq === intradaySeq) intradayBarsLoading.value = false
+    }
+  }
+
+  async function loadTimeshare() {
+    const code = profile.value?.code || selected.value?.code
+    if (!code) return
+    const seq = ++timeshareSeq
+    timeshareLoading.value = true
+    timeshareError.value = ''
+    timeshareFallback.value = false
+    try {
+      // 不传日期：由后端按交易日优先取今日，休市时自动回退最近一个交易日。
+      const data = await api.get(`/api/stocks/${code}/intraday`)
+      if (seq !== timeshareSeq) return
+      timeshareData.value = data || { available: false, bars: [], auction: {}, summary: {}, reason: '' }
+      const auctionCount =
+        (data?.auction?.open?.points || []).length + (data?.auction?.close?.points || []).length
+      const hasData = (data?.bars || []).length > 0 || auctionCount > 0
+      // 分时源不可用且无任何竞价点：回退到盘中 3 分钟快照。
+      if (!data?.available && !hasData) {
+        timeshareFallback.value = true
+        await loadIntradayBars()
+      }
+    } catch (e: any) {
+      if (seq !== timeshareSeq) return
+      timeshareData.value = { available: false, bars: [], auction: {}, summary: {}, reason: '' }
+      timeshareError.value = e?.message || '分时数据加载失败'
+      timeshareFallback.value = true
+      await loadIntradayBars()
+    } finally {
+      if (seq === timeshareSeq) timeshareLoading.value = false
+    }
+  }
+
+  async function loadMinutes() {
+    const code = profile.value?.code || selected.value?.code
+    if (!code) return
+    const period = MINUTE_PERIOD_MAP[chartMode.value]
+    if (!period) return
+    const seq = ++minutesSeq
+    minutesLoading.value = true
+    minutesError.value = ''
+    try {
+      // 不传日期：后端默认今日；周末/休市时仍会返回最近几个交易日的分钟 K。
+      const data = await api.get(`/api/stocks/${code}/minutes${qs({ period, days: 5 })}`)
+      if (seq !== minutesSeq) return
+      minutesData.value = data || { available: false, rows: [], reason: '' }
+    } catch (e: any) {
+      if (seq !== minutesSeq) return
+      minutesData.value = { available: false, rows: [], reason: '' }
+      minutesError.value = e?.message || '分钟 K 加载失败'
+    } finally {
+      if (seq === minutesSeq) minutesLoading.value = false
+    }
+  }
+
+  const intradayBarOption = computed(() => buildIntradayBarOption(intradayBars.value))
+  const timeshareOption = computed(() => timeshareChartOption(timeshareData.value))
+  const timeshareHasBars = computed(() => (timeshareData.value?.bars || []).length > 0)
+  const timeshareHasAuction = computed(() =>
+    Boolean((timeshareData.value?.auction?.open?.points || []).length) ||
+    Boolean((timeshareData.value?.auction?.close?.points || []).length)
+  )
+  const timeshareHasData = computed(() => timeshareHasBars.value || timeshareHasAuction.value)
+  const timeshareReason = computed(() =>
+    timeshareError.value || timeshareData.value?.reason || '暂无分时数据'
+  )
+
+  const minuteRows = computed<any[]>(() => (Array.isArray(minutesData.value?.rows) ? minutesData.value.rows : []))
+  const minutePeriod = computed(() => MINUTE_PERIOD_MAP[chartMode.value] || 0)
+  const minuteOption = computed(() => buildMinuteOption(minuteRows.value, minutePeriod.value))
+
+  // ---------------------------------------------------------------- 分时弹窗
+  const intradayDialog = ref<{
+    open: boolean
+    code: string
+    name: string
+    date: string
+    data: any
+    loading: boolean
+    error: string
+  }>({ open: false, code: '', name: '', date: '', data: null, loading: false, error: '' })
+  let dialogSeq = 0
+
+  const dialogCanRefresh = computed(() =>
+    intradayDialog.value.date === todayIso() && deps.marketTrading.value
+  )
+  const dialogSummary = computed(() => intradayDialog.value.data?.summary || {})
+  const dialogHasData = computed(() => {
+    const data = intradayDialog.value.data
+    if (!data) return false
+    return Boolean((data.bars || []).length) ||
+      Boolean((data.auction?.open?.points || []).length) ||
+      Boolean((data.auction?.close?.points || []).length)
+  })
+  const dialogWarnings = computed<string[]>(() => {
+    const data = intradayDialog.value.data
+    if (!data) return []
+    const list: string[] = []
+    if (data.reason) list.push(data.reason)
+    const open = data.auction?.open
+    if (open && !open.available && open.reason) list.push(`早盘竞价：${open.reason}`)
+    const close = data.auction?.close
+    if (close && !close.available && close.reason) list.push(`尾盘撮合：${close.reason}`)
+    return list
+  })
+  const dialogOption = computed(() => timeshareChartOption(intradayDialog.value.data))
+
+  async function loadIntradayDialog() {
+    const { code, date } = intradayDialog.value
+    if (!code || !date) return
+    const seq = ++dialogSeq
+    intradayDialog.value = { ...intradayDialog.value, loading: true, error: '' }
+    try {
+      const data = await api.get(`/api/stocks/${code}/intraday${qs({ date })}`)
+      if (seq !== dialogSeq) return
+      intradayDialog.value = { ...intradayDialog.value, data, loading: false }
+    } catch (e: any) {
+      if (seq !== dialogSeq) return
+      intradayDialog.value = { ...intradayDialog.value, data: null, loading: false, error: e?.message || '分时加载失败' }
+    }
+  }
+
+  async function openIntradayDialog(day: string) {
+    const code = String(profile.value?.code || selected.value?.code || '')
+    if (!code) return
+    intradayDialog.value = {
+      open: true,
+      code,
+      name: String(profile.value?.name || selected.value?.name || ''),
+      date: day,
+      data: null,
+      loading: true,
+      error: ''
+    }
+    await loadIntradayDialog()
+  }
+
+  function closeIntradayDialog() {
+    dialogSeq++
+    intradayDialog.value = { ...intradayDialog.value, open: false }
+  }
+
+  function onChartClick(params: any) {
+    if (params?.seriesType !== 'candlestick' || chartMode.value !== 'daily') return
+    const row = deps.getRows()[params.dataIndex]
+    const day = String(row?.date || '')
+    if (!day) return
+    void openIntradayDialog(day)
+  }
+
+  function resetIntradayState() {
+    intradaySeq++
+    timeshareSeq++
+    minutesSeq++
+    intradayBars.value = []
+    intradayBarsDate.value = ''
+    intradayBarsError.value = ''
+    timeshareData.value = { available: false, bars: [], auction: {}, summary: {}, reason: '' }
+    timeshareError.value = ''
+    timeshareFallback.value = false
+    minutesData.value = { available: false, rows: [], reason: '' }
+    minutesError.value = ''
+  }
+
+  return {
+    intradayBars,
+    intradayBarsDate,
+    intradayBarsLoading,
+    intradayBarsError,
+    timeshareData,
+    timeshareLoading,
+    timeshareError,
+    timeshareFallback,
+    minutesData,
+    minutesLoading,
+    minutesError,
+    intradayBarOption,
+    timeshareOption,
+    timeshareHasBars,
+    timeshareHasAuction,
+    timeshareHasData,
+    timeshareReason,
+    minuteRows,
+    minutePeriod,
+    minuteOption,
+    intradayDialog,
+    dialogCanRefresh,
+    dialogSummary,
+    dialogHasData,
+    dialogWarnings,
+    dialogOption,
+    loadIntradayBars,
+    loadTimeshare,
+    loadMinutes,
+    loadIntradayDialog,
+    openIntradayDialog,
+    closeIntradayDialog,
+    onChartClick,
+    resetIntradayState
+  }
+}

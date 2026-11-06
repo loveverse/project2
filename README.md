@@ -135,9 +135,16 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/intraday/themes?limit=10"
 .\.venv\Scripts\python.exe -m qd.cli backtest --start 2025-11-03 --end 2026-11-02
 
 # 测试与前端构建
+# 全量测试
 .\.venv\Scripts\python.exe -m pytest -q
+# 日常增量（只跑受改动影响的用例）
+.\.venv\Scripts\python.exe -m pytest -q --testmon
+# 发布前全量（不使用增量缓存）
+.\.venv\Scripts\python.exe -m pytest -q --no-testmon
 cd web; npm run build
 ```
+
+> 增量说明：首次运行或删除 `.testmondata`（testmon 数据文件）后会全量建立基线；修改 `config/*.yaml`、`data/` 或新增文件不会被增量识别，因此发布前必须执行全量测试。
 
 ## 文档索引
 

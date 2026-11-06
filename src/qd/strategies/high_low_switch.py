@@ -54,6 +54,8 @@ class HighLowSwitch(Strategy):
         live = live.sort_values(["heat", "zt_count", "theme"], ascending=[False, False, True])
         for _, tr in live.head(8).iterrows():
             theme = str(tr.get("theme") or "")
+            if ctx.is_exit_only(theme):
+                continue
             # v2 门控：新题材必须是启动/主线；退潮/一日游/轮动不接
             if ctx.v2_active:
                 tier = ctx.theme_tier(theme)
@@ -124,6 +126,7 @@ class HighLowSwitch(Strategy):
         ]
         if _num(row, "anchor_risk") >= 0.4:
             risks.append("锚定风险偏高")
+        labels = ctx.identity_labels(str(row["code"]), theme)
         return self.make_candidate(
             ctx,
             row,
@@ -134,6 +137,7 @@ class HighLowSwitch(Strategy):
             target_pct=float(self.params.get("target", 0.08)),
             max_hold=int(self.params.get("max_hold", 3)),
             position_hint=0.10,
+            identity_labels=labels,
             meta={
                 "ret5": round(ret5, 4),
                 "theme_heat": round(theme_heat, 2),

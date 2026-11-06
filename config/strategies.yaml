@@ -1,16 +1,20 @@
 strategies:
   dragon_capture: {enabled: true, score_min: 60, top_n: 5, stop: -0.05, target: 0.10, max_hold: 5, min_amount_20d: 50000000, exclude_one_word: true}
-  second_wave:    {enabled: true, score_min: 60, top_n: 5, stop: -0.06, target: 0.12, max_hold: 8}
+  second_wave:    {enabled: true, score_min: 65, top_n: 4, stop: -0.06, target: 0.12, max_hold: 8}
+  # 绕异动二波：承接强时 trailing 不止盈；异动空间不足的候选由策略内过滤
+  anomaly_second_wave: {enabled: true, score_min: 60, top_n: 3, stop: -0.06, target: 0.12, max_hold: 10}
+  # 低位 1 进 2：1 进 2 失败率高，只取评分最高的 2 只，避免同质化低位首板批量开仓
+  first_board_to_second: {enabled: true, score_min: 80, top_n: 2, stop: -0.05, target: 0.10, max_hold: 3}
   high_low_switch: {enabled: true, score_min: 60, top_n: 5, stop: -0.05, target: 0.08, max_hold: 3}
   # v2 门控后补涨只做「主线 + catch_up_allowed + 补涨/跟风角色」，重新启用验证
   catch_up:       {enabled: true, score_min: 60, top_n: 5, stop: -0.04, target: 0.08, max_hold: 4}
   # 主线波段：主线题材中的中军/前排趋势股，不依赖当日涨停
-  mainline_swing: {enabled: true, score_min: 60, top_n: 5, stop: -0.06, target: 0.12, max_hold: 8}
+  mainline_swing: {enabled: true, score_min: 65, top_n: 5, stop: -0.06, target: 0.12, max_hold: 8}
   # 前排打板：T 日收盘锁定主线上已涨停的前排，T+1 封板时按涨停价买入（一字板买不到）
   # require_front: 只做题材龙头或至少 2 板；latest_seal: 首封晚于该时间不做
-  front_row_limit_up: {enabled: true, score_min: 60, top_n: 6, stop: -0.06, target: 0.10, max_hold: 3,
-                       require_mainline: true, require_front: true, min_front_boards: 2,
-                       latest_seal: "10:30", min_amount: 100000000, min_amount_20d: 50000000,
+  front_row_limit_up: {enabled: true, score_min: 85, top_n: 4, stop: -0.06, target: 0.10, max_hold: 3,
+                       require_mainline: true, require_front: true, min_front_boards: 3,
+                       latest_seal: "10:00", min_amount: 100000000, min_amount_20d: 50000000,
                        max_boards: 0}
   # T 日收盘后共振闸门（短线复盘：指数共振 + 题材抱团，次日证伪小止损）
   resonance:

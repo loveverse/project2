@@ -72,6 +72,11 @@ def _pos(**kw) -> SimpleNamespace:
         max_hold=5,
         tp1_done=False,
         peak_close=10.0,
+        take_profit_mode="",
+        volume_half_done=False,
+        broken_half_done=False,
+        ma10_break_days=0,
+        theme_ended=False,
     )
     base.update(kw)
     return SimpleNamespace(**base)
@@ -106,3 +111,80 @@ def test_trailing_stop_ladder():
     assert pos.stop_price == pytest.approx(10.4)
     update_trailing(pos, 12.0, cfg)
     assert pos.stop_price >= 11.4 - 1e-9
+
+
+def test_trailing_mode_tracks_peak_earlier():
+    cfg = load_config()
+    pos = _pos(take_profit_mode="trailing")
+    update_trailing(pos, 11.0, cfg)  # +10%：普通票仅锁 +4%，强势票提前跟踪峰值
+    assert pos.stop_price >= 10.45 - 1e-9
+
+
+def test_volume_spike_halves_position():
+    cfg = load_config()
+    bar = {
+        "open": 10.0, "high": 10.5, "low": 9.9, "close": 10.4,
+        "amount": 2.8e8, "avg_amount_5": 1e8, "max_amount_20": 2e8, "turnover": 22.0,
+    }
+    d = evaluate_exit(_pos(), bar, 1, cfg)
+    assert d.shares == 500 and d.mark_volume_half and not d.close_all
+    assert d.stage == "爆天量减半" and "爆天量" in d.reason
+
+
+def test_broken_board_after_volume_half_halves_again():
+    cfg = load_config()
+    bar = {"open": 10.0, "high": 10.5, "low": 10.0, "close": 10.4, "is_zt": False}
+    d = evaluate_exit(_pos(volume_half_done=True), bar, 2, cfg)
+    assert d.shares == 500 and d.mark_broken_half and not d.close_all
+    assert d.stage == "断板再减半"
+
+
+def test_broken_board_below_ma5_halves_without_volume():
+    cfg = load_config()
+    bar = {"open": 10.2, "high": 10.3, "low": 10.0, "close": 10.1, "is_zt": False, "ma5": 10.4}
+    d = evaluate_exit(_pos(), bar, 1, cfg)
+    assert d.shares == 500 and d.mark_broken_half and d.stage == "断板减半"
+
+
+def test_trailing_mode_ignores_target_price():
+    cfg = load_config()
+    bar = {"open": 10.6, "high": 11.2, "low": 10.5, "close": 11.0, "ma5": 10.4, "ma10": 10.2}
+    d = evaluate_exit(_pos(take_profit_mode="trailing"), bar, 1, cfg)
+    assert d.shares == 0
+
+
+def test_theme_end_or_headroom_zero_closes_all():
+    cfg = load_config()
+    d = evaluate_exit(_pos(), {"open": 10.1, "high": 10.2, "low": 10.0, "close": 10.1,
+                               "theme_ended": True}, 1, cfg)
+    assert d.close_all and d.shares == 1000 and d.stage == "异动受限清仓"
+
+    d = evaluate_exit(_pos(), {"open": 10.1, "high": 10.2, "low": 10.0, "close": 10.1,
+                               "headroom": 0.0}, 1, cfg)
+    assert d.close_all and d.shares == 1000 and d.stage == "异动受限清仓"
+
+
+def test_ma10_break_two_days_closes_all():
+    cfg = load_config()
+    pos = _pos()
+    bar = {"open": 10.1, "high": 10.2, "low": 10.0, "close": 10.1, "ma5": 10.0, "ma10": 10.3}
+    d = evaluate_exit(pos, bar, 1, cfg)
+    assert d.shares == 0 and pos.ma10_break_days == 1
+    d = evaluate_exit(pos, bar, 2, cfg)
+    assert d.close_all and d.shares == 1000 and d.stage == "破位清仓"
+
+
+def test_limit_down_with_heavy_seal_closes_all():
+    cfg = load_config()
+    bar = {
+        "open": 10.0, "high": 10.0, "low": 9.0, "close": 9.0,
+        "is_dt": True, "official_seal_amount": 5e8, "float_market_cap": 1e10,
+    }
+    pos = _pos(stop_price=8.5)
+    # 跌停当天无法成交，只标记；次日竞价清仓
+    assert evaluate_exit(pos, bar, 1, cfg).shares == 0
+    assert pos.dt_exit_pending is True
+    next_bar = {"open": 8.1, "high": 8.3, "low": 7.9, "close": 8.0}
+    d = evaluate_exit(pos, next_bar, 2, cfg)
+    assert d.close_all and d.shares == 1000 and d.stage == "跌停清仓"
+    assert d.price == 8.1

@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api } from './api'
+import { formatTime } from './format'
 
 const route = useRoute()
 const health = ref<any>(null)
@@ -29,7 +30,7 @@ const dataDate = computed(() => {
   return day || '-'
 })
 const intraday = computed(() => health.value?.intraday || {})
-const liveTime = computed(() => (intraday.value.ts ? String(intraday.value.ts).slice(11, 16) : ''))
+const liveTime = computed(() => formatTime(intraday.value.ts, ''))
 const marketStatus = computed(() => intraday.value.market_status || '')
 // 盘中数据比盘后数据更新时，才在全局提示中展示盘中实时信息
 const hasLiveIntraday = computed(() => Boolean(latestIntraday.value && latestIntraday.value > latestDaily.value))
@@ -62,7 +63,7 @@ onBeforeUnmount(() => {
       <div class="brand">
         <div class="brand-mark">QD</div>
         <div>
-          <div class="brand-name">擒龙工作台</div>
+          <div class="brand-name">量化工作台</div>
           <div class="brand-sub">短线情绪周期 · T+1</div>
         </div>
       </div>

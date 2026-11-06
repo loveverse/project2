@@ -12,6 +12,7 @@ from qd.strategies.base import StrategyContext
 from qd.strategies.catch_up import CatchUp
 from qd.strategies.dragon_capture import DragonCapture
 from qd.strategies.high_low_switch import HighLowSwitch
+from qd.strategies.registry import collect
 from qd.strategies.second_wave import SecondWave
 
 DATE = "2024-03-01"
@@ -34,15 +35,18 @@ def _bar(
     seal: float = 0.9,
     anchor_risk: float = 0.0,
     relation: str = "none",
+    high: float | None = None,
+    low: float | None = None,
+    open_: float | None = None,
 ) -> dict:
     return {
         "date": DATE,
         "code": code,
         "name": name or code,
         "close": close,
-        "open": close,
-        "high": close,
-        "low": close,
+        "open": close if open_ is None else open_,
+        "high": close if high is None else high,
+        "low": close if low is None else low,
         "preclose": close,
         "pct_chg": pct,
         "amount": amount,
@@ -178,6 +182,8 @@ def _ctx(
     lifecycle: list[dict] | None = None,
     membership: list[dict] | None = None,
     history: dict | None = None,
+    identity: list[dict] | None = None,
+    theme_end: list[dict] | None = None,
     **market,
 ) -> StrategyContext:
     mkt = {
@@ -210,6 +216,8 @@ def _ctx(
         mainline=pd.DataFrame(mainline_rows or []),
         lifecycle=life_df,
         membership=pd.DataFrame(membership or []),
+        identity=pd.DataFrame(identity or []),
+        theme_end=pd.DataFrame(theme_end or []),
     )
 
 
@@ -275,6 +283,65 @@ def test_dragon_capture_v2_one_day_and_giveup_skipped():
     assert DragonCapture(giveup.config["strategies"]["dragon_capture"], giveup.config).generate(giveup) == []
 
 
+def _isolate_dragon(ctx: StrategyContext) -> StrategyContext:
+    """关闭共振与其它策略，只保留擒龙，便于断言 collect 的统一加成。"""
+    cfg = ctx.config
+    cfg["strategies"].setdefault("resonance", {})["enabled"] = False
+    for name in (
+        "second_wave",
+        "anomaly_second_wave",
+        "first_board_to_second",
+        "high_low_switch",
+        "catch_up",
+        "mainline_swing",
+        "front_row_limit_up",
+    ):
+        cfg["strategies"].setdefault(name, {})["enabled"] = False
+    cfg["strategies"].setdefault("dragon_capture", {})["enabled"] = True
+    return ctx
+
+
+def _dragon_ctx(theme_end: list[dict] | None = None) -> StrategyContext:
+    return _isolate_dragon(
+        _ctx(
+            "发酵",
+            [_bar("600000", boards=4, zt=True, seal=0.95)],
+            [_v2_theme(zt_count=5, max_board=4, leader_boards=4, persistence=4)],
+            mainline_rows=[_mainline()],
+            roles=[_role("600000", "前排/空间龙", quadrant="真龙头/主升")],
+            lifecycle=[_lifecycle("600000", "确认", money=70)],
+            theme_end=theme_end,
+        )
+    )
+
+
+def test_collect_applies_mainline_bonus():
+    ctx = _dragon_ctx()
+    base = DragonCapture(ctx.config["strategies"]["dragon_capture"], ctx.config).generate(ctx)
+    assert len(base) == 1
+
+    merged = collect(ctx)
+    assert len(merged) == 1
+    assert merged[0].score == min(100.0, base[0].score + 8.0)
+    assert merged[0].position_hint == min(0.35, base[0].position_hint + 0.10)
+    assert "主线题材加成 +8" in merged[0].reasons
+
+
+def test_collect_drops_exit_only_theme():
+    ctx = _dragon_ctx(
+        theme_end=[
+            {
+                "date": DATE,
+                "theme_id": "T_算力",
+                "theme_name": "算力",
+                "end_date": DATE,
+                "exit_only_until": "2024-03-15",
+            }
+        ]
+    )
+    assert collect(ctx) == []
+
+
 # ---------------------------------------------------------------------------
 # 二波
 # ---------------------------------------------------------------------------
@@ -300,7 +367,12 @@ def test_second_wave_v2_requires_second_wave_state_or_headroom():
         lifecycle=[_lifecycle("600000", "确认", headroom=None, money=80)],
         history={"600000": hist},
     )
-    assert SecondWave(no_headroom.config["strategies"]["second_wave"], no_headroom.config).generate(no_headroom) == []
+    # 生命周期缺 headroom 时用指数收益代理计算，仍有正安全垫则允许二波
+    fallback = SecondWave(
+        no_headroom.config["strategies"]["second_wave"], no_headroom.config
+    ).generate(no_headroom)
+    assert len(fallback) == 1
+    assert fallback[0].meta["anomaly_headroom"] is not None
 
 
 # ---------------------------------------------------------------------------
@@ -479,6 +551,81 @@ def _second_wave_ctx(history: pd.DataFrame, today: dict):
                               headroom=12.0, money=70.0)],
         history={"600000": history},
     )
+
+
+def _six_board_history() -> pd.DataFrame:
+    closes = [10.0] * 9 + [11.0, 12.1, 13.31, 14.64, 16.1, 17.71]
+    boards = [0] * 9 + [1, 2, 3, 4, 5, 6]
+    zt = [False] * 9 + [True] * 6
+    amounts = [1e8] * 15
+    rows = [
+        _bar("600000", close, boards=board, zt=flag, amount=amount, theme="机器人")
+        for close, board, flag, amount in zip(closes, boards, zt, amounts)
+    ]
+    for close in (15.5, 15.0, 14.5, 13.59):
+        rows.append(_bar("600000", close, boards=0, zt=False, amount=5e7, theme="机器人"))
+    today = _bar(
+        "600000", 14.95, boards=1, zt=True, pct=10.0, amount=1.5e8, theme="机器人",
+        high=14.95, low=13.9, open_=14.0,
+    )
+    rows.append(today)
+    return pd.DataFrame(rows)
+
+
+def test_second_wave_labels_anomaly_second_wave_and_trailing():
+    hist = _six_board_history()
+    identity = [
+        {
+            "date": DATE,
+            "theme_id": "T_机器人",
+            "theme_name": "机器人",
+            "code": "600000",
+            "identities": json.dumps(["先于"], ensure_ascii=False),
+        }
+    ]
+    ctx = _ctx(
+        "启动",
+        [hist.iloc[-1].to_dict()],
+        [_v2_theme("机器人", "T_机器人", zt_count=5, max_board=6, leader_code="600000",
+                   leader_boards=6, persistence=5)],
+        mainline_rows=[_mainline("机器人", "T_机器人")],
+        lifecycle=[_lifecycle("600000", "二波启动", theme="机器人", theme_id="T_机器人",
+                              headroom=12.0, money=70.0)],
+        history={"600000": hist},
+        identity=identity,
+    )
+    cands = SecondWave(ctx.config["strategies"]["second_wave"], ctx.config).generate(ctx)
+    assert len(cands) == 1
+    cand = cands[0]
+    assert cand.setup == "绕异动二波"
+    assert cand.take_profit_mode == "trailing"
+    assert cand.identity_labels == ["先于"]
+    assert cand.meta["peak_board"] == 6
+    assert cand.meta["anomaly_headroom"] == 12.0
+
+
+def test_second_wave_skips_exit_only_theme():
+    hist = _six_board_history()
+    ctx = _ctx(
+        "启动",
+        [hist.iloc[-1].to_dict()],
+        [_v2_theme("机器人", "T_机器人", zt_count=5, max_board=6, leader_code="600000",
+                   leader_boards=6, persistence=5)],
+        mainline_rows=[_mainline("机器人", "T_机器人")],
+        lifecycle=[_lifecycle("600000", "二波启动", theme="机器人", theme_id="T_机器人",
+                              headroom=12.0, money=70.0)],
+        history={"600000": hist},
+        theme_end=[
+            {
+                "date": DATE,
+                "theme_id": "T_机器人",
+                "theme_name": "机器人",
+                "end_date": DATE,
+                "exit_only_until": "2024-03-15",
+            }
+        ],
+    )
+    assert SecondWave(ctx.config["strategies"]["second_wave"], ctx.config).generate(ctx) == []
 
 
 def test_second_wave_first_yin_reversal():

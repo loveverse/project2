@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 
 from qd.strategies.base import Candidate, Strategy, StrategyContext, _flag, _num
 from qd.strategies.scoring import describe_reasons, stage_weights, weighted
@@ -32,6 +33,8 @@ class SecondWave(Strategy):
         for _, row in live.iterrows():
             code = str(row["code"])
             theme = str(row.get("theme") or "")
+            if ctx.is_exit_only(theme):
+                continue
             hist = ctx.hist(code)
             if len(hist) < 14:
                 continue
@@ -46,9 +49,13 @@ class SecondWave(Strategy):
                     continue
                 state = ctx.lifecycle_state(code, theme)
                 life = ctx.lifecycle_row(code, theme)
-                headroom = _num(life, "anomaly_headroom")
+                headroom = ctx.anomaly_headroom(code, theme)
                 money = _num(life, "money_score")
-                if not (state == "二波启动" or (headroom > 0 and money >= 60.0)):
+                support = ctx.support_score(code, theme)
+                if not (
+                    state == "二波启动"
+                    or ((headroom or 0.0) > 0 and (money >= 60.0 or support >= 60.0))
+                ):
                     continue
             out.append(self._score(ctx, row, setup))
         return sorted(out, key=lambda c: (-c.score, c.code))[: int(self.params.get("top_n", 5))]
@@ -194,8 +201,21 @@ class SecondWave(Strategy):
             "first_yin_date": str(data.iloc[yin_idx].get("date") or ""),
         }
 
+    @staticmethod
+    def _holds_ma10(ctx: StrategyContext, code: str) -> bool:
+        hist = ctx.hist(code)
+        if hist is None or hist.empty or "close" not in hist.columns:
+            return False
+        closes = pd.to_numeric(hist["close"], errors="coerce")
+        ma10 = closes.rolling(10, min_periods=10).mean()
+        if closes.empty or pd.isna(ma10.iloc[-1]):
+            return False
+        # 决策日收盘不破 MA10 即视为回调未破位
+        return bool(closes.iloc[-1] >= ma10.iloc[-1])
+
     def _score(self, ctx: StrategyContext, row, setup: dict) -> Candidate:
         theme = str(row.get("theme") or "")
+        code = str(row["code"])
         first_wave = 100.0 * (0.6 * min(1.0, setup["peak_board"] / 7.0) + 0.4 * (1.0 if setup["prior_anchor"] else 0.5))
         depth = setup["drawdown"]
         depth_score = 100.0 if 0.18 <= depth <= 0.30 else 80.0
@@ -243,6 +263,28 @@ class SecondWave(Strategy):
         if _num(row, "anchor_risk") >= 0.5:
             risks.append("锚定风险偏高，情绪转弱时二波易失败")
 
+        headroom = ctx.anomaly_headroom(code, theme) or 0.0
+        setup_name = "波段二波"
+        if (
+            int(setup.get("peak_board") or 0) in (5, 6, 7)
+            and headroom >= 10
+            and self._holds_ma10(ctx, code)
+        ):
+            setup_name = "绕异动二波"
+            reasons.append(
+                f"选强镜头「绕异动二波」：{int(setup['peak_board'])} 板后回调，"
+                f"异动剩余 {headroom:.1f}pp"
+            )
+        support = ctx.support_score(code, theme)
+        take_profit_mode = (
+            "trailing"
+            if setup_name in ("绕异动二波", "先于", "启动最强") and support >= 60
+            else ""
+        )
+        if take_profit_mode:
+            reasons.append(f"承接分 {support:.0f}≥60，强势票移动止损不设固定止盈")
+        labels = ctx.identity_labels(code, theme)
+
         stop_pct = float(self.params.get("stop", -0.06))
         extra_stop = setup["pullback_low"] * 0.99
         return self.make_candidate(
@@ -256,5 +298,14 @@ class SecondWave(Strategy):
             max_hold=int(self.params.get("max_hold", 8)),
             position_hint=0.20,
             extra_stop=extra_stop,
-            meta=setup,
+            setup=setup_name,
+            take_profit_mode=take_profit_mode,
+            identity_labels=labels,
+            meta={
+                **setup,
+                "setup": setup_name,
+                "take_profit_mode": take_profit_mode,
+                "anomaly_headroom": round(headroom, 2),
+                "support_score": round(support, 2),
+            },
         )

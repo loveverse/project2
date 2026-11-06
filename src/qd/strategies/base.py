@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
 
 import pandas as pd
 
+from qd.features.ladder import first_seal_minutes
 from qd.features.theme_view import attach_primary_theme, parse_json, strength_view
 from qd.store.db import Database
 from qd.utils.symbols import limit_percent
@@ -41,6 +43,9 @@ class Candidate:
     risks: list[str] = field(default_factory=list)
     position_hint: float = 0.0
     entry_mode: str = ""
+    setup: str = ""
+    take_profit_mode: str = ""
+    identity_labels: list[str] = field(default_factory=list)
     meta: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -95,6 +100,42 @@ def _text(value: Any) -> str:
     return str(value).strip()
 
 
+_SETUP_TIERS = ("主线", "启动", "确认")
+_LAST_SEAL_MINUTES = 14 * 60  # 14:00
+_MIN_SEAL_RATIO = 0.003
+
+
+def shot_setup(ctx: "StrategyContext", row: Any, tier: str) -> str:
+    """选强镜头打标：先于优先，其次启动最强；排除一字/弱封/尾盘封板。"""
+    code = _text(row.get("code"))
+    theme = _text(row.get("theme"))
+    labels = ctx.identity_labels(code, theme)
+    if "先于" in labels:
+        return "先于"
+    if tier not in _SETUP_TIERS or _flag(row, "is_one_word"):
+        return ""
+    max_board = _num(ctx.theme_row(theme), "max_board")
+    if max_board <= 0 and not ctx.features.empty and "theme" in ctx.features.columns:
+        same = ctx.features[ctx.features["theme"].astype(str) == theme]
+        if not same.empty:
+            max_board = float(
+                pd.to_numeric(same["boards"], errors="coerce").fillna(0.0).max()
+            )
+    if max_board <= 0 or _num(row, "boards") < max_board:
+        return ""
+    metrics = parse_json(ctx.theme_role(code, theme).get("metrics_json"))
+    seal = _num(row, "official_seal_amount") or _num(metrics, "seal_amount")
+    cap = _num(metrics, "float_market_cap")
+    if seal > 0 and cap > 0 and seal / cap < _MIN_SEAL_RATIO:
+        return ""
+    minutes = first_seal_minutes(row.get("official_first_seal")) or first_seal_minutes(
+        metrics.get("first_seal_time")
+    )
+    if minutes is not None and minutes > _LAST_SEAL_MINUTES:
+        return ""
+    return "启动最强"
+
+
 @dataclass
 class StrategyContext:
     date: str
@@ -113,6 +154,9 @@ class StrategyContext:
     lifecycle: pd.DataFrame = field(default_factory=pd.DataFrame)
     membership: pd.DataFrame = field(default_factory=pd.DataFrame)
     catchup: pd.DataFrame = field(default_factory=pd.DataFrame)
+    index_returns: dict[str, float] = field(default_factory=dict)
+    identity: pd.DataFrame = field(default_factory=pd.DataFrame)
+    theme_end: pd.DataFrame = field(default_factory=pd.DataFrame)
 
     # -- 查询 ---------------------------------------------------------
     @property
@@ -167,6 +211,127 @@ class StrategyContext:
 
     def is_mainline(self, theme: str) -> bool:
         return self.theme_tier(theme) == "主线"
+
+    def resolve_theme_id(self, theme: str) -> str:
+        """把题材名解析成 theme_id；无法解析时返回空串。"""
+        if not theme:
+            return ""
+        row = self.theme_v2_row(theme)
+        resolved = _text(row.get("theme_code")) or _text(row.get("theme_id"))
+        if resolved:
+            return resolved
+        return _text(self._theme_hit(self.mainline, theme).get("theme_id"))
+
+    def identity_row(self, code: str, theme: str = "") -> dict[str, Any]:
+        """按 code + theme_id/theme_name 取当日个股定位行；theme 不匹配时返回空。"""
+        frame = self.identity
+        if frame is None or frame.empty or "code" not in frame.columns:
+            return {}
+        hit = frame[frame["code"].astype(str) == str(code)]
+        if hit.empty:
+            return {}
+        key = _text(theme)
+        if not key:
+            return hit.iloc[0].to_dict()
+        mask = pd.Series(False, index=hit.index)
+        for col in ("theme_name", "theme_id"):
+            if col in hit.columns:
+                mask |= hit[col].astype(str) == key
+        if not mask.any():
+            resolved = self.resolve_theme_id(key)
+            if resolved and "theme_id" in hit.columns:
+                mask = hit["theme_id"].astype(str) == resolved
+        matched = hit[mask]
+        return {} if matched.empty else matched.iloc[0].to_dict()
+
+    def identity_labels(self, code: str, theme: str = "") -> list[str]:
+        """解析 ``stock_identity_daily.identities``；兼容 JSON 字符串与已解析列表。"""
+        raw = self.identity_row(code, theme).get("identities")
+        if isinstance(raw, (list, tuple)):
+            return [_text(item) for item in raw if _text(item)]
+        text = _text(raw)
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            return []
+        if isinstance(parsed, list):
+            return [_text(item) for item in parsed if _text(item)]
+        return []
+
+    def is_exit_only(self, theme: str) -> bool:
+        """题材是否处于终结后禁买窗口 ``end_date <= ctx.date <= exit_only_until``。"""
+        frame = self.theme_end
+        if frame is None or frame.empty or not _text(theme):
+            return False
+        key = str(theme)
+        mask = pd.Series(False, index=frame.index)
+        for col in ("theme_id", "theme_name"):
+            if col in frame.columns:
+                mask |= frame[col].astype(str) == key
+        if not mask.any():
+            resolved = self.resolve_theme_id(key)
+            if resolved and "theme_id" in frame.columns:
+                mask = frame["theme_id"].astype(str) == resolved
+        if not mask.any():
+            return False
+        target = str(self.date)[:10]
+        for row in frame[mask].to_dict("records"):
+            end = _text(row.get("end_date"))[:10]
+            until = _text(row.get("exit_only_until"))[:10] or end
+            if end and end <= target <= until:
+                return True
+        return False
+
+    def exit_hint(self, theme: str) -> str:
+        return "题材已终结，反抽即离场" if self.is_exit_only(theme) else ""
+
+    def support_score(self, code: str, theme: str = "") -> float:  # noqa: ARG002 - 保持统一签名
+        """日线承接代理：收盘位置 0–6 + 下影线 0–2 + 未炸板 0–2，折算 0–100。"""
+        row = self.row(code)
+        if row is None:
+            hist = self.hist(code)
+            if hist is None or hist.empty:
+                return 0.0
+            row = hist.iloc[-1]
+        high = _num(row, "high")
+        low = _num(row, "low")
+        close = _num(row, "close")
+        daily = 0.0
+        if high > low:
+            position = (close - low) / (high - low)
+            daily += 6.0 if position >= 0.8 else (4.0 if position >= 0.6 else 0.0)
+        open_price = _num(row, "open", close)
+        if low > 0 and (min(open_price, close) - low) / low <= 0.01:
+            daily += 2.0
+        if not _flag(row, "is_broken") and _num(row, "official_broken_times") <= 0:
+            daily += 2.0
+        return max(0.0, min(100.0, daily / 10.0 * 100.0))
+
+    def anomaly_headroom(self, code: str, theme: str = "") -> float | None:
+        """异动剩余空间（pp）：优先生命周期表，缺失时按指数收益代理计算。
+
+        代理口径与 ``qd.features.anomaly`` 一致：3 日同向偏离（个股累计 − 指数累计）
+        距离板别阈值的剩余空间，并用 10 日 100pp 阈值再收一次。
+        """
+        life = self._lifecycle_hit(code, theme)
+        if life and "anomaly_headroom" in life and pd.notna(life.get("anomaly_headroom")):
+            return float(life.get("anomaly_headroom"))
+        hist = self.hist(code)
+        if hist is None or hist.empty or len(hist) < 4:
+            return None
+        frame = hist.tail(10)
+        pct = pd.to_numeric(frame.get("pct_chg"), errors="coerce").fillna(0.0)
+        dates = frame["date"].astype(str).tolist() if "date" in frame.columns else []
+        index_pct = [float(self.index_returns.get(day, 0.0)) for day in dates]
+        dev3 = float(pct.tail(3).sum()) - float(sum(index_pct[-3:]))
+        dev10 = float(pct.sum()) - float(sum(index_pct))
+        daily_limit = float(limit_percent(code))
+        # 与 qd.features.anomaly 一致：3 日偏离阈值 主板 20pp / 20cm 30pp / ST 15pp
+        limit = 30.0 if daily_limit >= 0.20 else (20.0 if daily_limit >= 0.10 else 15.0)
+        limit10 = 100.0
+        return round(min(limit - abs(dev3), limit10 - abs(dev10)), 4)
 
     def _lifecycle_hit(self, code: str, theme: str = "") -> dict[str, Any]:
         if self.lifecycle is None or self.lifecycle.empty:
@@ -270,7 +435,10 @@ class StrategyContext:
     @classmethod
     def _load_v2(
         cls, db: Database, date: str
-    ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    ) -> tuple[
+        pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame,
+        pd.DataFrame, pd.DataFrame,
+    ]:
         strength = cls._query_or_empty(
             db, "SELECT * FROM theme_strength_daily WHERE date = ?", (date,)
         )
@@ -286,7 +454,16 @@ class StrategyContext:
         membership = cls._query_or_empty(
             db, "SELECT * FROM theme_membership_daily WHERE date = ?", (date,)
         )
-        return strength, roles, mainline, lifecycle, membership
+        identity = cls._query_or_empty(
+            db, "SELECT * FROM stock_identity_daily WHERE date = ?", (date,)
+        )
+        theme_end = cls._query_or_empty(
+            db,
+            "SELECT * FROM theme_end_daily WHERE date = ? "
+            "OR (end_date <= ? AND exit_only_until >= ?)",
+            (date, date, date),
+        )
+        return strength, roles, mainline, lifecycle, membership, identity, theme_end
 
     @classmethod
     def load(cls, db: Database, cfg: dict[str, Any], date: str, lookback: int = 45) -> "StrategyContext":
@@ -308,8 +485,16 @@ class StrategyContext:
         )
         features = db.query("SELECT * FROM stock_daily_features WHERE date = ?", (date,))
 
-        # v2 题材表：强度/角色/主线/生命周期/归属；任一表缺失时按空表降级
-        theme_v2, theme_roles, mainline, lifecycle, membership = cls._load_v2(db, date)
+        # v2 题材表：强度/角色/主线/生命周期/归属/定位/终结；任一表缺失时按空表降级
+        (
+            theme_v2,
+            theme_roles,
+            mainline,
+            lifecycle,
+            membership,
+            identity,
+            theme_end,
+        ) = cls._load_v2(db, date)
         if theme_v2.empty:
             themes = legacy_themes
         else:
@@ -344,6 +529,16 @@ class StrategyContext:
             (start, date),
         )
         anchor_codes = set(anchors["code"].astype(str).tolist()) if not anchors.empty else set()
+        index_rows = cls._query_or_empty(
+            db,
+            "SELECT date, pct_chg FROM index_bars WHERE code = 'sh000001' "
+            "AND date BETWEEN ? AND ?",
+            (start, date),
+        )
+        index_returns = {
+            _text(row.get("date"))[:10]: float(row.get("pct_chg") or 0.0)
+            for row in index_rows.to_dict("records")
+        } if not index_rows.empty else {}
         catchup = cls._query_or_empty(
             db,
             "SELECT date, theme_id, theme_name, cycle_id, leader_code, leader_name, "
@@ -370,6 +565,9 @@ class StrategyContext:
             lifecycle=lifecycle,
             membership=membership,
             catchup=catchup,
+            index_returns=index_returns,
+            identity=identity,
+            theme_end=theme_end,
         )
 
 
@@ -416,6 +614,9 @@ class Strategy:
         position_hint: float,
         extra_stop: float | None = None,
         meta: dict[str, Any] | None = None,
+        setup: str = "",
+        take_profit_mode: str = "",
+        identity_labels: list[str] | None = None,
     ) -> Candidate:
         close = _num(row, "close")
         stop = close * (1 + stop_pct)
@@ -439,6 +640,9 @@ class Strategy:
             reasons=reasons,
             risks=risks,
             position_hint=position_hint,
+            setup=setup,
+            take_profit_mode=take_profit_mode,
+            identity_labels=list(identity_labels or []),
             meta=meta or {},
         )
 

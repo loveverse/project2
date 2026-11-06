@@ -8,6 +8,9 @@ import pandas as pd
 
 from qd.features.theme_roles import (
     DRAGON_COLS,
+    LEADER_STATE_ACKNOWLEDGED,
+    LEADER_STATE_CANDIDATE,
+    LEADER_STATE_CONFIRMED,
     ROLE_CATCHUP,
     ROLE_COLS,
     ROLE_FOLLOWER,
@@ -16,6 +19,7 @@ from qd.features.theme_roles import (
     ROLE_PIONEER,
     assign_roles,
     rebuild_theme_roles,
+    score_dragon,
     select_dragons,
 )
 
@@ -41,6 +45,7 @@ def _feature(
 ) -> dict:
     return {
         "date": date, "code": code, "name": name, "close": 10.0,
+        "open": 10.0, "high": 10.0, "low": 9.9,
         "amount": amount, "pct_chg": pct_chg, "boards": boards,
         "is_zt": is_zt, "is_broken": False, "turnover": turnover,
     }
@@ -355,6 +360,208 @@ def test_no_mainline_only_total_dragon():
 
 
 # ---------------------------------------------------------------------------
+# 总龙四要素打分
+# ---------------------------------------------------------------------------
+def _score_candidate(**overrides) -> dict:
+    base = {
+        "boards": 4, "pct_chg": 10.0, "is_zt": True, "close": 10.0, "open": 10.0,
+        "high": 10.0, "low": 9.0, "open_count": 0,
+    }
+    base.update(overrides)
+    return base
+
+
+def _score(candidate: dict | None = None, **overrides):
+    params = {
+        "market_max_board": 4, "zt_count": 3, "prev_zt_count": 3,
+        "sector_pct_median": 0.0, "stock_ret5": 0.0, "sector_ret5": 0.0,
+        "divergence": False, "persistence": 0, "tier": "", "ended": False,
+        "drag_boards": 0,
+    }
+    params.update(overrides)
+    return score_dragon(candidate or _score_candidate(), **params)
+
+
+def test_score_dragon_board_and_relative_strength_buckets():
+    _, parts = _score(candidate=_score_candidate(boards=4))
+    assert parts["boards"] == 25.0
+    _, parts = _score(candidate=_score_candidate(boards=2), market_max_board=4)
+    assert parts["boards"] == 12.5
+
+    for stock_ret5, expected in (
+        (0.10, 25.0), (0.07, 20.0), (0.03, 12.0), (0.01, 6.0), (-0.01, 0.0),
+    ):
+        _, parts = _score(stock_ret5=stock_ret5)
+        assert parts["rs"] == expected
+
+    # 分歧日个股收红/上板 → 直接满分
+    _, parts = _score(
+        candidate=_score_candidate(pct_chg=1.0, is_zt=False),
+        stock_ret5=-0.3, divergence=True, sector_pct_median=2.0,
+    )
+    assert parts["rs"] == 25.0
+
+
+def test_score_dragon_drive_defense_and_support():
+    for zt_count, expected in ((3, 10.0), (4, 15.0), (5, 20.0)):
+        _, parts = _score(zt_count=zt_count)
+        assert parts["drive"] == expected
+    _, parts = _score(zt_count=3, drag_boards=2)
+    assert parts["drive"] == 15.0
+    _, parts = _score(zt_count=5, drag_boards=3)
+    assert parts["drive"] == 20.0
+
+    defense_cases = (
+        (1.0, 0.5, 15.0), (0.0, 1.0, 10.0), (-3.0, 0.0, 5.0), (-6.0, 0.0, 0.0),
+    )
+    for pct_chg, median, expected in defense_cases:
+        _, parts = _score(
+            candidate=_score_candidate(pct_chg=pct_chg, is_zt=False),
+            divergence=True, sector_pct_median=median,
+        )
+        assert parts["defense"] == expected
+    _, parts = _score(divergence=False)
+    assert parts["defense"] == 8.0
+
+    # 承接日线代理：收盘位置 1.0 + 下影线 0% + 未炸板 = 8，无分钟数据折算 4
+    _, parts = _score()
+    assert parts["support"] == 12.0
+    assert parts["confidence"] == "low"
+
+    # 收盘位置 0.7 → 4，下影线 7.2% 不计，未炸板 2 → 6，折算 3
+    _, parts = _score(candidate=_score_candidate(close=9.7))
+    assert parts["support"] == 9.0
+
+    # 有分钟数据：最大回撤 2%、VWAP 上方 70% → 3+2，confidence=normal
+    _, parts = _score(
+        candidate=_score_candidate(minute_drawdown=2.0, vwap_above_ratio=70.0)
+    )
+    assert parts["support"] == 13.0
+    assert parts["confidence"] == "normal"
+    _, parts = _score(
+        candidate=_score_candidate(minute_drawdown=5.0, vwap_above_ratio=0.7)
+    )
+    assert parts["support"] == 10.0
+    assert parts["confidence"] == "normal"
+
+
+def test_score_dragon_bonus_and_total_cap():
+    _, parts = _score(persistence=5)
+    assert parts["bonus"] == 3.0
+    _, parts = _score(persistence=8)
+    assert parts["bonus"] == 6.0
+    _, parts = _score(persistence=8, ended=True)
+    assert parts["bonus"] == 0.0
+    _, parts = _score(tier="主线")
+    assert parts["bonus"] == 3.0
+    _, parts = _score(tier="确认")
+    assert parts["bonus"] == 2.0
+
+    cap_candidate = _score_candidate(
+        boards=10, low=9.9, open=9.95, minute_drawdown=1.0, vwap_above_ratio=0.8,
+        stock_ret5=0.5,
+    )
+    total, parts = _score(
+        candidate=cap_candidate, market_max_board=10, zt_count=5, drag_boards=3,
+        divergence=True, sector_pct_median=0.0, persistence=8, tier="主线",
+    )
+    assert parts["support"] == 15.0
+    assert total == 100.0
+
+
+def test_only_strong_without_followers_is_not_total_dragon():
+    features = pd.DataFrame([_feature(D, "600001", "甲", 5)])
+    dragons = select_dragons(
+        pd.DataFrame(),
+        pd.DataFrame([_strength(D, zt_count=2, max_board=5)]),
+        features,
+        pd.DataFrame([_mainline(D)]),
+    )
+    assert not (dragons["dragon_type"] == "总龙").any()
+
+
+def test_dragon_state_machine_confirmed_then_acknowledged():
+    dates = DATES[-3:]
+    closes = [10.0, 11.0, 12.1]
+    boards = [4, 5, 6]
+    persistence = [1, 2, 5]
+    features = []
+    strength = []
+    mainline = []
+    for index, date in enumerate(dates):
+        close = closes[index]
+        features.append(
+            {
+                "date": date, "code": "600010", "name": "甲", "close": close,
+                "open": close, "high": close, "low": close * 0.99,
+                "amount": 1e8, "pct_chg": 10.0, "boards": boards[index],
+                "is_zt": True, "is_broken": False, "turnover": 2.0,
+            }
+        )
+        strength.append(
+            {
+                "date": date, "theme_id": THEME_ID, "theme_name": THEME_NAME,
+                "leader_code": "600010", "leader_boards": boards[index],
+                "zt_count": 5, "max_board": boards[index],
+                "persistence": persistence[index], "leader_seal": 1e8,
+                "leader_broken": False, "confidence": "exact",
+            }
+        )
+        mainline.append(_mainline(date))
+
+    dragons = select_dragons(
+        pd.DataFrame(), pd.DataFrame(strength), pd.DataFrame(features),
+        pd.DataFrame(mainline),
+    )
+    total = dragons[dragons["dragon_type"] == "总龙"].set_index("date")
+    assert total.loc[dates[0], "leader_state"] == LEADER_STATE_CANDIDATE
+    assert total.loc[dates[1], "leader_state"] == LEADER_STATE_CONFIRMED
+    assert total.loc[dates[2], "leader_state"] == LEADER_STATE_ACKNOWLEDGED
+    assert total.loc[dates[2], "score"] >= 70.0
+
+
+def test_ended_theme_outputs_no_total_dragon():
+    dates = DATES[-3:]
+    closes = [10.0, 10.5, 11.0]
+    boards = [1, 2, 3]
+    features = []
+    strength = []
+    mainline = []
+    for index, date in enumerate(dates):
+        close = closes[index]
+        features.append(
+            {
+                "date": date, "code": "600011", "name": "乙", "close": close,
+                "open": close, "high": close, "low": close * 0.99,
+                "amount": 1e8, "pct_chg": 10.0, "boards": boards[index],
+                "is_zt": True, "is_broken": False, "turnover": 2.0,
+            }
+        )
+        strength.append(
+            {
+                **_strength(date, zt_count=5, max_board=boards[index]),
+                "leader_code": "600011",
+            }
+        )
+        mainline.append(_mainline(date))
+
+    ends = pd.DataFrame(
+        [{
+            "date": dates[1], "theme_id": THEME_ID, "end_date": dates[1],
+            "exit_only_until": dates[2],
+        }]
+    )
+    dragons = select_dragons(
+        pd.DataFrame(), pd.DataFrame(strength), pd.DataFrame(features),
+        pd.DataFrame(mainline), theme_ends=ends,
+    )
+    total_dates = set(
+        dragons.loc[dragons["dragon_type"] == "总龙", "date"].tolist()
+    )
+    assert total_dates == {dates[0]}
+
+
+# ---------------------------------------------------------------------------
 # 临时 DuckDB：幂等
 # ---------------------------------------------------------------------------
 def _seed_role_db(db, dates: list[str]) -> None:
@@ -401,11 +608,18 @@ def _seed_role_db(db, dates: list[str]) -> None:
         strength.append(_strength(date, persistence=index + 1))
         mainline.append(_mainline(date))
 
+    for row in features:
+        close = row["close"]
+        if row["is_zt"]:
+            row["open"], row["high"], row["low"] = close, close, close * 0.99
+        else:
+            row["open"], row["high"], row["low"] = close, close * 1.02, close * 0.98
+
     db.upsert(
         "stock_daily_features",
         pd.DataFrame(features),
-        ["date", "code", "name", "close", "amount", "pct_chg", "boards",
-         "is_zt", "is_broken", "turnover"],
+        ["date", "code", "name", "close", "open", "high", "low", "amount", "pct_chg",
+         "boards", "is_zt", "is_broken", "turnover"],
     )
     db.upsert(
         "stock_limit_reason",
@@ -449,6 +663,14 @@ def test_rebuild_theme_roles_idempotent(tmp_db):
         "SELECT dragon_type, COUNT(*) AS n FROM theme_dragon_daily GROUP BY 1 ORDER BY 1"
     )
     assert set(stored_dragons["dragon_type"]) == {"总龙", "补涨龙"}
+    scored = tmp_db.query(
+        "SELECT score, leader_state, score_json FROM theme_dragon_daily "
+        "WHERE dragon_type = '总龙'"
+    )
+    assert not scored.empty
+    assert scored["score"].notna().all()
+    assert all(json.loads(value)["confidence"] in ("low", "normal") for value in scored["score_json"])
+    assert set(scored["leader_state"]).issubset({"候选", "确认", "公认总龙", "结束"})
 
     stored = tmp_db.query("SELECT DISTINCT date FROM theme_role_daily ORDER BY date")
     assert stored["date"].tolist() == [start, end]

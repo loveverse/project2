@@ -1,3 +1,43 @@
+import dayjs from 'dayjs'
+
+const EMPTY_TIME = '-'
+
+function parseTime(value: any) {
+  if (value === null || value === undefined || value === '') return null
+  const parsed = dayjs(value)
+  return parsed.isValid() ? parsed : null
+}
+
+export function formatDate(value: any, fallback = EMPTY_TIME) {
+  const parsed = parseTime(value)
+  return parsed ? parsed.format('YYYY-MM-DD') : fallback
+}
+
+export function formatTime(value: any, fallback = EMPTY_TIME) {
+  const parsed = parseTime(value)
+  return parsed ? parsed.format('HH:mm') : fallback
+}
+
+export function formatDateTime(value: any, fallback = EMPTY_TIME) {
+  const parsed = parseTime(value)
+  return parsed ? parsed.format('YYYY-MM-DD HH:mm') : fallback
+}
+
+export function formatMonthDay(value: any, fallback = EMPTY_TIME) {
+  const parsed = parseTime(value)
+  return parsed ? parsed.format('MM-DD') : fallback
+}
+
+export function formatMonthDayTime(value: any, fallback = EMPTY_TIME) {
+  const parsed = parseTime(value)
+  return parsed ? parsed.format('MM-DD HH:mm') : fallback
+}
+
+export function daysAgoIso(iso: string, days: number) {
+  const parsed = parseTime(iso)
+  return parsed ? parsed.subtract(days, 'day').format('YYYY-MM-DD') : ''
+}
+
 export const STAGE_COLORS: Record<string, string> = {
   冰点: '#94a3b8',
   修复: '#60a5fa',

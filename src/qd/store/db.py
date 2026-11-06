@@ -25,6 +25,12 @@ _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
         "boards": "INTEGER",
         "theme_state": "VARCHAR",
         "fallback_json": "VARCHAR",
+        "setup": "VARCHAR",
+        "identities": "VARCHAR",
+        "primary_identity": "VARCHAR",
+        "dragon_state": "VARCHAR",
+        "exit_hint": "VARCHAR",
+        "take_profit_mode": "VARCHAR",
     },
     "auction_decisions": {
         "fallback_json": "VARCHAR",
@@ -40,10 +46,25 @@ _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
         "cycle_start_date": "VARCHAR",
         "role_event": "VARCHAR",
     },
+    "theme_dragon_daily": {
+        "score": "DOUBLE",
+        "leader_state": "VARCHAR",
+        "score_json": "VARCHAR",
+    },
+    "leader_lifecycle_daily": {
+        "identities": "VARCHAR",
+        "dragon_state": "VARCHAR",
+        "theme_ended": "BOOLEAN",
+        "exit_hint": "VARCHAR",
+    },
     "backtest_trades": {
         "theme_tier": "VARCHAR",
         "role": "VARCHAR",
         "theme_confidence": "VARCHAR",
+        "setup": "VARCHAR",
+        "identities": "VARCHAR",
+        "dragon_state": "VARCHAR",
+        "exit_hint": "VARCHAR",
     },
     "theme_daily": {
         "zt_1_ratio": "DOUBLE",

@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { api, qs } from '../api'
-import MetricCard from '../components/MetricCard.vue'
-import StageBadge from '../components/StageBadge.vue'
-import { num, pct, pctNum, signed } from '../format'
+import { api, qs } from '../../api'
+import MetricCard from '../../components/MetricCard.vue'
+import StageBadge from '../../components/StageBadge.vue'
+import { formatDateTime, num, pct, pctNum, signed } from '../../format'
 
 const date = ref('')
 const busy = ref(false)
@@ -230,7 +230,7 @@ onMounted(load)
               <thead><tr><th>时间</th><th>版本</th><th>模式</th><th class="num">样本</th><th>影子</th><th>依据</th></tr></thead>
               <tbody>
                 <tr v-for="c in calibrations" :key="c.calib_id">
-                  <td class="tiny muted nowrap">{{ c.created_at }}</td>
+                  <td class="tiny muted nowrap">{{ formatDateTime(c.created_at) }}</td>
                   <td class="mono">{{ c.version }}</td>
                   <td><span class="badge muted">{{ c.mode }}</span></td>
                   <td class="num">{{ num(c.samples) }}</td>

@@ -7,6 +7,7 @@ from typing import Any
 
 import pandas as pd
 
+from qd.features.stock_identity import IDENTITY_PRIORITY
 from qd.learn.params import active_params, apply_params
 from qd.predict.forecast import compute_forecast, save_forecast
 from qd.risk.budget import evaluate_brakes
@@ -31,6 +32,7 @@ SIGNAL_COLS = [
     "entry_mode", "trigger_low", "trigger_high", "shares", "risk_amount",
     "invalidation_json", "capital_source", "position_hint",
     "boards", "theme_state", "fallback_json",
+    "setup", "identities", "primary_identity", "dragon_state", "exit_hint", "take_profit_mode",
 ]
 
 DEFAULT_CAPITAL = 100000.0
@@ -260,6 +262,55 @@ def _entry_mode(grade: str, score: float, executable: bool) -> str:
     return "open"
 
 
+def _primary_identity(labels: list[str]) -> str:
+    """按定位优先级取最高者；未知标签排在最后。"""
+    if not labels:
+        return ""
+    return min(labels, key=lambda item: IDENTITY_PRIORITY.get(item, 99))
+
+
+def _identity_maps(db: Database, date: str) -> tuple[dict[tuple[str, str], str], dict[str, str], set[str]]:
+    """一次性读取当日定位/终结数据，供无 ctx 时补齐总龙状态与离场提示。"""
+    state_by_key: dict[tuple[str, str], str] = {}
+    state_by_code: dict[str, str] = {}
+    try:
+        frame = db.query(
+            "SELECT theme_id, theme_name, code, leader_state FROM stock_identity_daily "
+            "WHERE date = ?",
+            (str(date)[:10],),
+        )
+    except Exception:  # noqa: BLE001 - 旧库缺表时降级
+        frame = pd.DataFrame()
+    if frame is not None and not frame.empty:
+        for _, row in frame.iterrows():
+            code = normalize_code(str(row.get("code") or ""))
+            if not code:
+                continue
+            state = str(row.get("leader_state") or "")
+            for theme in (row.get("theme_id"), row.get("theme_name")):
+                key = str(theme or "")
+                if key:
+                    state_by_key[(key, code)] = state
+            state_by_code.setdefault(code, state)
+
+    exit_themes: set[str] = set()
+    try:
+        ends = db.query(
+            "SELECT theme_id, theme_name FROM theme_end_daily "
+            "WHERE end_date <= ? AND exit_only_until >= ?",
+            (str(date)[:10], str(date)[:10]),
+        )
+    except Exception:  # noqa: BLE001 - 旧库缺表时降级
+        ends = pd.DataFrame()
+    if ends is not None and not ends.empty:
+        for _, row in ends.iterrows():
+            for theme in (row.get("theme_id"), row.get("theme_name")):
+                key = str(theme or "")
+                if key:
+                    exit_themes.add(key)
+    return state_by_key, state_by_code, exit_themes
+
+
 def _decorate_candidate(
     db: Database,
     cfg: dict[str, Any],
@@ -271,6 +322,10 @@ def _decorate_candidate(
     risk_state: dict[str, Any],
     theme_state: str = "",
     theme_days: int = 0,
+    ctx: StrategyContext | None = None,
+    state_by_key: dict[tuple[str, str], str] | None = None,
+    state_by_code: dict[str, str] | None = None,
+    exit_themes: set[str] | None = None,
 ) -> dict[str, Any]:
     """补全竞价/开盘方式、触发区间、股数、失效条件与资金来源。"""
     risk_cfg = cfg.get("risk", {}) or {}
@@ -280,11 +335,17 @@ def _decorate_candidate(
     boards = int((cand.get("meta") or {}).get("boards") or (feature or {}).get("boards") or 0)
     limit = limit_percent(code, is_st)
     cap = board_trigger_cap(limit, is_st)
+    theme = str(cand.get("theme") or "")
+    setup = str(cand.get("setup") or "")
 
     ref_price = float(cand.get("ref_price") or 0.0)
-    trigger_low = round(ref_price * 0.99, 2)
     limit_up = ref_price * (1 + limit)
-    trigger_high = round(min(ref_price * (1 + cap), limit_up * 0.99), 2)
+    if setup == "低位1进2":
+        trigger_low = round(ref_price * 1.02, 2)
+        trigger_high = round(min(ref_price * 1.07, limit_up * 0.99), 2)
+    else:
+        trigger_low = round(ref_price * 0.99, 2)
+        trigger_high = round(min(ref_price * (1 + cap), limit_up * 0.99), 2)
 
     preclose = _opt((feature or {}).get("preclose")) or 0.0
     open_price = _opt((feature or {}).get("open")) or 0.0
@@ -342,9 +403,11 @@ def _decorate_candidate(
     if shares and size_mult < 1.0:
         shares = int(shares * size_mult) // 100 * 100
 
+    low_pct = 2 if setup == "低位1进2" else 1
+    high_pct = 7 if setup == "低位1进2" else int(round(cap * 100))
     invalidation = [
-        f"低开超过 1%（开盘价低于 {trigger_low:.2f} 元）",
-        f"开盘/竞价涨幅超过 {cap * 100:.0f}%（高于 {trigger_high:.2f} 元）",
+        f"低开超过 {low_pct}%（开盘价低于 {trigger_low:.2f} 元）",
+        f"开盘/竞价涨幅超过 {high_pct}%（高于 {trigger_high:.2f} 元）",
         "同题材锚定股断板或炸板",
         "可用资金/仓位不足（阶段仓位、单票/题材上限或现金不足时放弃）",
     ]
@@ -364,6 +427,17 @@ def _decorate_candidate(
     if shares <= 0 and executable and grade != "观察":
         invalidation.append("按现有资金与仓位约束不足一手，计划股数为 0")
 
+    labels = [str(item) for item in (cand.get("identity_labels") or []) if str(item)]
+    dragon_state = ""
+    exit_hint = ""
+    if ctx is not None:
+        dragon_state = str(ctx.identity_row(code, theme).get("leader_state") or "")
+        exit_hint = ctx.exit_hint(theme)
+    if not dragon_state:
+        dragon_state = (state_by_key or {}).get((theme, code), "") or (state_by_code or {}).get(code, "")
+    if not exit_hint and exit_themes and theme in exit_themes:
+        exit_hint = "题材已终结，反抽即离场"
+
     out = dict(cand)
     out.update(
         {
@@ -378,6 +452,12 @@ def _decorate_candidate(
             "boards": boards,
             "theme_state": theme_state,
             "fallback": [],
+            "setup": setup,
+            "identities": labels,
+            "primary_identity": str(cand.get("primary_identity") or _primary_identity(labels)),
+            "dragon_state": dragon_state,
+            "exit_hint": exit_hint,
+            "take_profit_mode": str(cand.get("take_profit_mode") or ""),
         }
     )
     return out
@@ -540,6 +620,7 @@ def make_plan(
     candidates: list[dict[str, Any]] = []
     if not forbidden:
         ctx = StrategyContext.load(db, cfg_eff, date, lookback=45)
+        state_by_key, state_by_code, exit_themes = _identity_maps(db, date)
         raw_candidates = [c.to_dict() for c in collect(ctx, cfg_eff)]
         _apply_event_bonus(
             raw_candidates,
@@ -558,6 +639,10 @@ def make_plan(
                 risk_state,
                 theme_states.get(str(cand.get("theme") or ""), ""),
                 theme_days_map.get(str(cand.get("theme") or ""), 0),
+                ctx=ctx,
+                state_by_key=state_by_key,
+                state_by_code=state_by_code,
+                exit_themes=exit_themes,
             )
             for cand in raw_candidates
         ]
@@ -605,6 +690,12 @@ def make_plan(
                         "boards": cand["boards"],
                         "theme_state": cand["theme_state"],
                         "fallback_json": json.dumps(cand.get("fallback") or [], ensure_ascii=False),
+                        "setup": cand.get("setup") or "",
+                        "identities": json.dumps(cand.get("identities") or [], ensure_ascii=False),
+                        "primary_identity": cand.get("primary_identity") or "",
+                        "dragon_state": cand.get("dragon_state") or "",
+                        "exit_hint": cand.get("exit_hint") or "",
+                        "take_profit_mode": cand.get("take_profit_mode") or "",
                     }
                 )
             db.upsert("signals", pd.DataFrame(rows), SIGNAL_COLS)

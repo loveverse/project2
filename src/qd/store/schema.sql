@@ -127,6 +127,8 @@ CREATE TABLE IF NOT EXISTS signals (
   entry_mode VARCHAR, trigger_low DOUBLE, trigger_high DOUBLE, shares INTEGER,
   risk_amount DOUBLE, invalidation_json VARCHAR, capital_source VARCHAR, position_hint DOUBLE,
   boards INTEGER, theme_state VARCHAR, fallback_json VARCHAR,
+  setup VARCHAR, identities VARCHAR, primary_identity VARCHAR,
+  dragon_state VARCHAR, exit_hint VARCHAR, take_profit_mode VARCHAR,
   PRIMARY KEY (date, strategy, code)
 );
 CREATE TABLE IF NOT EXISTS auction_decisions (
@@ -195,7 +197,8 @@ CREATE TABLE IF NOT EXISTS backtest_trades (
   buy_date VARCHAR, sell_date VARCHAR, buy_price DOUBLE, sell_price DOUBLE, shares INTEGER,
   ret DOUBLE, hold_days INTEGER, auction_quality VARCHAR, param_version VARCHAR,
   risk_amount DOUBLE, reason VARCHAR, theme_tier VARCHAR, role VARCHAR,
-  theme_confidence VARCHAR, PRIMARY KEY (run_id, seq)
+  theme_confidence VARCHAR, setup VARCHAR, identities VARCHAR,
+  dragon_state VARCHAR, exit_hint VARCHAR, PRIMARY KEY (run_id, seq)
 );
 CREATE TABLE IF NOT EXISTS backtest_equity (
   run_id VARCHAR, date VARCHAR, equity DOUBLE, cash DOUBLE, market_value DOUBLE,
@@ -272,6 +275,7 @@ CREATE TABLE IF NOT EXISTS theme_dragon_daily (
   code VARCHAR, name VARCHAR, role VARCHAR, cycle_id VARCHAR, cycle_start_date VARCHAR,
   boards INTEGER, seal_amount DOUBLE, first_seal_time VARCHAR,
   relation_json VARCHAR, evidence_json VARCHAR,
+  score DOUBLE, leader_state VARCHAR, score_json VARCHAR,
   PRIMARY KEY (date, theme_id, dragon_type, code)
 );
 CREATE TABLE IF NOT EXISTS theme_catchup_daily (
@@ -293,6 +297,7 @@ CREATE TABLE IF NOT EXISTS leader_lifecycle_daily (
   date VARCHAR, code VARCHAR, name VARCHAR, theme_id VARCHAR, theme_name VARCHAR,
   role VARCHAR, state VARCHAR, stage_days INTEGER, money_score DOUBLE, sector_score DOUBLE,
   quadrant VARCHAR, anomaly_headroom DOUBLE, anomaly_state VARCHAR, evidence_json VARCHAR,
+  identities VARCHAR, dragon_state VARCHAR, theme_ended BOOLEAN, exit_hint VARCHAR,
   PRIMARY KEY (date, code, theme_id)
 );
 -- 个股分钟线：按周期(period 分钟)归档盘中行情，供盘中形态与技术指标计算
@@ -316,4 +321,19 @@ CREATE TABLE IF NOT EXISTS trade_records (
 -- 交易账户设置：记录初始资金等账户参数
 CREATE TABLE IF NOT EXISTS trade_settings (
   id VARCHAR PRIMARY KEY, initial_cash DOUBLE, updated_at VARCHAR
+);
+-- 多标签个股定位：identities 为 JSON 数组，primary_identity 用于排序
+CREATE TABLE IF NOT EXISTS stock_identity_daily (
+  date VARCHAR, theme_id VARCHAR, theme_name VARCHAR, code VARCHAR, name VARCHAR,
+  identities VARCHAR, primary_identity VARCHAR,
+  is_early BOOLEAN, is_cross BOOLEAN, is_anomaly_ok BOOLEAN,
+  leader_state VARCHAR, confidence VARCHAR, evidence_json VARCHAR,
+  PRIMARY KEY (date, theme_id, code)
+);
+-- 题材终结：龙头双跌停 + 无承接 + 无小弟助攻三项同时成立才写入；exit_only_until 前禁止买入
+CREATE TABLE IF NOT EXISTS theme_end_daily (
+  date VARCHAR, theme_id VARCHAR, theme_name VARCHAR,
+  end_date VARCHAR, end_reason VARCHAR, leader_code VARCHAR, leader_name VARCHAR,
+  exit_only_until VARCHAR, evidence_json VARCHAR,
+  PRIMARY KEY (date, theme_id)
 );

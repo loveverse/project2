@@ -16,8 +16,11 @@ from qd.features.leader_lifecycle import (
     LIFECYCLE_COLS,
     STATE_ACCEL,
     STATE_CONFIRM,
+    STATE_DEMOTE,
     STATE_DIVERGENCE,
+    STATE_DIVERGENCE_CONTINUE,
     STATE_DIVERGENCE_FIRST,
+    STATE_END,
     STATE_RETREAT,
     STATE_SECOND_WAVE,
     STATE_START,
@@ -76,9 +79,14 @@ def _features() -> pd.DataFrame:
             close = 10.0
             for value in pcts[: index + 1]:
                 close *= 1.0 + value / 100.0
+            if IS_ZT[code][index]:
+                high, low, open_price = close, close * 0.99, close
+            else:
+                high, low, open_price = close * 1.02, close * 0.98, close
             rows.append(
                 {
                     "date": date, "code": code, "name": NAMES[code], "close": close,
+                    "open": open_price, "high": high, "low": low,
                     "amount": 1e8, "pct_chg": pcts[index], "boards": BOARDS[code][index],
                     "is_zt": IS_ZT[code][index], "is_broken": IS_BROKEN[code][index],
                     "turnover": 2.0,
@@ -276,6 +284,152 @@ def test_lifecycle_snapshot_returns_latest_focus():
 
 
 # ---------------------------------------------------------------------------
+# 状态细化：分歧延续 / 降级 / 结束
+# ---------------------------------------------------------------------------
+def _state_case(
+    *,
+    closes: list[float],
+    pcts: list[float],
+    boards: list[int],
+    is_zt: list[bool],
+    broken: list[bool],
+    strength_zt: list[float],
+    zt_1: list[float],
+    rs: list[float] | None = None,
+    theme_ends: pd.DataFrame | None = None,
+) -> tuple[list[str], pd.DataFrame]:
+    dates = pd.bdate_range(end="2024-09-30", periods=len(closes)).strftime("%Y-%m-%d").tolist()
+    rs = rs or [2.0] * len(closes)
+    features, roles, strength, mainline, dual = [], [], [], [], []
+    for index, date in enumerate(dates):
+        close = closes[index]
+        zt = is_zt[index]
+        features.append(
+            {
+                "date": date, "code": "600100", "name": "甲", "close": close,
+                "open": close if zt else close * 1.01,
+                "high": close if zt else close * 1.02,
+                "low": close * 0.99 if zt else close * 0.97,
+                "amount": 1e8, "pct_chg": pcts[index], "boards": boards[index],
+                "is_zt": zt, "is_broken": broken[index], "turnover": 2.0,
+            }
+        )
+        # 陪跑涨停股：保证断板日仍有涨停行，聚焦列表可持续跟踪龙头
+        features.append(
+            {
+                "date": date, "code": "600101", "name": "乙", "close": 10.0,
+                "open": 10.0, "high": 10.0, "low": 9.9,
+                "amount": 5e7, "pct_chg": 10.0, "boards": 1,
+                "is_zt": True, "is_broken": False, "turnover": 2.0,
+            }
+        )
+        roles.append(
+            {
+                "date": date, "theme_id": "BK_T", "code": "600100", "name": "甲",
+                "role": "前排/空间龙", "role_rank": 1,
+                "metrics_json": json.dumps(
+                    {"boards": boards[index], "seal_amount": 1e8, "float_market_cap": 2e9},
+                    ensure_ascii=False,
+                ),
+            }
+        )
+        roles.append(
+            {
+                "date": date, "theme_id": "BK_T", "code": "600101", "name": "乙",
+                "role": "跟风", "role_rank": 1,
+                "metrics_json": json.dumps(
+                    {"boards": 1, "seal_amount": 5e7, "float_market_cap": 1e9},
+                    ensure_ascii=False,
+                ),
+            }
+        )
+        strength.append(
+            {
+                "date": date, "theme_id": "BK_T", "theme_name": "测试题材",
+                "zt_count": strength_zt[index], "zt_1": zt_1[index],
+                "max_board": max(boards[index], 1), "persistence": 5,
+                "leader_code": "600100", "leader_broken": broken[index],
+                "rs_5d": rs[index],
+            }
+        )
+        mainline.append({"date": date, "theme_id": "BK_T", "tier": "主线"})
+        dual.append(
+            {
+                "date": date, "code": "600100", "theme_id": "BK_T",
+                "money_score": 80.0, "sector_score": 80.0, "quadrant": "",
+            }
+        )
+    out = build_lifecycle(
+        pd.DataFrame(features),
+        pd.DataFrame(roles),
+        pd.DataFrame(strength),
+        pd.DataFrame(mainline),
+        pd.DataFrame(columns=["date", "code", "open_count"]),
+        pd.DataFrame(dual),
+        {},
+        theme_ends=theme_ends,
+    )
+    return dates, out
+
+
+def test_lifecycle_demotes_after_two_broken_days():
+    dates, out = _state_case(
+        closes=[10.0, 11.0, 10.0, 9.5],
+        pcts=[10.0, 10.0, -9.09, -5.0],
+        boards=[4, 5, 0, 0],
+        is_zt=[True, True, False, False],
+        broken=[False, False, True, True],
+        strength_zt=[5.0, 5.0, 5.0, 5.0],
+        zt_1=[0.0, 0.0, 0.0, 0.0],
+    )
+    row = out[out["code"] == "600100"].set_index("date")
+    assert row.loc[dates[1], "state"] == STATE_ACCEL
+    assert row.loc[dates[2], "state"] == STATE_DIVERGENCE_FIRST
+    assert row.loc[dates[3], "state"] == STATE_DEMOTE
+    assert json.loads(row.loc[dates[3], "evidence_json"])["action"] == ACTION_EXIT
+
+
+def test_lifecycle_divergence_continue_with_new_first_boards():
+    dates, out = _state_case(
+        closes=[10.0, 10.2, 9.4, 10.4],
+        pcts=[10.0, 2.0, -8.0, 10.0],
+        boards=[4, 0, 0, 1],
+        is_zt=[True, False, False, True],
+        broken=[False, True, True, False],
+        strength_zt=[5.0, 3.0, 1.0, 3.0],
+        zt_1=[0.0, 0.0, 2.0, 2.0],
+        rs=[2.0, 2.0, -3.0, 1.0],
+    )
+    row = out[out["code"] == "600100"].set_index("date")
+    assert row.loc[dates[2], "state"] == STATE_DIVERGENCE_CONTINUE
+
+
+def test_lifecycle_theme_end_sets_end_state():
+    theme_ends = pd.DataFrame(
+        [{
+            "date": "2024-09-26", "theme_id": "BK_T",
+            "end_date": "2024-09-26", "exit_only_until": "2024-09-30",
+        }]
+    )
+    dates, out = _state_case(
+        closes=[10.0, 10.5, 11.0, 11.5],
+        pcts=[10.0, 10.0, 10.0, 10.0],
+        boards=[1, 2, 3, 4],
+        is_zt=[True, True, True, True],
+        broken=[False, False, False, False],
+        strength_zt=[5.0, 5.0, 5.0, 5.0],
+        zt_1=[0.0, 0.0, 0.0, 0.0],
+        theme_ends=theme_ends,
+    )
+    row = out[out["code"] == "600100"].set_index("date")
+    states = [row.loc[date, "state"] for date in dates]
+    assert states[0] != STATE_END
+    assert states[1:] == [STATE_END] * 3
+    assert bool(row.loc[dates[1], "theme_ended"]) is True
+    assert row.loc[dates[1], "exit_hint"] == "题材已终结，反抽即离场"
+
+
+# ---------------------------------------------------------------------------
 # 临时 DuckDB：幂等
 # ---------------------------------------------------------------------------
 def _seed_lifecycle_db(db) -> None:
@@ -313,8 +467,8 @@ def _seed_lifecycle_db(db) -> None:
     db.upsert(
         "stock_daily_features",
         features,
-        ["date", "code", "name", "close", "amount", "pct_chg", "boards",
-         "is_zt", "is_broken", "turnover"],
+        ["date", "code", "name", "close", "open", "high", "low", "amount", "pct_chg",
+         "boards", "is_zt", "is_broken", "turnover"],
     )
     db.upsert(
         "theme_role_daily",
@@ -380,3 +534,45 @@ def test_rebuild_empty_inputs(tmp_db):
     result = rebuild_leader_lifecycle(tmp_db, "2024-06-01", "2024-06-28")
     assert result == {"rows": 0, "dates": 0, "dragons": []}
     assert tmp_db.count("leader_lifecycle_daily") == 0
+
+
+def test_rebuild_merges_identity_and_theme_end_columns(tmp_db):
+    _seed_lifecycle_db(tmp_db)
+    identity = pd.DataFrame(
+        [{
+            "date": DATES[2], "theme_id": T1, "theme_name": T1_NAME,
+            "code": "600001", "name": "甲",
+            "identities": '["总龙", "先于"]', "primary_identity": "总龙",
+            "is_early": True, "is_cross": False, "is_anomaly_ok": True,
+            "leader_state": "确认", "confidence": "normal", "evidence_json": "{}",
+        }]
+    )
+    tmp_db.upsert("stock_identity_daily", identity, list(identity.columns))
+    ends = pd.DataFrame(
+        [{
+            "date": DATES[3], "theme_id": T1, "theme_name": T1_NAME,
+            "end_date": DATES[3], "end_reason": "龙头双跌停",
+            "leader_code": "600001", "leader_name": "甲",
+            "exit_only_until": DATES[5], "evidence_json": "{}",
+        }]
+    )
+    tmp_db.upsert("theme_end_daily", ends, list(ends.columns))
+
+    rebuild_leader_lifecycle(tmp_db, DATES[0], DATES[-1])
+
+    same_day = tmp_db.query(
+        "SELECT identities, dragon_state, theme_ended, exit_hint "
+        "FROM leader_lifecycle_daily WHERE date = ? AND code = '600001' AND theme_id = ?",
+        (DATES[2], T1),
+    ).iloc[0]
+    assert same_day["identities"] == '["总龙", "先于"]'
+    assert same_day["dragon_state"] == "确认"
+    assert bool(same_day["theme_ended"]) is False
+
+    ended_day = tmp_db.query(
+        "SELECT theme_ended, exit_hint FROM leader_lifecycle_daily "
+        "WHERE date = ? AND code = '600001' AND theme_id = ?",
+        (DATES[4], T1),
+    ).iloc[0]
+    assert bool(ended_day["theme_ended"]) is True
+    assert ended_day["exit_hint"] == "题材已终结，反抽即离场"

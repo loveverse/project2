@@ -5,7 +5,9 @@ from __future__ import annotations
 import duckdb
 import pandas as pd
 import pytest
+from fastapi.testclient import TestClient
 
+from qd.api.app import create_app
 from qd.api.routes_plan import _group_signals
 from qd.config import load_config
 from qd.predict import planner
@@ -17,6 +19,7 @@ NEW_COLS = [
     "entry_mode", "trigger_low", "trigger_high", "shares", "risk_amount",
     "invalidation_json", "capital_source", "position_hint",
     "boards", "theme_state", "fallback_json",
+    "setup", "identities", "primary_identity", "dragon_state", "exit_hint", "take_profit_mode",
 ]
 
 
@@ -217,6 +220,8 @@ def test_old_database_migration_adds_signal_columns(tmp_path):
             "trigger_high": 10.7, "shares": 3000, "risk_amount": 2000.0,
             "invalidation_json": '["竞价低开超过 2%"]', "capital_source": "reference",
             "position_hint": 0.2, "boards": 2, "theme_state": "小主线", "fallback_json": "[]",
+            "setup": "启动最强", "identities": '["总龙", "先于"]', "primary_identity": "总龙",
+            "dragon_state": "确认", "exit_hint": "", "take_profit_mode": "trailing",
         }]),
         SIGNAL_COLS,
     )
@@ -252,3 +257,70 @@ def test_group_signals_keeps_highest_score_executable_fields():
     assert item["invalidation"] == ["高分策略"]
     assert item["reasons"] == ["A", "B"]
     assert "invalidation_json" not in item
+
+
+def _setup_collect(ctx, cfg=None):
+    cand = _candidate("600000", "核心股", 80.0, theme="算力")
+    cand.setup = "低位1进2"
+    cand.identity_labels = ["先于", "总龙", "绕异动"]
+    cand.take_profit_mode = "trailing"
+    return [cand]
+
+
+def test_plan_writes_setup_identity_exit_fields(tmp_db, monkeypatch):
+    cfg = load_config()
+    monkeypatch.setattr(planner, "collect", _setup_collect)
+    _seed_plan_inputs(tmp_db)
+    tmp_db.upsert(
+        "stock_identity_daily",
+        pd.DataFrame([{
+            "date": "2024-03-01", "theme_id": "BK0001", "theme_name": "算力",
+            "code": "600000", "name": "核心股",
+            "identities": '["总龙", "先于", "绕异动"]', "primary_identity": "总龙",
+            "is_early": True, "is_cross": False, "is_anomaly_ok": True,
+            "leader_state": "确认",
+        }]),
+        ["date", "theme_id", "theme_name", "code", "name", "identities",
+         "primary_identity", "is_early", "is_cross", "is_anomaly_ok", "leader_state"],
+    )
+    tmp_db.upsert(
+        "theme_end_daily",
+        pd.DataFrame([{
+            "date": "2024-03-01", "theme_id": "BK0001", "theme_name": "算力",
+            "end_date": "2024-03-01", "end_reason": "龙头双跌停",
+            "exit_only_until": "2024-03-15",
+        }]),
+        ["date", "theme_id", "theme_name", "end_date", "end_reason", "exit_only_until"],
+    )
+
+    plan = make_plan(tmp_db, cfg, "2024-03-01", write=True)
+    cand = next(c for c in plan["candidates"] if c["code"] == "600000")
+    assert cand["setup"] == "低位1进2"
+    assert cand["identities"] == ["先于", "总龙", "绕异动"]
+    assert cand["primary_identity"] == "总龙"
+    assert cand["dragon_state"] == "确认"
+    assert cand["exit_hint"] == "题材已终结，反抽即离场"
+    assert cand["take_profit_mode"] == "trailing"
+    # 1进2 触发区间：+2% ~ +7%
+    assert cand["trigger_low"] == pytest.approx(10.2)
+    assert cand["trigger_high"] == pytest.approx(10.7)
+
+    stored = tmp_db.query("SELECT * FROM signals WHERE date = '2024-03-01'")
+    row = stored[stored["code"] == "600000"].iloc[0]
+    assert row["setup"] == "低位1进2"
+    assert str(row["identities"]).startswith("[")
+    assert row["primary_identity"] == "总龙"
+    assert row["dragon_state"] == "确认"
+    assert row["take_profit_mode"] == "trailing"
+
+    monkeypatch.setattr("qd.api.routes_plan.get_database", lambda: tmp_db)
+    monkeypatch.setattr("qd.api.deps.get_database", lambda: tmp_db)
+    client = TestClient(create_app())
+    body = client.get("/api/plan", params={"date": "2024-03-01"}).json()
+    api_cand = next(c for c in body["candidates"] if c["code"] == "600000")
+    assert api_cand["setup"] == "低位1进2"
+    assert api_cand["identities"] == ["先于", "总龙", "绕异动"]
+    assert api_cand["primary_identity"] == "总龙"
+    assert api_cand["dragon_state"] == "确认"
+    assert api_cand["exit_hint"] == "题材已终结，反抽即离场"
+    assert api_cand["take_profit_mode"] == "trailing"

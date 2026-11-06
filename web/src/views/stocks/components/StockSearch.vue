@@ -1,0 +1,170 @@
+<script setup lang="ts">
+import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { num, pctNum, trendClass } from '../../../format'
+import { boardLabel } from '../chart/utils'
+
+withDefaults(
+  defineProps<{
+    query?: string
+    includeDelisted?: boolean
+    loading?: boolean
+    error?: string
+    results?: any[]
+    searched?: boolean
+    selectedCode?: string
+  }>(),
+  {
+    query: '',
+    includeDelisted: false,
+    loading: false,
+    error: '',
+    results: () => [],
+    searched: false,
+    selectedCode: ''
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'update:query', value: string): void
+  (e: 'update:includeDelisted', value: boolean): void
+  (e: 'enter'): void
+  (e: 'select', row: any): void
+  (e: 'focus'): void
+}>()
+
+const rootEl = ref<HTMLElement | null>(null)
+const open = ref(false)
+
+function close() {
+  open.value = false
+}
+
+function onFocus() {
+  open.value = true
+  emit('focus')
+}
+
+function onInput(event: Event) {
+  const value = (event.target as HTMLInputElement).value
+  emit('update:query', value)
+  if (value.trim()) open.value = true
+}
+
+function onSelect(row: any) {
+  open.value = false
+  emit('select', row)
+}
+
+function onDocumentClick(event: MouseEvent) {
+  if (!rootEl.value) return
+  if (rootEl.value.contains(event.target as Node)) return
+  open.value = false
+}
+
+onMounted(() => document.addEventListener('click', onDocumentClick))
+onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
+
+defineExpose({ rootEl, close })
+</script>
+
+<template>
+  <div class="terminal-search" ref="rootEl">
+    <input
+      class="input"
+      :value="query"
+      placeholder="代码 / 名称 / 拼音首字母"
+      @input="onInput"
+      @focus="onFocus"
+      @keydown.enter.prevent="emit('enter')"
+    />
+    <div class="terminal-search-results" v-if="open && query.trim()">
+      <div class="loading" v-if="loading">搜索中…</div>
+      <div class="error-box" v-else-if="error" style="margin: 8px">{{ error }}</div>
+      <div class="empty" v-else-if="!results.length" style="padding: 16px">
+        {{ searched ? '未找到匹配股票。' : '输入代码、名称或拼音首字母开始搜索。' }}
+      </div>
+      <div v-else>
+        <div
+          v-for="r in results.slice(0, 20)"
+          :key="r.code"
+          class="terminal-search-item"
+          :class="{ active: selectedCode === r.code }"
+          @click="onSelect(r)"
+        >
+          <span class="code mono">{{ r.code }}</span>
+          <span class="name">
+            {{ r.name }}
+            <span class="badge danger" v-if="r.is_st">ST</span>
+            <span class="badge muted" v-if="r.is_delisted">退市</span>
+          </span>
+          <span class="board">{{ boardLabel(r.board) }}</span>
+          <span class="price">{{ num(r.last_close, 2) }}</span>
+          <span class="chg" :class="trendClass(r.pct_chg)">{{ pctNum(r.pct_chg) }}</span>
+        </div>
+      </div>
+      <div class="terminal-search-foot">
+        <label class="terminal-search-check">
+          <input
+            type="checkbox"
+            :checked="includeDelisted"
+            @change="emit('update:includeDelisted', ($event.target as HTMLInputElement).checked)"
+          />
+          包含退市
+        </label>
+        <span>280ms 防抖 · Enter 选第一条</span>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped lang="less">
+.terminal-search {
+  position: relative; flex: 0 1 240px; min-width: 170px;
+
+  .input { width: 100%; padding: 7px 10px; font-size: 12px; }
+}
+.terminal-search-results {
+  position: absolute; left: 0; top: calc(100% + 6px);
+  width: max(100%, 340px); max-width: calc(100vw - 24px);
+  .scroll-area(360px);
+  background: #0e1930; border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 10px; box-shadow: 0 18px 44px rgba(2, 8, 23, 0.62);
+  z-index: 60;
+}
+.terminal-search-item {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 10px; cursor: pointer;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+  font-size: 12px;
+
+  &:hover { background: rgba(56, 189, 248, 0.08); }
+  &.active { background: rgba(56, 189, 248, 0.12); }
+}
+.terminal-search-item .code { flex: none; width: 54px; font-size: 11px; color: var(--muted); }
+.terminal-search-item .name {
+  flex: 1; min-width: 0; .ellipsis();
+  font-weight: 600;
+
+  .badge { margin-left: 4px; padding: 1px 6px; font-size: 10px; }
+}
+.terminal-search-item .board { flex: none; font-size: 10px; color: var(--muted); }
+.terminal-search-item .price { flex: none; .tabular-nums(); }
+.terminal-search-item .chg { flex: none; width: 56px; text-align: right; .tabular-nums(); font-size: 11px; }
+.terminal-search-foot {
+  position: sticky; bottom: 0; z-index: 2;
+  .flex-between();
+  gap: 8px;
+  padding: 6px 10px; border-top: 1px solid rgba(148, 163, 184, 0.14);
+  background: #0e1930; color: var(--muted); font-size: 10px;
+}
+.terminal-search-check {
+  display: inline-flex; align-items: center; gap: 5px; cursor: pointer; white-space: nowrap;
+
+  input { accent-color: var(--accent); }
+}
+
+@media (max-width: 900px) {
+  .terminal-search { flex: 1 1 100%; min-width: 0; }
+  .terminal-search-item .board { display: none; }
+}
+</style>

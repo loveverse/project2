@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pandas as pd
+
+SETUP_ORDER = ("启动最强", "先于", "绕异动二波", "低位1进2", "波段二波", "未标注")
+DRAGON_IDENTITY = "总龙"
+DRAGON_STATES = ("候选", "确认", "公认总龙")
 
 
 def _max_consecutive_losses(trades: list[dict]) -> int:
@@ -49,6 +55,191 @@ def _group_stats(trades: list[dict], key: str, with_expectancy: bool = True) -> 
     return out
 
 
+def _full_stats(trades: list[dict]) -> dict:
+    rets = [float(t.get("ret", 0)) for t in trades]
+    holds = [float(t.get("hold_days", 0)) for t in trades]
+    return {
+        "trades": len(trades),
+        "win_rate": round(sum(1 for r in rets if r > 0) / len(rets), 4) if rets else 0.0,
+        "expectancy": round(float(np.mean(rets)), 4) if rets else 0.0,
+        "avg_return": round(float(np.mean(rets)), 4) if rets else 0.0,
+        "avg_hold": round(float(np.mean(holds)), 2) if holds else 0.0,
+    }
+
+
+def _label_of_setup(trade: dict) -> str:
+    return str(trade.get("setup") or "").strip() or "未标注"
+
+
+def _identity_labels(trade: dict) -> list[str]:
+    raw = trade.get("identities")
+    if isinstance(raw, (list, tuple)):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return [text] if text.startswith(DRAGON_IDENTITY) else []
+    if isinstance(parsed, list):
+        return [str(item).strip() for item in parsed if str(item).strip()]
+    return []
+
+
+def _setup_split(trades: list[dict]) -> dict:
+    groups: dict[str, list[dict]] = {}
+    for trade in trades:
+        groups.setdefault(_label_of_setup(trade), []).append(trade)
+    ordered = [label for label in SETUP_ORDER if label in groups]
+    ordered += [label for label in groups if label not in SETUP_ORDER]
+    return {label: _full_stats(groups[label]) for label in ordered}
+
+
+def _identity_split(trades: list[dict]) -> dict:
+    groups: dict[str, list[dict]] = {}
+    for trade in trades:
+        label = DRAGON_IDENTITY if DRAGON_IDENTITY in _identity_labels(trade) else "其他"
+        groups.setdefault(label, []).append(trade)
+    return {label: _full_stats(rows) for label, rows in groups.items()}
+
+
+def _exit_reason_split(trades: list[dict]) -> dict:
+    groups: dict[str, list[dict]] = {}
+    for trade in trades:
+        groups.setdefault(str(trade.get("reason") or ""), []).append(trade)
+    return {label: _full_stats(rows) for label, rows in groups.items()}
+
+
+def attach_ended_check(db, trades: list[dict]) -> int:
+    """统计买入日落在 ``end_date < buy_date <= exit_only_until`` 的交易数。
+
+    终结后 10 个交易日内该题材禁止买入，验收要求该值为 0。
+    """
+    if not trades:
+        return 0
+    try:
+        ends = db.query(
+            "SELECT theme_id, theme_name, end_date, exit_only_until FROM theme_end_daily"
+        )
+    except Exception:  # noqa: BLE001 - 终结表缺失时视为无终结事件
+        return 0
+    if ends is None or ends.empty:
+        return 0
+    windows: dict[str, list[tuple[str, str]]] = {}
+    for row in ends.to_dict("records"):
+        end = str(row.get("end_date") or "")[:10]
+        if not end:
+            continue
+        until = str(row.get("exit_only_until") or "")[:10] or end
+        for key in (str(row.get("theme_id") or ""), str(row.get("theme_name") or "")):
+            if key:
+                windows.setdefault(key, []).append((end, until))
+    count = 0
+    for trade in trades:
+        theme = str(trade.get("theme") or "").strip()
+        buy_date = str(trade.get("buy_date") or "")[:10]
+        if not theme or not buy_date:
+            continue
+        if any(end < buy_date <= until for end, until in windows.get(theme, [])):
+            count += 1
+    return count
+
+
+def compute_dragon_premium(db, start: str, end: str) -> dict:
+    """总龙次日溢价：个股 D+1 涨幅减去同题材 D 日涨停股 D+1 涨幅中位数。"""
+    try:
+        dragons = db.query(
+            "SELECT date, theme_id, code FROM theme_dragon_daily "
+            "WHERE dragon_type = '总龙' AND leader_state IN (?, ?, ?) "
+            "AND date BETWEEN ? AND ?",
+            (*DRAGON_STATES, str(start)[:10], str(end)[:10]),
+        )
+        calendar = db.query(
+            "SELECT DISTINCT date FROM trade_calendar WHERE date >= ? ORDER BY date",
+            (str(start)[:10],),
+        )
+    except Exception:  # noqa: BLE001 - 表缺失时降级为空
+        return {}
+    if dragons is None or dragons.empty or calendar is None or calendar.empty:
+        return {}
+    dates = [str(value)[:10] for value in calendar["date"].tolist()]
+    next_date = {day: dates[i + 1] for i, day in enumerate(dates[:-1])}
+    end_day = str(end)[:10]
+    end_idx = dates.index(end_day) if end_day in dates else len(dates) - 1
+    last_needed = next_date.get(dates[end_idx], "") if end_idx >= 0 else ""
+    if not last_needed:
+        return {"days": 0, "dragon_premium": 0.0, "hit_rate": 0.0, "samples": 0}
+
+    try:
+        features = db.query(
+            "SELECT date, code, pct_chg, is_zt FROM stock_daily_features "
+            "WHERE date BETWEEN ? AND ?",
+            (dates[0], last_needed),
+        )
+        roles = db.query(
+            "SELECT date, theme_id, code FROM theme_role_daily WHERE date BETWEEN ? AND ?",
+            (str(start)[:10], str(end)[:10]),
+        )
+    except Exception:  # noqa: BLE001 - 输入表缺失时降级为空
+        return {}
+    if features is None or features.empty:
+        return {}
+
+    features = features.copy()
+    features["date"] = features["date"].astype(str).str[:10]
+    features["code"] = features["code"].astype(str).str.zfill(6)
+    pct = {
+        (row["date"], row["code"]): float(row["pct_chg"])
+        for row in features.to_dict("records")
+        if row.get("pct_chg") is not None and not pd.isna(row.get("pct_chg"))
+    }
+
+    # 同题材 D 日涨停股 → D+1 涨幅中位数
+    baseline: dict[tuple[str, str], float] = {}
+    if roles is not None and not roles.empty:
+        roles = roles.copy()
+        roles["date"] = roles["date"].astype(str).str[:10]
+        roles["code"] = roles["code"].astype(str).str.zfill(6)
+        zt = features[features["is_zt"].fillna(False).astype(bool)][["date", "code"]]
+        members = roles.merge(zt, on=["date", "code"], how="inner")
+        members = members[members["date"].isin(next_date)]
+        for (date, theme_id), group in members.groupby(["date", "theme_id"], sort=False):
+            values = [
+                pct.get((next_date[date], code))
+                for code in group["code"].astype(str).tolist()
+            ]
+            values = [value for value in values if value is not None]
+            if values:
+                baseline[(str(date), str(theme_id))] = float(np.median(values))
+
+    diffs: list[float] = []
+    days: set[str] = set()
+    seen: set[tuple[str, str]] = set()
+    for row in dragons.to_dict("records"):
+        date = str(row.get("date") or "")[:10]
+        code = str(row.get("code") or "").zfill(6)
+        theme_id = str(row.get("theme_id") or "")
+        if (date, code) in seen or date not in next_date:
+            continue
+        seen.add((date, code))
+        stock = pct.get((next_date[date], code))
+        base = baseline.get((date, theme_id))
+        if stock is None or base is None:
+            continue
+        diffs.append(stock - base)
+        days.add(date)
+    if not diffs:
+        return {"days": 0, "dragon_premium": 0.0, "hit_rate": 0.0, "samples": 0}
+    array = np.array(diffs, dtype=float)
+    return {
+        "days": len(days),
+        "dragon_premium": round(float(array.mean()), 4),
+        "hit_rate": round(float((array > 0).mean()), 4),
+        "samples": len(diffs),
+    }
+
+
 def compute_metrics(
     equity: pd.DataFrame,
     trades: list[dict],
@@ -56,6 +247,7 @@ def compute_metrics(
     capital: float = 100000.0,
     start: str = "",
     end: str = "",
+    ended_theme_trades: int = 0,
 ) -> dict:
     if equity is None or equity.empty:
         return {
@@ -69,6 +261,10 @@ def compute_metrics(
             "one_day_trades": 0,
             "one_day_misjudgment_rate": 0.0,
             "lifecycle_attribution": {},
+            "setup_split": {},
+            "identity_split": {},
+            "exit_reason_split": {},
+            "ended_theme_trades": 0,
         }
     df = equity.copy().reset_index(drop=True)
     eq = df["equity"].astype(float)
@@ -155,5 +351,9 @@ def compute_metrics(
         "one_day_trades": len(one_day),
         "one_day_misjudgment_rate": round(one_day_misjudgment_rate, 4),
         "lifecycle_attribution": _group_stats(trades, "lifecycle_state"),
-        "target_mdd_ok": mdd <= 0.25,
+        "setup_split": _setup_split(trades),
+        "identity_split": _identity_split(trades),
+        "exit_reason_split": _exit_reason_split(trades),
+        "ended_theme_trades": int(ended_theme_trades),
+        "target_mdd_ok": mdd <= 0.0135,
     }

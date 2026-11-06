@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pandas as pd
 
 from qd.backtest.engine import _limit_seal_entry
@@ -44,7 +46,13 @@ def _bar(code: str = "600000", *, boards: int = 2, theme: str = "算力", broken
     }
 
 
-def _ctx(stage: str = "发酵", tier: str = "主线", **bar_kwargs) -> StrategyContext:
+def _ctx(
+    stage: str = "发酵",
+    tier: str = "主线",
+    identity: list[dict] | None = None,
+    theme_end: list[dict] | None = None,
+    **bar_kwargs,
+) -> StrategyContext:
     member = _bar(**bar_kwargs)
     themes = pd.DataFrame(
         [
@@ -79,6 +87,8 @@ def _ctx(stage: str = "发酵", tier: str = "主线", **bar_kwargs) -> StrategyC
         config=load_config(),
         theme_v2=themes,
         mainline=mainline,
+        identity=pd.DataFrame(identity or []),
+        theme_end=pd.DataFrame(theme_end or []),
     )
 
 
@@ -103,6 +113,48 @@ def test_front_row_requires_mainline_tier():
 def test_front_row_skips_repeated_broken_boards():
     strategy = FrontRowLimitUp({"require_mainline": True}, load_config())
     assert strategy.generate(_ctx(broken=2)) == []
+
+
+def _identity(labels: list[str]) -> dict:
+    return {
+        "date": DATE,
+        "theme_id": "T_算力",
+        "theme_name": "算力",
+        "code": "600000",
+        "identities": json.dumps(labels, ensure_ascii=False),
+        "primary_identity": labels[0] if labels else "",
+    }
+
+
+def test_front_row_labels_early_setup():
+    strategy = FrontRowLimitUp({"require_mainline": True}, load_config())
+    cands = strategy.generate(_ctx(identity=[_identity(["先于"])]))
+    assert len(cands) == 1
+    assert cands[0].setup == "先于"
+    assert cands[0].identity_labels == ["先于"]
+
+
+def test_front_row_labels_strongest_startup_setup():
+    strategy = FrontRowLimitUp({"require_mainline": True}, load_config())
+    cands = strategy.generate(_ctx(boards=4))
+    assert len(cands) == 1
+    assert cands[0].setup == "启动最强"
+
+
+def test_front_row_skips_exit_only_theme():
+    strategy = FrontRowLimitUp({"require_mainline": True}, load_config())
+    ended = _ctx(
+        theme_end=[
+            {
+                "date": DATE,
+                "theme_id": "T_算力",
+                "theme_name": "算力",
+                "end_date": DATE,
+                "exit_only_until": "2024-03-15",
+            }
+        ]
+    )
+    assert strategy.generate(ended) == []
 
 
 def _bar_for_entry(open_: float, high: float, close: float) -> dict:

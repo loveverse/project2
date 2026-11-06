@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { api, qs } from '../api'
-import EChart from '../components/EChart.vue'
-import MetricCard from '../components/MetricCard.vue'
-import { actionClass, actionLabel, gradeClass, money, num, pct, pctNum, signed, trendClass } from '../format'
+import { api, qs } from '../../api'
+import EChart from '../../components/EChart.vue'
+import MetricCard from '../../components/MetricCard.vue'
+import { actionClass, actionLabel, formatMonthDay, gradeClass, money, num, pct, pctNum, signed, trendClass } from '../../format'
 
 const date = ref('')
 const text = ref('')
@@ -124,7 +124,7 @@ const equityOption = computed(() => {
     grid: { left: 52, right: 48, top: 30, bottom: 26 },
     xAxis: {
       type: 'category', data: rows.map((r) => r.date),
-      axisLabel: { color: '#93a4bd', fontSize: 10, formatter: (v: string) => String(v).slice(5) },
+      axisLabel: { color: '#93a4bd', fontSize: 10, formatter: (v: string) => formatMonthDay(v) },
       axisLine: { lineStyle: { color: 'rgba(148,163,184,0.3)' } }
     },
     yAxis: [

@@ -97,6 +97,8 @@ def _theme_v2_chain(db: Database, cfg: dict, target: str) -> dict:
     from qd.features.dual_axis import rebuild_dual_axis
     from qd.features.leader_lifecycle import rebuild_leader_lifecycle
     from qd.features.mainline import rebuild_mainline
+    from qd.features.stock_identity import rebuild_stock_identity
+    from qd.features.theme_end import rebuild_theme_end
     from qd.features.theme_rebuild import rebuild_theme_v2
     from qd.features.theme_roles import rebuild_theme_roles
     from qd.sync.reason_sync import sync_limit_reason
@@ -109,7 +111,9 @@ def _theme_v2_chain(db: Database, cfg: dict, target: str) -> dict:
         ("theme_roles", lambda: rebuild_theme_roles(db, target, target)),
         ("dual_axis", lambda: rebuild_dual_axis(db, target, target)),
         ("leader_lifecycle", lambda: rebuild_leader_lifecycle(db, target, target)),
+        ("stock_identity", lambda: rebuild_stock_identity(db, target, target)),
         ("catchup", lambda: rebuild_catchup_pool(db, target, target)),
+        ("theme_end", lambda: rebuild_theme_end(db, target, target)),
     ]
     result: dict[str, Any] = {}
     for name, step in steps:
@@ -153,7 +157,7 @@ def _close_sync(db: Database, cfg: dict) -> dict:
     index_start = "" if prev.empty or not prev.iloc[0]["date"] else str(prev.iloc[0]["date"])[:10]
     indices = _safe(lambda: sync_indices(db, start=index_start or target, end=target))
     adj_factors = _safe(lambda: sync_adj_factors(db, end=target, recent_days=15))
-    # 题材 v2 链路：涨停原因 → 强度/归属 → 主线 → 角色 → 双轴 → 龙头生命周期 → 补涨
+    # 题材 v2 链路：涨停原因 → 强度/归属 → 主线 → 角色 → 双轴 → 龙头生命周期 → 定位 → 补涨 → 终结
     theme_chain = _safe(lambda: _theme_v2_chain(db, cfg, target))
     plan = make_plan(db, cfg, target, write=True)
     from qd.sync.intraday_sync import verify_close_complete

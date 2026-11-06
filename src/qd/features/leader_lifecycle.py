@@ -27,7 +27,13 @@ import pandas as pd
 from qd.features.anomaly import compute_anomaly, load_rules
 from qd.features.dual_axis import compute_money_scores, compute_sector_scores, quadrant
 from qd.features.mainline import TIER_MAINLINE
-from qd.features.theme_roles import ROLE_PRIORITY, select_dragons
+from qd.features.theme_roles import (
+    _active_theme_ends,
+    _normalize_theme_ends,
+    _theme_ended,
+    ROLE_PRIORITY,
+    select_dragons,
+)
 from qd.logging import get_logger
 from qd.utils.calendar import to_date
 
@@ -37,6 +43,7 @@ LIFECYCLE_COLS = [
     "date", "code", "name", "theme_id", "theme_name", "role", "state",
     "stage_days", "money_score", "sector_score", "quadrant",
     "anomaly_headroom", "anomaly_state", "evidence_json",
+    "identities", "dragon_state", "theme_ended", "exit_hint",
 ]
 
 STATE_START = "启动"
@@ -46,6 +53,9 @@ STATE_DIVERGENCE_FIRST = "分歧/首阴"
 STATE_DIVERGENCE = "分歧"
 STATE_SECOND_WAVE = "二波启动"
 STATE_RETREAT = "退潮"
+STATE_DIVERGENCE_CONTINUE = "分歧延续"
+STATE_DEMOTE = "降级"
+STATE_END = "结束"
 
 ACTION_LEADER = "龙头确认/持股"
 ACTION_DIP_BUY = "首阴低吸/反包候选"
@@ -67,7 +77,7 @@ _FEATURE_COLS = [
 _REASON_COLS = ["date", "code", "open_count"]
 _ROLE_COLS = ["date", "theme_id", "code", "name", "role", "role_rank", "metrics_json"]
 _STRENGTH_COLS = [
-    "date", "theme_id", "theme_name", "zt_count", "max_board", "persistence",
+    "date", "theme_id", "theme_name", "zt_count", "zt_1", "max_board", "persistence",
     "leader_code", "leader_broken", "rs_5d",
 ]
 _MAINLINE_COLS = ["date", "theme_id", "tier"]
@@ -216,8 +226,9 @@ def _normalize_strength(strength: pd.DataFrame | None) -> pd.DataFrame:
         return _empty(_STRENGTH_COLS)
     df = strength.copy()
     for col, default in (
-        ("theme_name", ""), ("zt_count", 0.0), ("max_board", 0.0), ("persistence", 0.0),
-        ("leader_code", ""), ("leader_broken", False), ("rs_5d", np.nan),
+        ("theme_name", ""), ("zt_count", 0.0), ("zt_1", 0.0), ("max_board", 0.0),
+        ("persistence", 0.0), ("leader_code", ""), ("leader_broken", False),
+        ("rs_5d", np.nan),
     ):
         if col not in df.columns:
             df[col] = default
@@ -225,7 +236,7 @@ def _normalize_strength(strength: pd.DataFrame | None) -> pd.DataFrame:
     df["theme_id"] = df["theme_id"].map(_text)
     df["theme_name"] = df["theme_name"].map(_text)
     df["leader_code"] = df["leader_code"].map(_norm_code)
-    for col in ("zt_count", "max_board", "persistence"):
+    for col in ("zt_count", "zt_1", "max_board", "persistence"):
         df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
     df["rs_5d"] = pd.to_numeric(df["rs_5d"], errors="coerce")
     df["leader_broken"] = df["leader_broken"].map(_truthy)
@@ -319,7 +330,9 @@ def _next_state(
 ) -> str:
     if previous is None:
         return STATE_START
-    if previous in (STATE_DIVERGENCE_FIRST, STATE_DIVERGENCE) and headroom > 0:
+    if previous in (
+        STATE_DIVERGENCE_FIRST, STATE_DIVERGENCE, STATE_DIVERGENCE_CONTINUE,
+    ) and headroom > 0:
         return STATE_SECOND_WAVE
     if (
         boards >= ACCEL_MIN_BOARDS
@@ -343,7 +356,7 @@ def _action_for(state: str, money: float, sector: float) -> str:
         return ACTION_LEADER
     if state == STATE_SECOND_WAVE:
         return ACTION_SECOND_WAVE
-    if state == STATE_RETREAT:
+    if state in (STATE_RETREAT, STATE_DEMOTE, STATE_END):
         return ACTION_EXIT
     if (
         state == STATE_DIVERGENCE_FIRST
@@ -368,8 +381,18 @@ def _focus_dragons_by_date(
     strength_df: pd.DataFrame,
     feat: pd.DataFrame,
     mainline_df: pd.DataFrame,
+    reason_df: pd.DataFrame | None = None,
+    theme_ends: pd.DataFrame | None = None,
 ) -> dict[str, list[dict]]:
-    dragons = select_dragons(role_df, strength_df, feat, mainline_df, max_focus=2)
+    dragons = select_dragons(
+        role_df,
+        strength_df,
+        feat,
+        mainline_df,
+        max_focus=2,
+        reasons=reason_df,
+        theme_ends=theme_ends,
+    )
     if dragons.empty:
         return {}
     out: dict[str, list[dict]] = {}
@@ -388,6 +411,7 @@ def build_lifecycle(
     anomaly_map: dict | None,
     start=None,
     end=None,
+    theme_ends: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """按日构建龙头生命周期，输出列与 ``leader_lifecycle_daily`` 对齐。"""
     feat = _normalize_features(features)
@@ -398,6 +422,7 @@ def build_lifecycle(
     mainline_df = _normalize_mainline(mainline)
     reason_df = _normalize_reasons(reasons)
     dual_df = _normalize_dual(dual)
+    ends_df = _normalize_theme_ends(theme_ends)
     anomaly = anomaly_map or {}
 
     feat = _crop(feat, start, end)
@@ -409,9 +434,13 @@ def build_lifecycle(
     if feat.empty:
         return _empty(LIFECYCLE_COLS)
 
-    focus_by_date = _focus_dragons_by_date(role_df, strength_df, feat, mainline_df)
+    focus_by_date = _focus_dragons_by_date(
+        role_df, strength_df, feat, mainline_df, reason_df, ends_df
+    )
     if not focus_by_date:
         return _empty(LIFECYCLE_COLS)
+
+    active_ends = _active_theme_ends(ends_df)
 
     feat_by_key = {
         (str(row["date"]), str(row["code"])): row for row in feat.to_dict("records")
@@ -449,10 +478,23 @@ def build_lifecycle(
     )
     position = {date: index for index, date in enumerate(trade_dates)}
 
+    ma5_by_key: dict[tuple[str, str], float] = {}
+    broken_streak_by_key: dict[tuple[str, str], int] = {}
+    for code, group in feat.sort_values(["code", "date"], kind="stable").groupby("code", sort=False):
+        closes = pd.to_numeric(group["close"], errors="coerce")
+        ma5 = closes.rolling(5, min_periods=1).mean()
+        streak = 0
+        for row_date, ma_value, zt_value in zip(group["date"], ma5, group["is_zt"]):
+            row_date = str(row_date)
+            ma5_by_key[(row_date, str(code))] = _num_or_nan(ma_value)
+            streak = 0 if _truthy(zt_value) else streak + 1
+            broken_streak_by_key[(row_date, str(code))] = streak
+
     state_map: dict[str, str] = {}
     stage_map: dict[str, int] = {}
     max_boards_map: dict[str, int] = {}
     high_map: dict[str, bool] = {}
+    demote_base: dict[str, str] = {}
     rows: list[dict] = []
 
     def _dual_lookup(date: str, code: str, theme_id: str) -> tuple[float, float, str]:
@@ -481,6 +523,16 @@ def build_lifecycle(
         strength_row = strength_by_key.get((date, theme_id), {})
         return _num(strength_row.get("zt_count")) >= 2.0
 
+    def _new_first_boards(date: str, theme_id: str) -> float:
+        strength_row = strength_by_key.get((date, theme_id), {})
+        from_strength = _num(strength_row.get("zt_1"))
+        from_roles = 0.0
+        for rec in role_by_theme.get((date, theme_id), []):
+            metrics = _parse_json(rec.get("metrics_json"))
+            if _num(metrics.get("boards")) == 1.0:
+                from_roles += 1.0
+        return max(from_strength, from_roles)
+
     def _new_row(
         *,
         date: str,
@@ -506,6 +558,7 @@ def build_lifecycle(
         strength_row: dict,
         previous_row: dict,
         high: bool,
+        ended: bool = False,
     ) -> dict:
         evidence = {
             "action": action,
@@ -524,6 +577,7 @@ def build_lifecycle(
             "money_score": _json_number(money),
             "sector_score": _json_number(sector),
             "catch_up_allowed": False,
+            "theme_ended": bool(ended),
         }
         return {
             "date": date,
@@ -541,6 +595,10 @@ def build_lifecycle(
             "anomaly_headroom": None if np.isnan(headroom) else round(float(headroom), 4),
             "anomaly_state": anomaly_state,
             "evidence_json": evidence,
+            "identities": "",
+            "dragon_state": state,
+            "theme_ended": bool(ended),
+            "exit_hint": "题材已终结，反抽即离场" if ended else "",
         }
 
     for date in sorted(focus_by_date):
@@ -568,8 +626,17 @@ def build_lifecycle(
             has_follower = _has_follower(date, theme_id, code)
             retreat = _is_retreat(strength_row, previous_strength)
             previous_state = state_map.get(code)
-            if retreat:
-                state = STATE_RETREAT
+            ended = _theme_ended(active_ends, theme_id, date)
+            new_first_boards = _new_first_boards(date, theme_id)
+            broken_streak = broken_streak_by_key.get((date, code), 0)
+            ma5 = ma5_by_key.get((date, code), np.nan)
+            close = _num_or_nan(feat_row.get("close"))
+            above_ma5 = bool(
+                not np.isnan(ma5) and not np.isnan(close) and close >= ma5
+            )
+            strong_states = (STATE_CONFIRM, STATE_ACCEL, STATE_SECOND_WAVE)
+            if ended:
+                state = STATE_END
             elif is_zt:
                 state = _next_state(
                     previous_state,
@@ -579,8 +646,22 @@ def build_lifecycle(
                     has_follower=has_follower,
                     headroom=0.0 if np.isnan(headroom) else headroom,
                 )
+                demote_base.pop(code, None)
+            elif new_first_boards >= 2.0:
+                state = STATE_DIVERGENCE_CONTINUE
+            elif retreat:
+                state = STATE_RETREAT
             else:
-                state = _broken_state(broken, pct_chg)
+                if broken_streak == 1 and previous_state in strong_states:
+                    demote_base[code] = previous_state
+                if (
+                    broken_streak >= 2
+                    and demote_base.get(code) in strong_states
+                    and not above_ma5
+                ):
+                    state = STATE_DEMOTE
+                else:
+                    state = _broken_state(broken, pct_chg)
             stage = _stage_for(previous_state, stage_map.get(code, 0), state)
             high = (
                 max(max_boards_map.get(code, 0), int(boards)) >= 2
@@ -615,6 +696,7 @@ def build_lifecycle(
                 strength_row=strength_row,
                 previous_row=previous_strength,
                 high=high,
+                ended=ended,
             )
             day_rows.append(row)
             max_boards_map[code] = max(max_boards_map.get(code, 0), int(boards))
@@ -690,6 +772,7 @@ def build_lifecycle(
                     strength_row=strength_row,
                     previous_row=strength_by_key.get((previous_date, theme_id), {}),
                     high=False,
+                    ended=_theme_ended(active_ends, theme_id, date),
                 )
                 day_rows.append(row)
                 high_map[code] = False
@@ -942,8 +1025,8 @@ def rebuild_leader_lifecycle(
 
     features = _query(
         db,
-        "SELECT date, code, name, close, amount, pct_chg, boards, is_zt, is_broken, turnover, "
-        "auction_pct, auction_amount_ratio "
+        "SELECT date, code, name, close, open, high, low, amount, pct_chg, boards, is_zt, "
+        "is_broken, turnover, auction_pct, auction_amount_ratio "
         "FROM stock_daily_features WHERE date BETWEEN ? AND ?",
         (load_start, end_iso),
     )
@@ -977,6 +1060,18 @@ def rebuild_leader_lifecycle(
         "SELECT date, total_amount FROM market_daily WHERE date BETWEEN ? AND ?",
         (load_start, end_iso),
     )
+    identities = _query(
+        db,
+        "SELECT date, theme_id, code, identities, leader_state FROM stock_identity_daily "
+        "WHERE date BETWEEN ? AND ?",
+        (load_start, end_iso),
+    )
+    theme_ends = _query(
+        db,
+        "SELECT date, theme_id, end_date, exit_only_until FROM theme_end_daily "
+        "WHERE date BETWEEN ? AND ?",
+        (load_start, end_iso),
+    )
 
     db.execute(
         "DELETE FROM leader_lifecycle_daily WHERE date BETWEEN ? AND ?",
@@ -1007,9 +1102,35 @@ def rebuild_leader_lifecycle(
         anomaly_map,
         start_iso,
         end_iso,
+        theme_ends=theme_ends,
     )
     if out.empty:
         return {"rows": 0, "dates": 0, "dragons": []}
+
+    # 合并多标签定位与题材终结信息
+    active_ends = _active_theme_ends(theme_ends)
+    identity_by_key = {
+        (str(row["date"])[:10], _norm_code(row["code"]), _text(row["theme_id"])): row
+        for row in identities.to_dict("records")
+    }
+    records: list[dict] = []
+    for row in out.to_dict("records"):
+        date = str(row["date"])[:10]
+        code = _norm_code(row["code"])
+        theme_id = _text(row["theme_id"])
+        identity = identity_by_key.get((date, code, theme_id))
+        if identity is not None:
+            row["identities"] = _text(identity.get("identities")) or row.get("identities", "")
+            leader_state = _text(identity.get("leader_state"))
+            if leader_state:
+                row["dragon_state"] = leader_state
+        if not _text(row.get("dragon_state")):
+            row["dragon_state"] = _text(row.get("state"))
+        ended = _theme_ended(active_ends, theme_id, date)
+        row["theme_ended"] = bool(ended)
+        row["exit_hint"] = "题材已终结，反抽即离场" if ended else ""
+        records.append(row)
+    out = pd.DataFrame(records, columns=LIFECYCLE_COLS)
 
     written = db.upsert("leader_lifecycle_daily", out, LIFECYCLE_COLS)
     dates = int(out["date"].nunique())
