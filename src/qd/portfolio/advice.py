@@ -15,10 +15,46 @@ from qd.store.db import Database
 
 ACTION_PRIORITY = {"STOP": 1, "EXIT": 2, "REDUCE": 3, "ADD": 4, "HOLD": 5}
 LOT = 100
+REG_FORBIDDEN_STATES = ("严重异常", "停牌核查", "重点监控")
+REG_REASON = "监管/重点监控，持仓只卖不买，清仓"
 
 
 def _lot(shares: float) -> int:
     return max(0, math.floor(float(shares) / LOT) * LOT)
+
+
+def _truthy(value) -> bool:
+    if value is None:
+        return False
+    try:
+        if isinstance(value, float) and math.isnan(value):
+            return False
+        return bool(value)
+    except (TypeError, ValueError):
+        return False
+
+
+def _regulation_row(db: Database, date: str, code: str) -> dict[str, Any]:
+    """读取监管日表；表缺失/无行时返回空字典。"""
+    try:
+        df = db.query(
+            "SELECT reg_state, is_black_room, trade_forbidden FROM stock_regulation_daily "
+            "WHERE date = ? AND code = ?",
+            (str(date)[:10], str(code)),
+        )
+    except Exception:  # noqa: BLE001 - 旧库缺表时降级
+        return {}
+    return {} if df is None or df.empty else df.iloc[0].to_dict()
+
+
+def _is_forbidden(reg: dict[str, Any]) -> bool:
+    if not reg:
+        return False
+    return (
+        _truthy(reg.get("trade_forbidden"))
+        or _truthy(reg.get("is_black_room"))
+        or str(reg.get("reg_state") or "") in REG_FORBIDDEN_STATES
+    )
 
 
 def _stage_cap(risk_cfg: dict, stage: str) -> float:
@@ -92,8 +128,12 @@ def build_advice(
 
         in_stage_cap = gross <= equity * stage_cap * exposure_mult + 1e-9
         over_cap = weight > max_single or theme_weight > max_theme or not in_stage_cap
+        reg = _regulation_row(db, snapshot.trade_date, holding.code)
 
-        if price > 0 and stop > 0 and price <= stop:
+        if _is_forbidden(reg):
+            # 监管/小黑屋优先于止损与仓位规则：持仓只卖不买
+            action, target_shares, reason = "EXIT", 0, REG_REASON
+        elif price > 0 and stop > 0 and price <= stop:
             action, target_shares, reason = "STOP", 0, f"现价 {price:.2f} 已跌破止损 {stop:.2f}，次日开盘止损"
         elif stage == "退潮" and (float(_boards(db, snapshot.trade_date, holding.code)) >= 3 or (pnl_pct or 0) >= 0.10):
             action, target_shares, reason = "EXIT", 0, "阶段转退潮且持仓偏高，优先清仓"
@@ -203,6 +243,9 @@ def _openings_for(
     for _, row in signals.iterrows():
         code = str(row["code"])
         if code in held or len(held) + len(openings) >= max_positions:
+            continue
+        # 监管兜底：监管/小黑屋股票不得作为新开仓候选
+        if _is_forbidden(_regulation_row(db, plan_date, code)):
             continue
         price = float(row["ref_price"] or 0.0)
         stop = float(row["stop_price"] or 0.0)

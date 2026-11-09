@@ -1,16 +1,27 @@
 # 异动规则库（可配置近似规则，非交易所官方口径）
 # 交易所异常波动/严重异常波动的具体口径、监控期与累计方式会随监管规则调整，
 # 本项目仅按板块给出近似阈值：dev3/dev10/dev30 为区间累计偏离百分点，
-# same_dir_10d 为 10 个交易日内出现的 3 日偏离超阈值窗口次数。
+# same_dir_10d 为 10 个交易日内同向异常波动次数（监管引擎按独立事件计数，
+# 同一轮 3 日窗口只计一次；其他近似模块可能按滚动窗口统计）。
 # 规则变化时只需修改本文件，无需改代码；缺失时使用 anomaly.py 内置默认值。
 version: "2026.1"
 effective_from: "2026-01-01"
+# 监管链路近似参数
+monitor_days: 10          # 严重异常/停牌核查后的重点监控交易日数
+suspend_days_max: 5       # 停牌核查最长交易日数（近似上限）
+abn_window: 3             # 异常波动累计窗口（交易日）
+severe_dev10_neg: -50     # 10 日累计偏离负向严重异常阈值
+severe_dev30_neg: -70     # 30 日累计偏离负向严重异常阈值
+# 绕异动失败近似：尚未达到官方严重异常，但同向异动次数与 10 日偏离已明显受限
+watch_same_dir_10d: 3     # 同向独立异动事件次数下限
+watch_dev10: 50.0         # 10 日累计偏离下限（下跌方向取负）
+watch_monitor_days: 10    # 重点监控交易日数（含触发日）
 boards:
   # 主板（含北交所，使用主板阈值近似）
-  main: {dev3: 20.0, same_dir_10d: 3, dev10: 100.0, dev30: 200.0}
+  main: {dev3: 20.0, same_dir_10d: 4, dev10: 100.0, dev30: 200.0, watch_same_dir_10d: 3, watch_dev10: 50.0, watch_monitor_days: 10}
   # 创业板
-  gem:  {dev3: 30.0, same_dir_10d: 3, dev10: 100.0, dev30: 200.0}
+  gem:  {dev3: 30.0, same_dir_10d: 3, dev10: 100.0, dev30: 200.0, watch_same_dir_10d: 3, watch_dev10: 50.0, watch_monitor_days: 10}
   # 科创板
-  star: {dev3: 30.0, same_dir_10d: 3, dev10: 100.0, dev30: 200.0}
+  star: {dev3: 30.0, same_dir_10d: 3, dev10: 100.0, dev30: 200.0, watch_same_dir_10d: 3, watch_dev10: 50.0, watch_monitor_days: 10}
   # ST / *ST / 退市整理股
-  st:   {dev3: 15.0, same_dir_10d: 3, dev10: 100.0, dev30: 200.0}
+  st:   {dev3: 12.0, same_dir_10d: 3, dev10: 100.0, dev30: 200.0, watch_same_dir_10d: 3, watch_dev10: 50.0, watch_monitor_days: 10}

@@ -134,6 +134,8 @@ def test_today_trading_forces_refetch(tmp_db, monkeypatch):
 
 
 def test_retention_cleanup_deletes_old_rows(tmp_db, monkeypatch):
+    # 归档默认不清理，这里显式打开 10 天保留以验证清理逻辑
+    monkeypatch.setattr(minute_cache, "_retention_days", lambda: 10)
     old = pd.DataFrame([{
         "code": "600000", "ts": "2024-01-01 09:31:00", "period": 1,
         "open": 9.0, "high": 9.1, "low": 8.9, "close": 9.0,

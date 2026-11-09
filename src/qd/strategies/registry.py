@@ -66,6 +66,8 @@ def collect(ctx: StrategyContext, cfg: dict[str, Any] | None = None) -> list[Can
         cands = strat.generate(ctx)
         score_min = float(params.get(strat.name, {}).get("score_min", 60.0))
         out.extend(c for c in cands if c.score >= score_min)
+    # 监管股只锚定、不交易：在主线加成前统一剔除，避免进入 signals
+    out = [c for c in out if not ctx.is_trade_forbidden(c.code, c.theme)]
     # 已终结题材禁止买入（双保险：策略内已过滤，这里再兜底一次）
     out = [c for c in out if not ctx.is_exit_only(c.theme)]
     # 主线加成 / 非主线只做启动最强与 1 进 2

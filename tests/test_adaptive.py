@@ -7,6 +7,7 @@ import pytest
 
 from qd.backtest import engine
 from qd.config import load_config
+from qd.predict import daily_selection
 from qd.features.cycle import classify
 from qd.learn import calibrate as calib_mod
 from qd.learn.calibrate import calibrate, propose_params, rollback, strategy_performance
@@ -190,6 +191,7 @@ def _candidate(code: str) -> dict:
         "anchor_relation": "none", "buy_condition": "", "ref_price": 10.0,
         "stop_price": 9.5, "target_price": 10.8, "max_hold": 5,
         "priority": 1, "reasons": [], "risks": [], "position_hint": 0.2, "meta": {},
+        "entry_mode": "open",
     }
 
 
@@ -217,7 +219,7 @@ def test_adaptive_backtest_param_versions_and_no_future(tmp_db, monkeypatch):
             "shadow": {"passed": True},
         }
 
-    monkeypatch.setattr(engine, "collect", fake_collect)
+    monkeypatch.setattr(daily_selection, "collect", fake_collect)
     result = engine.run_backtest(
         tmp_db, cfg, start="2024-01-02", end="2024-01-15", write=False,
         adaptive=True, calibrate_fn=fake_calibrate,

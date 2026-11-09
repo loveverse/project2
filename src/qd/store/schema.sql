@@ -129,6 +129,8 @@ CREATE TABLE IF NOT EXISTS signals (
   boards INTEGER, theme_state VARCHAR, fallback_json VARCHAR,
   setup VARCHAR, identities VARCHAR, primary_identity VARCHAR,
   dragon_state VARCHAR, exit_hint VARCHAR, take_profit_mode VARCHAR,
+  reg_state VARCHAR, is_black_room BOOLEAN, anchor_warning VARCHAR, anchor_health VARCHAR,
+  score_json VARCHAR,
   PRIMARY KEY (date, strategy, code)
 );
 CREATE TABLE IF NOT EXISTS auction_decisions (
@@ -257,6 +259,8 @@ CREATE TABLE IF NOT EXISTS theme_strength_daily (
   heat DOUBLE, heat_pct DOUBLE,
   leader_code VARCHAR, leader_boards INTEGER, leader_seal DOUBLE, leader_broken BOOLEAN,
   divergence_flag BOOLEAN, persistence INTEGER, confidence VARCHAR, evidence_json VARCHAR,
+  leader_mode VARCHAR, cycle_leader_code VARCHAR, cycle_leader_name VARCHAR,
+  cycle_leader_peak_boards INTEGER, leader_reg_state VARCHAR, anchor_health VARCHAR,
   PRIMARY KEY (date, theme_id)
 );
 CREATE TABLE IF NOT EXISTS theme_membership_daily (
@@ -268,6 +272,12 @@ CREATE TABLE IF NOT EXISTS theme_role_daily (
   date VARCHAR, theme_id VARCHAR, code VARCHAR, name VARCHAR, role VARCHAR, role_rank INTEGER,
   proxy BOOLEAN, metrics_json VARCHAR,
   cycle_id VARCHAR, cycle_start_date VARCHAR, role_event VARCHAR,
+  theme_launch_date VARCHAR, appear_date VARCHAR, appear_lag INTEGER, appear_phase VARCHAR,
+  leader_divergence_date VARCHAR, is_launch_leader BOOLEAN, is_supplement BOOLEAN,
+  height_exceeds_incumbent BOOLEAN,
+  cycle_peak_boards INTEGER, cycle_zt_count INTEGER, cycle_dt_count INTEGER,
+  cycle_dt_pre_reg INTEGER, cycle_first_zt_date VARCHAR, cycle_max_drawdown DOUBLE,
+  is_arbitrage BOOLEAN, incumbent_code VARCHAR, incumbent_peak_boards INTEGER,
   PRIMARY KEY (date, theme_id, code)
 );
 CREATE TABLE IF NOT EXISTS theme_dragon_daily (
@@ -276,6 +286,9 @@ CREATE TABLE IF NOT EXISTS theme_dragon_daily (
   boards INTEGER, seal_amount DOUBLE, first_seal_time VARCHAR,
   relation_json VARCHAR, evidence_json VARCHAR,
   score DOUBLE, leader_state VARCHAR, score_json VARCHAR,
+  appear_date VARCHAR, appear_phase VARCHAR, cycle_peak_boards INTEGER,
+  cycle_zt_count INTEGER, cycle_dt_pre_reg INTEGER,
+  reg_state VARCHAR, is_black_room BOOLEAN, trade_forbidden BOOLEAN,
   PRIMARY KEY (date, theme_id, dragon_type, code)
 );
 CREATE TABLE IF NOT EXISTS theme_catchup_daily (
@@ -328,6 +341,13 @@ CREATE TABLE IF NOT EXISTS stock_identity_daily (
   identities VARCHAR, primary_identity VARCHAR,
   is_early BOOLEAN, is_cross BOOLEAN, is_anomaly_ok BOOLEAN,
   leader_state VARCHAR, confidence VARCHAR, evidence_json VARCHAR,
+  reg_state VARCHAR, is_black_room BOOLEAN, black_room_until VARCHAR,
+  trade_forbidden BOOLEAN, cycle_peak_boards INTEGER, cycle_zt_count INTEGER,
+  cycle_dt_count INTEGER, cycle_dt_pre_reg INTEGER, is_arbitrage BOOLEAN,
+  appear_date VARCHAR, appear_phase VARCHAR, is_supplement BOOLEAN,
+  is_launch_leader BOOLEAN, leader_divergence_date VARCHAR,
+  anchor_health VARCHAR,
+  next_zt_severe BOOLEAN, next_zt_reason VARCHAR,
   PRIMARY KEY (date, theme_id, code)
 );
 -- 题材终结：龙头双跌停 + 无承接 + 无小弟助攻三项同时成立才写入；exit_only_until 前禁止买入
@@ -336,4 +356,20 @@ CREATE TABLE IF NOT EXISTS theme_end_daily (
   end_date VARCHAR, end_reason VARCHAR, leader_code VARCHAR, leader_name VARCHAR,
   exit_only_until VARCHAR, evidence_json VARCHAR,
   PRIMARY KEY (date, theme_id)
+);
+-- 监管状态日表：异常波动事件计数、严重异常、停牌核查、10 个交易日重点监控与解除
+CREATE TABLE IF NOT EXISTS stock_regulation_daily (
+  date VARCHAR, code VARCHAR, name VARCHAR, board VARCHAR,
+  dev3 DOUBLE, dev10 DOUBLE, dev30 DOUBLE,
+  abn_up_count_10d INTEGER, abn_down_count_10d INTEGER, abn_direction VARCHAR,
+  reg_state VARCHAR, is_severe BOOLEAN, is_severe_down BOOLEAN,
+  severe_direction VARCHAR, is_suspended BOOLEAN,
+  is_watch BOOLEAN, is_black_room BOOLEAN, trade_forbidden BOOLEAN,
+  reg_reason VARCHAR, reg_source VARCHAR,
+  monitor_start VARCHAR, monitor_until VARCHAR,
+  black_room_start VARCHAR, black_room_until VARCHAR,
+  anchor_health VARCHAR, evidence_json VARCHAR,
+  next_zt_severe BOOLEAN, next_zt_reason VARCHAR, next_zt_dev10 DOUBLE,
+  next_zt_dev30 DOUBLE, next_zt_abn_count INTEGER,
+  PRIMARY KEY (date, code)
 );

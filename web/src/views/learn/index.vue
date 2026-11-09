@@ -124,12 +124,20 @@ onMounted(load)
       <div class="toolbar">
         <div class="field">
           <label>截止日期</label>
-          <input class="input" type="date" v-model="date" @change="load" />
+          <el-date-picker
+            v-model="date"
+            type="date"
+            value-format="YYYY-MM-DD"
+            format="YYYY-MM-DD"
+            size="small"
+            class="learn-date"
+            @change="load"
+          />
         </div>
-        <button class="btn" @click="load" :disabled="busy">刷新</button>
-        <button class="btn" @click="recalibrate(false)" :disabled="busy || status.locked">仅评估</button>
-        <button class="btn btn-primary" @click="recalibrate(true)" :disabled="busy || status.locked">校准并应用</button>
-        <button class="btn" @click="toggleLock" :disabled="busy">{{ status.locked ? '解锁参数' : '锁定参数' }}</button>
+        <el-button :disabled="busy" @click="load">刷新</el-button>
+        <el-button :disabled="busy || status.locked" @click="recalibrate(false)">仅评估</el-button>
+        <el-button type="primary" :disabled="busy || status.locked" @click="recalibrate(true)">校准并应用</el-button>
+        <el-button :disabled="busy" @click="toggleLock">{{ status.locked ? '解锁参数' : '锁定参数' }}</el-button>
       </div>
     </div>
 
@@ -268,9 +276,9 @@ onMounted(load)
             <div class="empty" v-else>暂无影子回测</div>
           </div>
           <div class="toolbar" style="margin-top:12px">
-            <input class="input" v-model="rollbackVersion" placeholder="回滚到版本（留空=上一个）" />
-            <input class="input" v-model="rollbackReason" placeholder="原因" />
-            <button class="btn btn-danger" @click="rollback" :disabled="busy">回滚</button>
+            <el-input v-model="rollbackVersion" placeholder="回滚到版本（留空=上一个）" class="learn-rollback-input" />
+            <el-input v-model="rollbackReason" placeholder="原因" class="learn-rollback-input" />
+            <el-button type="danger" :disabled="busy" @click="rollback">回滚</el-button>
           </div>
         </div>
       </div>
@@ -289,3 +297,8 @@ onMounted(load)
     </div>
   </div>
 </template>
+
+<style scoped lang="less">
+.learn-date { width: 150px; }
+.learn-rollback-input { width: 210px; }
+</style>

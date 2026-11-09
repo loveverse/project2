@@ -12,9 +12,15 @@ import pandas as pd
 from qd.backtest import broker
 from qd.backtest.book import Book, Position
 from qd.backtest.data import MarketData
-from qd.backtest.metrics import attach_ended_check, compute_dragon_premium, compute_metrics
+from qd.backtest.metrics import (
+    attach_ended_check,
+    attach_regulated_check,
+    compute_dragon_premium,
+    compute_metrics,
+)
 from qd.learn.params import apply_params, params_from_config
 from qd.predict.auction_adjust import decide_action, proxy_decision
+from qd.predict.daily_selection import select_daily_top
 from qd.predict.forecast import compute_forecast, save_forecast
 from qd.risk.budget import evaluate_brakes, pause_days_for, risk_multiplier
 from qd.risk.exits import evaluate_exit, update_trailing
@@ -291,14 +297,28 @@ def _execute_buys(
         bar = md.bar(date, code)
         if bar is None:
             continue
+        # 监管股只锚定、不交易：策略侧已过滤，这里再做 as-of 双保险
+        if md.is_trade_forbidden(date, code):
+            risks = cand.get("risks")
+            if isinstance(risks, list):
+                risks.append("监管中仅锚定，不交易")
+            continue
         entry_mode = _entry_mode_of(cand)
+        if entry_mode == "none":
+            continue
         setup = str(cand.get("setup") or meta.get("setup") or "")
-        if entry_mode != "limit_seal" and setup:
+        trigger_low = float(cand.get("trigger_low") or 0.0)
+        trigger_high = float(cand.get("trigger_high") or 0.0)
+        if entry_mode != "limit_seal":
             preclose = float(bar.get("preclose") or 0)
             open_ = float(bar.get("open") or 0)
-            if preclose > 0 and open_ > 0:
+            if trigger_low > 0 and trigger_high > 0:
+                # 计划与回测共用同一触发区间：低于下沿/高于上沿都不买
+                if open_ > 0 and not (trigger_low - 1e-6 <= open_ <= trigger_high + 1e-6):
+                    continue
+            elif setup and preclose > 0 and open_ > 0:
                 gap = open_ / preclose - 1
-                # 镜头买点：1进2 要求高开 2%~7%；先于/绕异动二波高开不超过 7%
+                # 旧候选缺少触发区间时回退原镜头规则
                 if setup == "低位1进2" and not (0.02 <= gap <= 0.07):
                     continue
                 if setup in ("先于", "绕异动二波") and gap > 0.07:
@@ -335,11 +355,17 @@ def _execute_buys(
 
         equity = book.equity()
         gross = book.market_value()
-        stage_cap = float(risk_cfg.get("stage_position_cap", {}).get(stage_prev, 0.20))
+        stage_cap = float(
+            cand.get("position_cap")
+            or risk_cfg.get("stage_position_cap", {}).get(stage_prev, 0.20)
+        )
         budget = stage_budget(equity, gross, stage_cap, brake.exposure_mult)
         if budget <= 0:
             continue
-        single = single_cap(equity, float(risk_cfg.get("max_single_position", 0.30)))
+        single = single_cap(
+            equity,
+            float(cand.get("single_cap") or risk_cfg.get("max_single_position", 0.30)),
+        )
         theme_cap_value = theme_budget(equity, book.theme_value(theme), float(risk_cfg.get("max_theme_exposure", 0.50)))
         liq = liquidity_cap(
             md.avg_amount(code, prev_date, 20),
@@ -383,6 +409,8 @@ def _execute_buys(
         theme_ended = bool(meta.get("theme_ended") or bar.get("theme_ended"))
         setup = str(cand.get("setup") or meta.get("setup") or "").strip()
         identities = str(meta.get("identities") or "")
+        if isinstance(meta.get("identities"), (list, tuple)):
+            identities = json.dumps(list(meta["identities"]), ensure_ascii=False)
         if not identities:
             identities = json.dumps(list(cand.get("identity_labels") or []), ensure_ascii=False)
         dragon_state = str(meta.get("dragon_state") or "").strip()
@@ -504,8 +532,10 @@ def run_backtest(
 
         brake = evaluate_brakes(book.drawdown(), risk_cfg)
         consecutive = _consecutive_losses(book.closed)
+        ds_cfg = (cfg_current.get("strategies", {}) or {}).get("daily_selection", {}) or {}
+        allow_weak = bool(ds_cfg.get("allow_weak_trade", True))
         can_open = (
-            stage_prev not in FORBIDDEN_STAGES
+            (allow_weak or stage_prev not in FORBIDDEN_STAGES)
             and not brake.pause_new
             and not brake.reduce_only
             and prev_daily_ret > -float(risk_cfg.get("daily_loss_halt", 0.04))
@@ -552,14 +582,12 @@ def run_backtest(
 
         market_row = md.market.get(date, {})
         stage_now = str(market_row.get("stage") or "混沌")
-        if stage_now in FORBIDDEN_STAGES:
+        if stage_now in FORBIDDEN_STAGES and not allow_weak:
             pending = []
         else:
             ctx = md.context(date, cfg_current)
-            cands = collect(ctx, cfg_current)
-            _fill_candidate_meta(cands, ctx)
-            _fill_identity_meta(cands, ctx)
-            pending = [c.to_dict() for c in cands]
+            selection = select_daily_top(db, cfg_current, date, ctx=ctx)
+            pending = [dict(item) for item in (selection.get("candidates") or [])]
         if write:
             try:
                 save_forecast(
@@ -611,9 +639,14 @@ def run_backtest(
         ended_theme_trades = attach_ended_check(db, trades)
     except Exception:  # noqa: BLE001 - 终结表缺失时按 0 处理
         ended_theme_trades = 0
+    try:
+        regulated_buy_count = attach_regulated_check(db, trades)
+    except Exception:  # noqa: BLE001 - 监管表缺失时按 0 处理
+        regulated_buy_count = 0
     metrics = compute_metrics(
         equity_df, trades, md.index, capital, start, last_date,
         ended_theme_trades=ended_theme_trades,
+        regulated_buy_count=regulated_buy_count,
     )
     try:
         metrics["dragon_premium"] = compute_dragon_premium(db, start, last_date)

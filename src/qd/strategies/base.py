@@ -22,6 +22,10 @@ CORE_GRADE = 75.0
 ALT_GRADE = 60.0
 WATCH_GRADE = 50.0
 
+# 监管禁买状态与锚定提示（监管股只锚定、不交易）
+REG_FORBIDDEN_STATES = ("严重异常", "停牌核查", "重点监控")
+ANCHOR_WARNING = "监管中仅锚定，不交易；重点监控后2-3个跌停属正常调整"
+
 
 @dataclass
 class Candidate:
@@ -46,6 +50,10 @@ class Candidate:
     setup: str = ""
     take_profit_mode: str = ""
     identity_labels: list[str] = field(default_factory=list)
+    reg_state: str = ""
+    is_black_room: bool = False
+    anchor_warning: str = ""
+    anchor_health: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -157,6 +165,7 @@ class StrategyContext:
     index_returns: dict[str, float] = field(default_factory=dict)
     identity: pd.DataFrame = field(default_factory=pd.DataFrame)
     theme_end: pd.DataFrame = field(default_factory=pd.DataFrame)
+    regulation: pd.DataFrame = field(default_factory=pd.DataFrame)
 
     # -- 查询 ---------------------------------------------------------
     @property
@@ -286,6 +295,49 @@ class StrategyContext:
 
     def exit_hint(self, theme: str) -> str:
         return "题材已终结，反抽即离场" if self.is_exit_only(theme) else ""
+
+    def regulation_row(self, code: str) -> dict[str, Any]:
+        """按 code（必要时叠加当日）取监管状态行；缺表时返回空字典。"""
+        frame = self.regulation
+        if frame is None or frame.empty or "code" not in frame.columns:
+            return {}
+        hit = frame[frame["code"].astype(str) == str(code)]
+        if hit.empty:
+            return {}
+        if "date" in hit.columns:
+            target = str(self.date)[:10]
+            dated = hit[hit["date"].astype(str).str[:10] == target]
+            if not dated.empty:
+                hit = dated
+        return hit.iloc[0].to_dict()
+
+    def is_trade_forbidden(self, code: str, theme: str = "") -> bool:
+        """监管股禁止买入：先看定位行，再看监管日表；任一命中即 True。"""
+        identity = self.identity_row(code, theme)
+        if identity and (
+            _flag(identity, "trade_forbidden")
+            or _flag(identity, "is_black_room")
+            or _text(identity.get("reg_state")) in REG_FORBIDDEN_STATES
+        ):
+            return True
+        reg = self.regulation_row(code)
+        if reg and (
+            _flag(reg, "trade_forbidden")
+            or _flag(reg, "is_black_room")
+            or _text(reg.get("reg_state")) in REG_FORBIDDEN_STATES
+        ):
+            return True
+        return False
+
+    def anchor_warning(self, code: str, theme: str = "") -> str:
+        """监管股锚定提示；非监管股返回空串。"""
+        return ANCHOR_WARNING if self.is_trade_forbidden(code, theme) else ""
+
+    def anchor_health(self, theme: str) -> str:
+        """题材锚定健康度：优先 v2 强度行，缺失时退回旧题材行。"""
+        return _text(self.theme_v2_row(theme).get("anchor_health")) or _text(
+            self.theme_row(theme).get("anchor_health")
+        )
 
     def support_score(self, code: str, theme: str = "") -> float:  # noqa: ARG002 - 保持统一签名
         """日线承接代理：收盘位置 0–6 + 下影线 0–2 + 未炸板 0–2，折算 0–100。"""
@@ -437,7 +489,7 @@ class StrategyContext:
         cls, db: Database, date: str
     ) -> tuple[
         pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame,
-        pd.DataFrame, pd.DataFrame,
+        pd.DataFrame, pd.DataFrame, pd.DataFrame,
     ]:
         strength = cls._query_or_empty(
             db, "SELECT * FROM theme_strength_daily WHERE date = ?", (date,)
@@ -463,7 +515,10 @@ class StrategyContext:
             "OR (end_date <= ? AND exit_only_until >= ?)",
             (date, date, date),
         )
-        return strength, roles, mainline, lifecycle, membership, identity, theme_end
+        regulation = cls._query_or_empty(
+            db, "SELECT * FROM stock_regulation_daily WHERE date = ?", (date,)
+        )
+        return strength, roles, mainline, lifecycle, membership, identity, theme_end, regulation
 
     @classmethod
     def load(cls, db: Database, cfg: dict[str, Any], date: str, lookback: int = 45) -> "StrategyContext":
@@ -494,6 +549,7 @@ class StrategyContext:
             membership,
             identity,
             theme_end,
+            regulation,
         ) = cls._load_v2(db, date)
         if theme_v2.empty:
             themes = legacy_themes
@@ -568,6 +624,7 @@ class StrategyContext:
             index_returns=index_returns,
             identity=identity,
             theme_end=theme_end,
+            regulation=regulation,
         )
 
 

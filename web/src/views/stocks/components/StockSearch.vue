@@ -44,8 +44,7 @@ function onFocus() {
   emit('focus')
 }
 
-function onInput(event: Event) {
-  const value = (event.target as HTMLInputElement).value
+function onInput(value: string) {
   emit('update:query', value)
   if (value.trim()) open.value = true
 }
@@ -69,9 +68,10 @@ defineExpose({ rootEl, close })
 
 <template>
   <div class="terminal-search" ref="rootEl">
-    <input
-      class="input"
-      :value="query"
+    <el-input
+      :model-value="query"
+      size="small"
+      class="terminal-search-input"
       placeholder="代码 / 名称 / 拼音首字母"
       @input="onInput"
       @focus="onFocus"
@@ -103,14 +103,14 @@ defineExpose({ rootEl, close })
         </div>
       </div>
       <div class="terminal-search-foot">
-        <label class="terminal-search-check">
-          <input
-            type="checkbox"
-            :checked="includeDelisted"
-            @change="emit('update:includeDelisted', ($event.target as HTMLInputElement).checked)"
-          />
+        <el-checkbox
+          :model-value="includeDelisted"
+          size="small"
+          class="terminal-search-check"
+          @update:model-value="emit('update:includeDelisted', $event)"
+        >
           包含退市
-        </label>
+        </el-checkbox>
         <span>280ms 防抖 · Enter 选第一条</span>
       </div>
     </div>
@@ -121,7 +121,7 @@ defineExpose({ rootEl, close })
 .terminal-search {
   position: relative; flex: 0 1 240px; min-width: 170px;
 
-  .input { width: 100%; padding: 7px 10px; font-size: 12px; }
+  .terminal-search-input { width: 100%; }
 }
 .terminal-search-results {
   position: absolute; left: 0; top: calc(100% + 6px);
@@ -158,9 +158,9 @@ defineExpose({ rootEl, close })
   background: #0e1930; color: var(--muted); font-size: 10px;
 }
 .terminal-search-check {
-  display: inline-flex; align-items: center; gap: 5px; cursor: pointer; white-space: nowrap;
+  margin-right: 0;
 
-  input { accent-color: var(--accent); }
+  :deep(.el-checkbox__label) { font-size: 10px; color: var(--muted); }
 }
 
 @media (max-width: 900px) {

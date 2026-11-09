@@ -14,6 +14,9 @@ from qd.strategies.base import StrategyContext
 
 _EMPTY = pd.DataFrame()
 
+# 监管禁买状态：与 strategies.base.REG_FORBIDDEN_STATES 保持一致
+_FORBIDDEN_STATES = ("严重异常", "停牌核查", "重点监控")
+
 _LEGACY_THEMES_SQL = (
     "SELECT * FROM theme_daily WHERE date BETWEEN ? AND ? "
     "AND COALESCE(theme_source, '') <> 'concept' ORDER BY date"
@@ -43,6 +46,20 @@ def _normalize_keys(frame: pd.DataFrame) -> pd.DataFrame:
 def _text_series(values: pd.Series) -> pd.Series:
     """向量化清洗文本列（等价于逐元素 ``_text``，但避免百万次 Python 调用）。"""
     return values.fillna("").astype(str).str.strip().replace({"nan": "", "None": ""})
+
+
+def _flag(value: Any) -> bool:
+    """把 DuckDB/pandas 布尔、0/1、true/false 文本统一成 bool。"""
+    if value is None:
+        return False
+    try:
+        if pd.isna(value):
+            return False
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "y")
+    return bool(value)
 
 
 def _fill(out: pd.DataFrame, column: str, incoming: pd.Series) -> pd.Series:
@@ -179,6 +196,7 @@ class MarketData:
     membership_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
     catchup_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
     identity_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
+    regulation_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
     theme_end_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
     v2_active: bool = False
     theme_end_by_id: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
@@ -289,10 +307,20 @@ class MarketData:
             )
         except Exception:  # noqa: BLE001 - 表未建时按无定位标签处理
             identity = pd.DataFrame()
+        try:
+            # Task 8：按 as-of 读取监管日表，供候选过滤与指标统计
+            regulation = db.query(
+                "SELECT date, code, reg_state, is_black_room, trade_forbidden, "
+                "black_room_until, anchor_health FROM stock_regulation_daily "
+                "WHERE date BETWEEN ? AND ? ORDER BY date",
+                (window_start, end),
+            )
+        except Exception:  # noqa: BLE001 - 表未建时按无监管处理
+            regulation = pd.DataFrame()
 
         for frame in (
             features, v2_strength, v2_roles, v2_mainline, v2_lifecycle, v2_membership,
-            anchors, index, auction, v2_catchup, identity,
+            anchors, index, auction, v2_catchup, identity, regulation,
         ):
             if not frame.empty and "date" in frame.columns:
                 frame["date"] = frame["date"].astype(str).str[:10]
@@ -394,6 +422,16 @@ class MarketData:
             identity_by_date = {
                 str(d): g.reset_index(drop=True) for d, g in identity.groupby("date", sort=True)
             }
+        regulation_clean = regulation.copy() if not regulation.empty else _EMPTY
+        if not regulation_clean.empty:
+            if "code" in regulation_clean.columns:
+                regulation_clean["code"] = _text_series(regulation_clean["code"])
+        regulation_by_date: dict[str, pd.DataFrame] = {}
+        if not regulation_clean.empty:
+            regulation_by_date = {
+                str(d): g.reset_index(drop=True)
+                for d, g in regulation_clean.groupby("date", sort=True)
+            }
         theme_end_by_date: dict[str, pd.DataFrame] = {}
         for day in all_dates:
             active = [
@@ -421,6 +459,7 @@ class MarketData:
             membership_by_date=membership_by_date,
             catchup_by_date=catchup_by_date,
             identity_by_date=identity_by_date,
+            regulation_by_date=regulation_by_date,
             theme_end_by_date=theme_end_by_date,
             v2_active=v2_active,
             theme_end_by_id=theme_end_by_id,
@@ -433,6 +472,26 @@ class MarketData:
 
     def auction(self, date: str, code: str) -> dict | None:
         return self.auction_by_date.get(str(date)[:10], {}).get(str(code))
+
+    def is_trade_forbidden(self, date: str, code: str) -> bool:
+        """监管股禁买（as-of）：只读 date 当日监管行，再退回定位行，禁止未来数据。"""
+        day = str(date)[:10]
+        target = str(code).strip()
+        for frame in (
+            self.regulation_by_date.get(day),
+            self.identity_by_date.get(day),
+        ):
+            if frame is None or frame.empty or "code" not in frame.columns:
+                continue
+            hit = frame[frame["code"].astype(str) == target]
+            if hit.empty:
+                continue
+            row = hit.iloc[0]
+            if _flag(row.get("trade_forbidden")) or _flag(row.get("is_black_room")):
+                return True
+            if _text(row.get("reg_state")) in _FORBIDDEN_STATES:
+                return True
+        return False
 
     def theme_ended(self, theme: str, date: str) -> bool:
         """题材是否处于终结窗口（end_date ≤ date ≤ exit_only_until）；名称或 ID 均可命中。"""
@@ -499,4 +558,5 @@ class MarketData:
             index_returns=index_returns,
             identity=self.identity_by_date.get(date, _EMPTY),
             theme_end=self.theme_end_by_date.get(date, _EMPTY),
+            regulation=self.regulation_by_date.get(date, _EMPTY),
         )

@@ -365,6 +365,30 @@ def refresh_stock_identity(
     typer.echo(json.dumps(result, ensure_ascii=False, default=str))
 
 
+@app.command("refresh-stock-regulation")
+def refresh_stock_regulation(
+    start: str = typer.Option("2023-01-01", help="开始日期"),
+    end: str = typer.Option("latest", help="结束日期，latest=最新特征日"),
+    warmup_days: int = typer.Option(20, help="向前多读的交易日数（10/30 日偏离与事件窗口）"),
+) -> None:
+    """只重算监管状态（异动事件/严重异常/停牌核查/重点监控），不重跑个股特征。"""
+    from qd.features.regulation import rebuild_stock_regulation as run
+
+    cfg, db = _db()
+    if end == "latest":
+        latest = db.query("SELECT MAX(date) AS date FROM stock_daily_features")
+        end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            latest = db.query("SELECT MAX(date) AS date FROM trade_calendar")
+            end = "" if latest.empty else str(latest.iloc[0]["date"])[:10]
+        if not end:
+            from qd.utils.calendar import now_cn
+
+            end = now_cn().date().isoformat()
+    result = run(db, start, end, warmup_days=warmup_days)
+    typer.echo(json.dumps(result, ensure_ascii=False, default=str))
+
+
 @app.command("refresh-theme-end")
 def refresh_theme_end(
     start: str = typer.Option("2023-01-01", help="开始日期"),
@@ -850,6 +874,25 @@ def auction_decisions_cmd(
     date = date or now_cn().date().isoformat()
     plan = plan_date or latest_signals_date(db, date)
     result = build_decisions(db, cfg, date, plan_date=plan, write=False)
+    typer.echo(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+
+
+@app.command("archive-minutes")
+def archive_minutes_cmd(
+    date: str = typer.Option("", help="交易日 YYYY-MM-DD，默认今天"),
+    limit: int = typer.Option(0, help="只归档前 N 只（联调用，0=全市场）"),
+    interval: float = typer.Option(-1.0, help="逐只请求间隔秒；<0 用配置值"),
+    force: bool = typer.Option(False, help="忽略已完成标记，强制重拉"),
+) -> None:
+    """收盘后全市场 1 分钟分时 + 竞价归档；运行前请先停止 serve，避免 DuckDB 写入锁冲突。"""
+    from qd.sync.minute_archive import archive_minute_day
+
+    cfg, db = _db()
+    cfg_interval = (cfg.get("schedule", {}) or {}).get("minute_archive_interval", 0.2)
+    result = archive_minute_day(
+        db, cfg, date or None, limit=limit or None,
+        interval=cfg_interval if interval < 0 else interval, force=force,
+    )
     typer.echo(json.dumps(result, ensure_ascii=False, indent=2, default=str))
 
 

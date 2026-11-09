@@ -73,10 +73,14 @@ const emit = defineEmits<{
                 · 最高 {{ selectedThemeInfo.max_board || 0 }} 板
               </span>
             </div>
-            <label class="tiny muted theme-only20">
-              <input type="checkbox" :checked="only20cm" @change="emit('toggle-only20cm', ($event.target as HTMLInputElement).checked)" />
+            <el-checkbox
+              :model-value="only20cm"
+              size="small"
+              class="theme-only20"
+              @update:model-value="emit('toggle-only20cm', $event)"
+            >
               只看20cm
-            </label>
+            </el-checkbox>
           </div>
           <div class="scroll-y theme-stock-scroll">
             <table class="tbl theme-stock-table" v-if="filteredStocks.length">
@@ -170,7 +174,12 @@ const emit = defineEmits<{
   color: #fecaca; background: rgba(239, 68, 68, 0.16);
   border: 1px solid rgba(239, 68, 68, 0.38); font-size: 10px; line-height: 1.35;
 }
-.theme-only20 { display: flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap; }
+.theme-only20 {
+  margin-right: 0;
+  white-space: nowrap;
+
+  :deep(.el-checkbox__label) { font-size: 11px; color: var(--muted); }
+}
 .theme-stock-scroll { .scroll-area(560px); }
 .theme-stock-table {
   th, td { padding: 8px 9px; }

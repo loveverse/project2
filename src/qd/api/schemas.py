@@ -94,6 +94,7 @@ class DataSyncRequest(BaseModel):
     provider: str = "akshare"
     limit: int | None = None
     recent_days: int | None = None
+    include_gem_star: bool | None = None
 
 
 class BacktestRequest(BaseModel):
@@ -105,5 +106,7 @@ class BacktestRequest(BaseModel):
     max_positions: int | None = None
     max_per_theme: int | None = None
     slippage_bps: float | None = None
+    allow_weak_trade: bool | None = None
+    include_gem_star: bool | None = None
     strategies: dict[str, bool] | None = None
     overrides: dict[str, Any] = Field(default_factory=dict)

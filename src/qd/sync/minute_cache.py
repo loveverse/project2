@@ -343,6 +343,28 @@ def _upsert_open_auction(db: Database, code: str, date: str, frame: pd.DataFrame
         log.warning("竞价归档失败 %s %s: %s", code, date, exc)
 
 
+def _read_open_auction(db: Database, code: str, date: str) -> pd.DataFrame:
+    """读取已归档的早盘竞价；优先逐 tick 表，旧数据回退 auction_snapshots。"""
+    try:
+        frame = db.query(
+            "SELECT ts, price, volume, amount FROM stock_auction_bars "
+            "WHERE code = ? AND date = ? AND segment = 'open' ORDER BY ts",
+            (code, date),
+        )
+    except Exception:  # noqa: BLE001 - 缺表时回退快照
+        frame = pd.DataFrame(columns=AUCTION_COLS)
+    if not frame.empty:
+        return frame
+    try:
+        return db.query(
+            "SELECT ts, price, volume, amount FROM auction_snapshots "
+            "WHERE date = ? AND code = ? ORDER BY ts",
+            (date, code),
+        )
+    except Exception:  # noqa: BLE001
+        return pd.DataFrame(columns=AUCTION_COLS)
+
+
 def _open_auction(db: Database, code: str, date: str, provider) -> dict:
     provider = provider or minute_provider
     today = now_cn().date().isoformat()
@@ -359,28 +381,16 @@ def _open_auction(db: Database, code: str, date: str, provider) -> dict:
         if frame is not None and not frame.empty:
             _upsert_open_auction(db, code, date, frame)
             block.update(available=True, points=_auction_points(frame))
-        else:
-            block["reason"] = NO_OPEN_AUCTION_REASON
+            return block
+        # 数据源不可用时回退收盘归档（全市场归档任务会写入 09:25 竞价结果）
+        cached = _read_open_auction(db, code, date)
+        if not cached.empty:
+            block.update(available=True, points=_auction_points(cached))
+            return block
+        block["reason"] = NO_OPEN_AUCTION_REASON
         return block
 
-    frame = pd.DataFrame(columns=AUCTION_COLS)
-    try:
-        frame = db.query(
-            "SELECT ts, price, volume, amount FROM stock_auction_bars "
-            "WHERE code = ? AND date = ? AND segment = 'open' ORDER BY ts",
-            (code, date),
-        )
-    except Exception:  # noqa: BLE001 - 缺表时回退快照
-        frame = pd.DataFrame(columns=AUCTION_COLS)
-    if frame.empty:
-        try:
-            frame = db.query(
-                "SELECT ts, price, volume, amount FROM auction_snapshots "
-                "WHERE date = ? AND code = ? ORDER BY ts",
-                (date, code),
-            )
-        except Exception:  # noqa: BLE001
-            frame = pd.DataFrame(columns=AUCTION_COLS)
+    frame = _read_open_auction(db, code, date)
     if frame.empty:
         block["reason"] = HISTORY_OPEN_AUCTION_REASON
     else:

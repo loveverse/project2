@@ -23,11 +23,17 @@ import pandas as pd
 from qd.features.ladder import first_seal_minutes
 from qd.features.mainline import TIER_RETREAT
 from qd.features.theme_roles import (
+    ROLE_ANCHOR,
     ROLE_CATCHUP,
+    ROLE_EMOTION,
     ROLE_FOLLOWER,
     ROLE_FRONT,
     ROLE_MID,
     ROLE_PIONEER,
+    ROLE_SUPPLEMENT,
+    ROLE_THEME,
+    ROLE_THEME_EMOTION,
+    ROLE_TREND,
     _date_text,
     _empty,
     _norm_code,
@@ -45,8 +51,12 @@ from qd.utils.calendar import to_date
 log = get_logger("features.stock_identity")
 
 IDENTITY_TOTAL = "总龙"
-IDENTITY_CROSS = "穿越龙"
+IDENTITY_THEME = "题材龙"
 IDENTITY_SECTOR = "板块龙"
+IDENTITY_EMOTION = "情绪龙"
+IDENTITY_TREND = "趋势龙"
+IDENTITY_SUPPLEMENT = "补涨龙"
+IDENTITY_CROSS = "穿越龙"
 IDENTITY_EARLY = "先于"
 IDENTITY_CARD = "卡位"
 IDENTITY_PIONEER = "情绪先锋"
@@ -59,17 +69,35 @@ IDENTITY_ANOMALY = "绕异动"
 
 IDENTITY_PRIORITY = {
     IDENTITY_TOTAL: 1,
-    IDENTITY_CROSS: 2,
+    IDENTITY_THEME: 2,
     IDENTITY_SECTOR: 3,
-    IDENTITY_EARLY: 4,
-    IDENTITY_CARD: 5,
-    IDENTITY_PIONEER: 6,
-    IDENTITY_FRONT: 7,
-    IDENTITY_MID: 8,
-    IDENTITY_CATCHUP: 9,
-    IDENTITY_FOLLOWER: 10,
-    IDENTITY_COMPANION: 11,
-    IDENTITY_ANOMALY: 12,
+    IDENTITY_EMOTION: 4,
+    IDENTITY_TREND: 5,
+    IDENTITY_SUPPLEMENT: 6,
+    IDENTITY_CROSS: 7,
+    IDENTITY_EARLY: 8,
+    IDENTITY_CARD: 9,
+    IDENTITY_PIONEER: 10,
+    IDENTITY_FRONT: 11,
+    IDENTITY_MID: 12,
+    IDENTITY_CATCHUP: 13,
+    IDENTITY_FOLLOWER: 14,
+    IDENTITY_COMPANION: 15,
+    IDENTITY_ANOMALY: 16,
+}
+
+# 角色 → 定位：题材龙/情绪龙复合角色同时给两个标签；锚定/监管不占主定位
+ROLE_IDENTITY_MAP = {
+    ROLE_THEME: (IDENTITY_THEME,),
+    ROLE_EMOTION: (IDENTITY_EMOTION,),
+    ROLE_THEME_EMOTION: (IDENTITY_THEME, IDENTITY_EMOTION),
+    ROLE_TREND: (IDENTITY_TREND,),
+    ROLE_SUPPLEMENT: (IDENTITY_SUPPLEMENT,),
+    ROLE_PIONEER: (IDENTITY_PIONEER,),
+    ROLE_FRONT: (IDENTITY_FRONT,),
+    ROLE_MID: (IDENTITY_MID,),
+    ROLE_CATCHUP: (IDENTITY_CATCHUP,),
+    ROLE_FOLLOWER: (IDENTITY_FOLLOWER,),
 }
 
 IDENTITY_COLS = [
@@ -77,6 +105,31 @@ IDENTITY_COLS = [
     "identities", "primary_identity",
     "is_early", "is_cross", "is_anomaly_ok",
     "leader_state", "confidence", "evidence_json",
+    "cycle_peak_boards", "cycle_zt_count", "cycle_dt_count", "cycle_dt_pre_reg",
+    "is_arbitrage", "appear_date", "appear_phase", "is_supplement",
+    "is_launch_leader", "leader_divergence_date",
+    "reg_state", "is_black_room", "black_room_until", "trade_forbidden", "anchor_health",
+    "next_zt_severe", "next_zt_reason",
+]
+
+_ROLE_BASE_COLS = [
+    "date", "theme_id", "code", "name", "role", "role_rank", "proxy", "metrics_json",
+    "cycle_id", "cycle_start_date", "role_event",
+]
+_ROLE_CYCLE_COLS = [
+    "theme_launch_date", "appear_date", "appear_lag", "appear_phase",
+    "leader_divergence_date", "is_launch_leader", "is_supplement",
+    "height_exceeds_incumbent", "cycle_peak_boards", "cycle_zt_count",
+    "cycle_dt_count", "cycle_dt_pre_reg", "cycle_first_zt_date",
+    "cycle_max_drawdown", "is_arbitrage", "incumbent_code", "incumbent_peak_boards",
+]
+_REGULATION_COLS = [
+    "date", "code", "reg_state", "is_black_room", "black_room_until",
+    "trade_forbidden", "anchor_health", "next_zt_severe", "next_zt_reason",
+]
+_REGULATION_LEGACY_COLS = [
+    "date", "code", "reg_state", "is_black_room", "black_room_until",
+    "trade_forbidden", "anchor_health",
 ]
 
 EARLY_MAX_LEAD = 3
@@ -331,6 +384,24 @@ def assign_identities(
                 "seal_amount": _num(metrics.get("seal_amount")),
                 "float_market_cap": _num(metrics.get("float_market_cap")),
                 "first_seal": _text(metrics.get("first_seal_time")),
+                # Task 2：周期、出现时间与监管字段（角色行未提供时取默认值）
+                "cycle_peak_boards": int(_num(row.get("cycle_peak_boards"))),
+                "cycle_zt_count": int(_num(row.get("cycle_zt_count"))),
+                "cycle_dt_count": int(_num(row.get("cycle_dt_count"))),
+                "cycle_dt_pre_reg": int(_num(row.get("cycle_dt_pre_reg"))),
+                "is_arbitrage": _truthy(row.get("is_arbitrage")),
+                "appear_date": _date_text(row.get("appear_date")),
+                "appear_phase": _text(row.get("appear_phase")),
+                "is_supplement": _truthy(row.get("is_supplement")),
+                "is_launch_leader": _truthy(row.get("is_launch_leader")),
+                "leader_divergence_date": _date_text(row.get("leader_divergence_date")),
+                "reg_state": _text(row.get("reg_state")),
+                "is_black_room": _truthy(row.get("is_black_room")),
+                "black_room_until": _date_text(row.get("black_room_until")),
+                "trade_forbidden": _truthy(row.get("trade_forbidden")),
+                "anchor_health": _text(row.get("anchor_health")),
+                "next_zt_severe": _truthy(row.get("next_zt_severe")),
+                "next_zt_reason": _text(row.get("next_zt_reason")),
             }
         )
     if not universe:
@@ -447,18 +518,24 @@ def assign_identities(
             },
         )
 
-    # 2) 总龙 / 板块龙：直接取双轨结果
+    # 2) 总龙 / 板块龙 / 补涨龙：直接取双轨结果（补涨龙不得当成总龙）
+    dragon_identity_map = {
+        "总龙": IDENTITY_TOTAL,
+        "板块龙": IDENTITY_SECTOR,
+        "补涨龙": IDENTITY_SUPPLEMENT,
+    }
     for row in dragon_df.to_dict("records"):
         dragon_type = row["dragon_type"]
-        if dragon_type not in (IDENTITY_TOTAL, IDENTITY_SECTOR):
+        identity = dragon_identity_map.get(dragon_type)
+        if identity is None:
             continue
         key = (row["date"], row["theme_id"], row["code"])
         if key not in universe_keys:
             continue
         bucket = identities.setdefault(key, {})
-        if dragon_type in bucket:
+        if identity in bucket:
             continue
-        bucket[dragon_type] = {
+        bucket[identity] = {
             "reason": f"{row['date']} 选为{dragon_type}（{int(_num(row.get('boards')))} 板）",
             "boards": int(_num(row.get("boards"))),
             "leader_state": _text(row.get("leader_state")),
@@ -491,6 +568,10 @@ def assign_identities(
 
     for rec in universe:
         if rec["boards"] < 2 or rec["is_one_word"]:
+            continue
+        # 补涨/补涨龙/锚定监管只做跟随或锚定，不得额外产生穿越龙
+        role = _text(rec.get("role"))
+        if _truthy(rec.get("is_supplement")) or "补涨" in role or role == ROLE_ANCHOR:
             continue
         key = (rec["date"], rec["theme_id"])
         if _num(zt_by_key.get(key, 0.0)) < CROSS_MIN_ZT:
@@ -573,21 +654,57 @@ def assign_identities(
             },
         )
 
-    # 5) 角色直接映射
-    role_identity = (
+    # 5) 角色直接映射：题材龙/情绪龙/趋势龙/补涨龙 + 原有前排/中军等
+    legacy_role_identity = (
         (ROLE_PIONEER, IDENTITY_PIONEER),
         (ROLE_FRONT, IDENTITY_FRONT),
         (ROLE_MID, IDENTITY_MID),
-        (ROLE_CATCHUP, IDENTITY_CATCHUP),
         (ROLE_FOLLOWER, IDENTITY_FOLLOWER),
     )
     for rec in universe:
-        for role, identity in role_identity:
-            if role in rec["role"]:
+        role = _text(rec["role"])
+        if not role:
+            continue
+        if role == ROLE_ANCHOR:
+            # 锚定/监管不占主定位（总龙由 theme_dragon_daily 提供），但仍保留
+            # 启动期题材龙/情绪龙属性，避免监管把龙头降级成只有“总龙”。
+            if _truthy(rec.get("is_launch_leader")):
+                _add(
+                    (rec["date"], rec["theme_id"], rec["code"]),
+                    IDENTITY_THEME,
+                    {"reason": f"启动期龙头角色为 {role}"},
+                )
+                if (
+                    int(_num(rec.get("cycle_peak_boards"))) >= 3
+                    and int(_num(rec.get("cycle_dt_pre_reg"))) <= 1
+                    and not _truthy(rec.get("is_arbitrage"))
+                ):
+                    _add(
+                        (rec["date"], rec["theme_id"], rec["code"]),
+                        IDENTITY_EMOTION,
+                        {
+                            "reason": (
+                                f"启动期龙头 {int(_num(rec.get('cycle_peak_boards')))} 板、"
+                                f"监管前跌停 {int(_num(rec.get('cycle_dt_pre_reg')))} 次"
+                            )
+                        },
+                    )
+            continue
+        mapped = ROLE_IDENTITY_MAP.get(role)
+        if mapped:
+            for identity in mapped:
                 _add(
                     (rec["date"], rec["theme_id"], rec["code"]),
                     identity,
-                    {"reason": f"角色为 {rec['role']}"},
+                    {"reason": f"角色为 {role}"},
+                )
+            continue
+        for token, identity in legacy_role_identity:
+            if token in role:
+                _add(
+                    (rec["date"], rec["theme_id"], rec["code"]),
+                    identity,
+                    {"reason": f"角色为 {role}"},
                 )
 
     # 6) 伴生 / 跟风补充：与同题材同周期最高板（龙头）比较
@@ -749,6 +866,23 @@ def assign_identities(
                 "leader_state": leader_state,
                 "confidence": confidence,
                 "evidence_json": json.dumps(bucket, ensure_ascii=False) if bucket else "{}",
+                "cycle_peak_boards": rec["cycle_peak_boards"],
+                "cycle_zt_count": rec["cycle_zt_count"],
+                "cycle_dt_count": rec["cycle_dt_count"],
+                "cycle_dt_pre_reg": rec["cycle_dt_pre_reg"],
+                "is_arbitrage": rec["is_arbitrage"],
+                "appear_date": rec["appear_date"],
+                "appear_phase": rec["appear_phase"],
+                "is_supplement": rec["is_supplement"],
+                "is_launch_leader": rec["is_launch_leader"],
+                "leader_divergence_date": rec["leader_divergence_date"],
+                "reg_state": rec["reg_state"],
+                "is_black_room": rec["is_black_room"],
+                "black_room_until": rec["black_room_until"],
+                "trade_forbidden": rec["trade_forbidden"],
+                "anchor_health": rec["anchor_health"],
+                "next_zt_severe": rec["next_zt_severe"],
+                "next_zt_reason": rec["next_zt_reason"],
             }
         )
 
@@ -793,6 +927,65 @@ def _crop(frame: pd.DataFrame, start_iso: str, end_iso: str) -> pd.DataFrame:
     return frame[(dates >= start_iso) & (dates <= end_iso)].reset_index(drop=True)
 
 
+def _query_regulation(db, load_start: str, end_iso: str) -> pd.DataFrame:
+    """读取监管日表；旧库缺 next_zt 列时退回基础列（缺失字段走默认值）。"""
+    for cols in (_REGULATION_COLS, _REGULATION_LEGACY_COLS):
+        try:
+            frame = db.query(
+                f"SELECT {', '.join(cols)} FROM stock_regulation_daily "
+                "WHERE date BETWEEN ? AND ?",
+                (load_start, end_iso),
+            )
+            return pd.DataFrame() if frame is None else frame
+        except Exception as exc:  # noqa: BLE001 - 旧库缺列时退回基础列
+            log.warning("读取监管日表失败，尝试降级: %s", exc)
+    return pd.DataFrame()
+
+
+def _query_roles(db, load_start: str, end_iso: str) -> pd.DataFrame:
+    """读取角色表；旧库缺新增周期字段时退回基础列（缺失字段走默认值）。"""
+    full = [*_ROLE_BASE_COLS, *_ROLE_CYCLE_COLS]
+    try:
+        frame = db.query(
+            f"SELECT {', '.join(full)} FROM theme_role_daily WHERE date BETWEEN ? AND ?",
+            (load_start, end_iso),
+        )
+        return pd.DataFrame() if frame is None else frame
+    except Exception as exc:  # noqa: BLE001 - 旧库缺列时退回基础列
+        log.warning("读取角色表周期字段失败，退回基础列: %s", exc)
+    try:
+        frame = db.query(
+            f"SELECT {', '.join(_ROLE_BASE_COLS)} FROM theme_role_daily "
+            "WHERE date BETWEEN ? AND ?",
+            (load_start, end_iso),
+        )
+        return pd.DataFrame() if frame is None else frame
+    except Exception as exc:  # noqa: BLE001 - 缺表时返回空
+        log.warning("读取角色表失败: %s", exc)
+        return pd.DataFrame()
+
+
+def _attach_regulation(roles: pd.DataFrame, regulation: pd.DataFrame) -> pd.DataFrame:
+    """把监管日表按 (date, code) 映射到角色行，供 universe 携带。"""
+    if roles is None or roles.empty:
+        return roles
+    out = roles.copy()
+    out["date"] = out["date"].astype(str).str[:10]
+    if regulation is None or regulation.empty:
+        for col, default in (
+            ("reg_state", ""), ("is_black_room", False), ("black_room_until", ""),
+            ("trade_forbidden", False), ("anchor_health", ""),
+            ("next_zt_severe", False), ("next_zt_reason", ""),
+        ):
+            if col not in out.columns:
+                out[col] = default
+        return out
+    reg = regulation.copy()
+    reg["date"] = reg["date"].astype(str).str[:10]
+    reg = reg.drop_duplicates(["date", "code"], keep="last")
+    return out.merge(reg, on=["date", "code"], how="left", suffixes=("", "_reg"))
+
+
 def rebuild_stock_identity(
     db,
     start: str,
@@ -813,12 +1006,7 @@ def rebuild_stock_identity(
         "WHERE date BETWEEN ? AND ?",
         (load_start, end_iso),
     )
-    roles = _query(
-        db,
-        "SELECT date, theme_id, code, name, role, role_rank, proxy, metrics_json, "
-        "cycle_id, cycle_start_date FROM theme_role_daily WHERE date BETWEEN ? AND ?",
-        (load_start, end_iso),
-    )
+    roles = _query_roles(db, load_start, end_iso)
     strength = _query(
         db,
         "SELECT date, theme_id, theme_name, zt_count, max_board, confidence, leader_code "
@@ -848,6 +1036,9 @@ def rebuild_stock_identity(
         "FROM theme_end_daily WHERE date BETWEEN ? AND ?",
         (load_start, end_iso),
     )
+    # Task 1 监管日表；缺表时 _query 返回空，角色行监管字段走默认值
+    regulation = _query_regulation(db, load_start, end_iso)
+    roles = _attach_regulation(roles, regulation)
     calendar = _query(
         db,
         "SELECT date FROM trade_calendar WHERE date BETWEEN ? AND ? ORDER BY date",

@@ -6,6 +6,7 @@ import pandas as pd
 import pytest
 
 from qd.backtest import engine
+from qd.predict import daily_selection
 from qd.config import load_config
 from qd.predict.auction_adjust import apply_constraints, decide_action, proxy_decision
 from qd.risk.budget import evaluate_brakes
@@ -201,7 +202,7 @@ def _run_backtest(db, monkeypatch, auction_mode: str = "archive_first", entry_mo
 
         return [Candidate(**candidate)]
 
-    monkeypatch.setattr(engine, "collect", fake_collect)
+    monkeypatch.setattr(daily_selection, "collect", fake_collect)
     cfg = load_config()
     cfg["backtest"]["auction_mode"] = auction_mode
     return engine.run_backtest(db, cfg, start=DATES[0], end=DATES[-1], write=False)

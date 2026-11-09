@@ -144,6 +144,53 @@ def test_advice_stop_reduce_add(tmp_db):
     assert result["summary"]["STOP"] == 1
 
 
+def test_advice_regulated_holding_exits(tmp_db):
+    plan_date = "2024-01-04"
+    _seed(tmp_db, plan_date, [("600003", "监管候选", 9.0, "算力")], stage="发酵")
+    _seed(tmp_db, "2024-01-05", [("600000", "浦发银行", 11.0, "算力")], stage="发酵")
+    tmp_db.upsert(
+        "signals",
+        pd.DataFrame([{
+            "date": plan_date, "strategy": "dragon_capture", "code": "600003", "name": "监管候选",
+            "score": 80.0, "grade": "核心", "buy_condition": "", "ref_price": 9.0,
+            "stop_price": 8.5, "target_price": 10.0, "max_hold": 5, "priority": 1,
+            "reasons_json": "[]", "risks_json": "[]", "theme": "算力", "anchor_relation": "none",
+            "auction_state": "",
+        }]),
+        ["date", "strategy", "code", "name", "score", "grade", "buy_condition", "ref_price",
+         "stop_price", "target_price", "max_hold", "priority", "reasons_json", "risks_json",
+         "theme", "anchor_relation", "auction_state"],
+    )
+    tmp_db.upsert(
+        "stock_regulation_daily",
+        pd.DataFrame([
+            {
+                "date": "2024-01-05", "code": "600000", "reg_state": "严重异常",
+                "is_black_room": True, "trade_forbidden": True,
+            },
+            {
+                "date": plan_date, "code": "600003", "reg_state": "重点监控",
+                "is_black_room": True, "trade_forbidden": True,
+            },
+        ]),
+        ["date", "code", "reg_state", "is_black_room", "trade_forbidden"],
+    )
+    snap = _snapshot(
+        "2024-01-05",
+        [Holding("600000", "浦发银行", 1000, cost_price=10.0, stop_price=10.45, theme="算力")],
+        cash=89000.0,
+        total=100000.0,
+    )
+    enrich(tmp_db, snap)
+    result = build_advice(tmp_db, load_config(), snap, plan_date)
+    row = next(a for a in result["advice"] if a["code"] == "600000")
+    assert row["action"] == "EXIT"
+    assert row["target_shares"] == 0
+    assert "监管/重点监控" in row["reason"]
+    # 监管股不得作为新开仓候选
+    assert all(item["code"] != "600003" for item in result["openings"])
+
+
 def test_load_snapshot_roundtrip(tmp_db):
     _seed(tmp_db, "2024-01-05", [("600000", "浦发银行", 11.0, "算力")])
     snap = _snapshot("2024-01-05", [Holding("600000", "浦发银行", 1000, cost_price=10.0)], 89000.0, 100000.0)

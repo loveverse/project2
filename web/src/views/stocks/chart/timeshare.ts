@@ -70,8 +70,43 @@ export function buildTimeshareSeries(data: any): TimeshareSeries {
   }
 }
 
-export function timeshareChartOption(data: any) {
+function niceStep(raw: number) {
+  if (!Number.isFinite(raw) || raw <= 0) return 1
+  const unit = Math.pow(10, Math.floor(Math.log10(raw)))
+  const base = raw / unit
+  const norm = base <= 1 ? 1 : base <= 2 ? 2 : base <= 2.5 ? 2.5 : base <= 5 ? 5 : 10
+  return norm * unit
+}
+
+export function timeshareChartOption(data: any, limitPct = 0) {
   const series = buildTimeshareSeries(data)
+  const preclose = series.preclose && series.preclose > 0 ? series.preclose : 0
+  let priceMin: number | undefined
+  let priceMax: number | undefined
+  let priceStep: number | undefined
+  if (preclose > 0) {
+    if (limitPct > 0) {
+      // 按板块涨跌停价锁定坐标：主板 ±10%、创业板/科创板 ±20%、北交所 ±30%、ST ±5%
+      priceMin = Math.round(preclose * (1 - limitPct) * 100) / 100
+      priceMax = Math.round(preclose * (1 + limitPct) * 100) / 100
+      priceStep = (priceMax - priceMin) / 4
+    } else {
+      const values = [...series.prices, ...series.avgs].filter(
+        (value): value is number => value != null && value > 0
+      )
+      const high = values.length ? Math.max(...values) : preclose
+      const low = values.length ? Math.min(...values) : preclose
+      const span = Math.max(high - preclose, preclose - low, preclose * 0.01)
+      const pad = Math.max(span * 0.15, preclose * 0.005)
+      // 无涨跌停限制时，以昨收为对称中心并按“漂亮步长”取整
+      const half = span + pad
+      const step = niceStep(Math.max(half / 2.5, preclose * 0.002))
+      const n = Math.max(2, Math.ceil(half / step))
+      priceStep = step
+      priceMin = Number((preclose - n * step).toFixed(4))
+      priceMax = Number((preclose + n * step).toFixed(4))
+    }
+  }
   const markArea: any[] = []
   const spanArea = (span: [string, string], label: string) => ([
     {
@@ -108,17 +143,21 @@ export function timeshareChartOption(data: any) {
         const cat = series.cats[idx] || '-'
         const price = series.prices[idx]
         const avg = series.avgs[idx]
+        const pct = price != null && preclose > 0
+          ? `${(((price - preclose) / preclose) * 100).toFixed(2)}%`
+          : '-'
         return [
           `<b>${cat}</b>`,
-          `价格 ${price == null ? '-' : num(price, 2)}`,
-          `均价 ${avg == null ? '-' : num(avg, 2)}`,
+          `价格 ${price == null ? '-' : Number(price).toFixed(2)}`,
+          `涨跌幅 ${pct}`,
+          `均价 ${avg == null ? '-' : Number(avg).toFixed(2)}`,
           `成交量 ${series.volumes[idx] == null ? '-' : money(series.volumes[idx])}`
         ].join('<br/>')
       }
     },
     grid: [
-      { left: 56, right: 16, top: 12, height: '64%' },
-      { left: 56, right: 16, top: '78%', height: '14%' }
+      { left: 56, right: 56, top: 12, height: '64%' },
+      { left: 56, right: 56, top: '78%', height: '14%' }
     ],
     xAxis: [
       {
@@ -134,9 +173,32 @@ export function timeshareChartOption(data: any) {
     ],
     yAxis: [
       {
-        scale: true, gridIndex: 0,
-        axisLabel: { color: '#93a4bd', fontSize: 10 },
+        scale: !preclose, gridIndex: 0, min: priceMin, max: priceMax, interval: priceStep, splitNumber: 4,
+        axisLabel: {
+          color: '#93a4bd', fontSize: 10,
+          formatter: (value: any) => Number(value).toFixed(2)
+        },
         splitLine: { lineStyle: { color: 'rgba(148,163,184,0.10)' } }
+      },
+      {
+        gridIndex: 0, position: 'right', min: priceMin, max: priceMax, interval: priceStep, splitNumber: 4,
+        axisLabel: {
+          color: '#93a4bd', fontSize: 10,
+          formatter: (value: any) => {
+            if (preclose <= 0) return ''
+            const raw = ((Number(value) - preclose) / preclose) * 100
+            if (limitPct <= 0) return `${raw.toFixed(2)}%`
+            const limit = limitPct * 100
+            const near = (target: number) => Math.abs(Math.abs(raw) - target) <= 0.2
+            const shown = near(limit)
+              ? Math.sign(raw) * limit
+              : near(limit / 2)
+                ? Math.sign(raw) * (limit / 2)
+                : raw
+            return `${shown.toFixed(2)}%`
+          }
+        },
+        axisLine: { show: false }, axisTick: { show: false }, splitLine: { show: false }
       },
       {
         gridIndex: 1, name: '量',
@@ -165,7 +227,7 @@ export function timeshareChartOption(data: any) {
               lineStyle: { color: '#94a3b8', type: 'dashed', width: 1 },
               label: {
                 position: 'insideEndTop',
-                formatter: `昨收 ${num(series.preclose, 2)}`,
+                formatter: preclose > 0 ? `${num(preclose, 2)} / 0.00%` : `昨收 ${num(series.preclose, 2)}`,
                 color: '#93a4bd',
                 fontSize: 10
               },
@@ -187,7 +249,7 @@ export function timeshareChartOption(data: any) {
         name: '成交量',
         type: 'bar',
         xAxisIndex: 1,
-        yAxisIndex: 1,
+        yAxisIndex: 2,
         data: series.volumes.map((value, index) => ({
           value,
           itemStyle: { color: series.volumeColors[index] }

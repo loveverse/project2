@@ -92,6 +92,52 @@ def _seed(db) -> None:
         ["code", "date", "factor", "source", "quality"],
     )
 
+    regulation = [{
+        "date": "2024-12-31", "code": "600519", "name": "贵州茅台", "board": "sh",
+        "dev3": 12.5, "dev10": 105.2, "dev30": 230.0,
+        "abn_up_count_10d": 4, "abn_down_count_10d": 0, "abn_direction": "up",
+        "reg_state": "重点监控", "is_severe": True, "is_suspended": False,
+        "is_watch": True, "is_black_room": True, "trade_forbidden": True,
+        "reg_reason": "10日累计偏离", "monitor_start": "2024-12-16",
+        "monitor_until": "2024-12-31", "black_room_start": "2024-12-16",
+        "black_room_until": "2024-12-31", "anchor_health": "监管观察",
+        "next_zt_severe": True, "next_zt_reason": "明日涨停将触发第3次同向异动",
+        "evidence_json": "{}",
+    }]
+    db.upsert(
+        "stock_regulation_daily",
+        pd.DataFrame(regulation),
+        ["date", "code", "name", "board", "dev3", "dev10", "dev30", "abn_up_count_10d",
+         "abn_down_count_10d", "abn_direction", "reg_state", "is_severe", "is_suspended",
+         "is_watch", "is_black_room", "trade_forbidden", "reg_reason", "monitor_start",
+         "monitor_until", "black_room_start", "black_room_until", "anchor_health",
+         "next_zt_severe", "next_zt_reason", "evidence_json"],
+    )
+
+    identity = [{
+        "date": "2024-12-31", "theme_id": "BK1128", "theme_name": "机器人",
+        "code": "600519", "name": "贵州茅台",
+        "identities": '["总龙", "题材龙", "情绪龙"]', "primary_identity": "总龙",
+        "is_early": True, "is_cross": False, "is_anomaly_ok": False,
+        "leader_state": "确认", "confidence": "exact", "evidence_json": "{}",
+        "reg_state": "重点监控", "is_black_room": True, "black_room_until": "2024-12-31",
+        "trade_forbidden": True, "cycle_peak_boards": 6, "cycle_zt_count": 7,
+        "cycle_dt_count": 2, "cycle_dt_pre_reg": 0, "is_arbitrage": False,
+        "appear_date": "2024-10-16", "appear_phase": "启动期", "is_supplement": False,
+        "is_launch_leader": True, "leader_divergence_date": "2024-10-26",
+        "anchor_health": "监管观察",
+    }]
+    db.upsert(
+        "stock_identity_daily",
+        pd.DataFrame(identity),
+        ["date", "theme_id", "theme_name", "code", "name", "identities", "primary_identity",
+         "is_early", "is_cross", "is_anomaly_ok", "leader_state", "confidence", "evidence_json",
+         "reg_state", "is_black_room", "black_room_until", "trade_forbidden",
+         "cycle_peak_boards", "cycle_zt_count", "cycle_dt_count", "cycle_dt_pre_reg",
+         "is_arbitrage", "appear_date", "appear_phase", "is_supplement", "is_launch_leader",
+         "leader_divergence_date", "anchor_health"],
+    )
+
 
 @pytest.fixture()
 def client(tmp_db, monkeypatch):
@@ -196,6 +242,26 @@ def test_profile_basic_fields(client):
     assert body["return_1y"] == pytest.approx(50.0)
     assert body["return_3y"] is None
 
+    regulation = body["regulation"]
+    assert isinstance(regulation, dict)
+    assert regulation["reg_state"] == "重点监控"
+    assert regulation["is_black_room"] is True
+    assert regulation["trade_forbidden"] is True
+    assert regulation["dev10"] == pytest.approx(105.2)
+    assert regulation["monitor_until"] == "2024-12-31"
+    assert regulation["next_zt_severe"] is True
+    assert "同向异动" in regulation["next_zt_reason"]
+
+    cycle = body["cycle"]
+    assert isinstance(cycle, dict)
+    assert cycle["theme_name"] == "机器人"
+    assert cycle["identities"] == ["总龙", "题材龙", "情绪龙"]
+    assert cycle["primary_identity"] == "总龙"
+    assert cycle["cycle_peak_boards"] == 6
+    assert cycle["cycle_zt_count"] == 7
+    assert cycle["appear_phase"] == "启动期"
+    assert cycle["is_black_room"] is True
+
 
 def test_profile_without_factors(client):
     body = client.get("/api/stocks/600003/profile").json()
@@ -213,6 +279,8 @@ def test_profile_delisted_and_empty_bars(client):
     assert empty["bar_count"] == 0
     assert empty["last_close"] is None
     assert empty["return_1y"] is None
+    assert empty["regulation"] == {}
+    assert empty["cycle"] == {}
 
 
 @pytest.mark.parametrize("code", ["999999", "abc", "60051"])

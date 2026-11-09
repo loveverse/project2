@@ -1,0 +1,574 @@
+# 短线知识库（单一事实源）
+# 说明：本文件是短线交易知识的唯一配置源，代码读取龙头、监管与仓位阈值，
+# 前端提供只读知识页。口径为淘股吧常识与交易所公开规则的近似整理，
+# 不宣称与交易所官方口径完全一致；规则变化时优先修改本文件。
+# applies_to 仅允许 code（代码规则）或 manual（人工参考）。
+version: "2026.1"
+updated_at: "2026-11-06"
+
+# 龙头结构阈值：代码优先读取此处，缺失时回退 leader_structure.py 内置默认值。
+# 该分区为可选分区，不属于 REQUIRED_SECTIONS。
+thresholds:
+  launch_window: 3
+  emotion_min_peak: 3
+  emotion_max_cap: 15000000000
+  emotion_min_turnover: 8.0
+  emotion_max_dt_pre_reg: 1
+  trend_max_drawdown: 0.18
+  trend_min_amount_5d: 300000000
+  trend_min_cap: 8000000000
+  trend_min_turnover: 3.0
+  trend_max_turnover: 20.0
+  trend_accel_gain: 0.50
+  strong_theme_zt: 5
+  arbitrage_min_dt: 2
+  arbitrage_dt_ratio: 0.34
+
+leader_types:
+  - id: total_dragon
+    name: 总龙
+    definition: 当期市场唯一的总龙头，代表市场最高空间与赚钱效应上限，通常同时是题材龙与情绪龙。
+    identification: 启动期定龙头，按周期最高板、累计涨停、监管前跌停、出现时间综合排序；断板或进监管不摘帽，只转为锚定。出现时间晚于龙头分歧的票，必须高度严格超过原龙头并封板确认才可挑战。
+    priority: 1
+    tradable: true
+    applies_to: code
+    tags: [核心, 市场]
+  - id: cycle_dragon
+    name: 周期龙
+    definition: 一个情绪周期内的主升龙头，周期启动最早、周期内板数最高，周期结束即失效。
+    identification: 以周期启动日与周期峰值板数为准；同一周期只保留一只周期龙，不按单日分数更换。
+    priority: 2
+    tradable: true
+    applies_to: manual
+    tags: [周期]
+  - id: space_dragon
+    name: 空间龙
+    definition: 打开市场连板高度、决定短线空间上限的标的。
+    identification: 连板高度全市场第一并封板，能带动同题材或同梯队晋级；常与总龙重合，不单独作为加分项。
+    priority: 3
+    tradable: true
+    applies_to: manual
+    tags: [空间]
+  - id: theme_dragon
+    name: 题材龙
+    definition: 题材启动窗口内高度最高、启动最早、带动性最强的核心，负责题材情绪与空间。
+    identification: 启动窗口为题材启动后前 3 个交易日；窗口内按首板时间、周期峰值、分歧抗跌排序。窗口后出现的票默认补涨，除非高度严格超过原龙头。
+    priority: 4
+    tradable: true
+    applies_to: code
+    tags: [题材, 核心]
+  - id: emotion_dragon
+    name: 情绪龙
+    definition: 题材龙的游资连板子类型，负责情绪与空间，通常为小中盘高换手标的。
+    identification: 启动期；周期峰值至少 3 板且在启动期排名前 2；流通市值不超过 150 亿；周期平均换手不低于 8%；首板不晚于题材启动后 1 个交易日，或多数涨停日首封不晚于 10:00；监管前跌停不超过 1 次；与趋势龙互斥。
+    priority: 5
+    tradable: true
+    applies_to: code
+    tags: [情绪, 游资]
+  - id: trend_dragon
+    name: 趋势龙
+    definition: 启动期的容量核心，大市值大成交额、沿均线上行，负责承接大资金。
+    identification: 启动期；5 日平均成交额不低于 3 亿、流通市值不低于 80 亿；收盘价在 MA5 上方且 MA5 高于 MA10、MA10 高于 MA20，或最近 10 日至少 80% 收盘在 MA10 上方；周期最大回撤不超过 15%；5 日平均换手在 3% 到 20% 之间；不要求最高连板。
+    priority: 6
+    tradable: true
+    applies_to: code
+    tags: [趋势, 容量]
+  - id: branch_dragon
+    name: 分支龙
+    definition: 主线内部支线题材的龙头，只反映局部强势，不承担市场总龙职责。
+    identification: 支线题材当日涨停不少于 3 家且高度领先；仅用于知识库与展示，不参与主定位；主线走弱时分支龙容易一日游。
+    priority: 11
+    tradable: true
+    applies_to: manual
+    tags: [分支, 展示]
+  - id: supplement_dragon
+    name: 补涨龙
+    definition: 龙头首次分歧后，补涨梯队中高度最高的标的。
+    identification: 出现于分歧期或延续期；周期高度不超过原龙头；同题材补涨中高度最高者；不得成为总龙、板块龙、题材龙、情绪龙、趋势龙。
+    priority: 7
+    tradable: true
+    applies_to: code
+    tags: [补涨, 分歧后]
+  - id: supplement
+    name: 补涨
+    definition: 龙头分歧后出现的跟涨模仿票，身份低于补涨龙。
+    identification: 出现时间晚于龙头首次分歧且高度未超过原龙头；只适合低位补涨首板或套利，不承担龙头锚定。
+    priority: 15
+    tradable: true
+    applies_to: code
+    tags: [补涨, 低位]
+  - id: cross_dragon
+    name: 穿越龙
+    definition: 穿越旧题材终结、在新题材继续走强的龙头。
+    identification: 旧题材已终结且新题材处于启动期，或高度严格超过原龙头；否则只能算补涨。
+    priority: 8
+    tradable: true
+    applies_to: code
+    tags: [穿越, 跨题材]
+  - id: prior_dragon
+    name: 先于龙
+    definition: 早于题材启动或市场转暖先行涨停的身位股。
+    identification: 首板早于题材启动 1 到 2 个交易日且持续强势；先于是加分项，不保证成龙。
+    priority: 9
+    tradable: true
+    applies_to: code
+    tags: [先于, 身位]
+  - id: position_dragon
+    name: 卡位龙
+    definition: 龙头分歧窗口内卡住身位、争夺新龙头地位的标的。
+    identification: 分歧期涨停且高度接近或超过原龙头；超过必须当日封板确认，次日断板则回退补涨。
+    priority: 10
+    tradable: true
+    applies_to: code
+    tags: [卡位, 挑战]
+  - id: huddle_dragon
+    name: 抱团龙
+    definition: 资金抱团的大成交额核心，机构与游资合力的容量标的。
+    identification: 成交额与流通市值居前、回撤小、沿均线运行；常与趋势龙或中军重合；高位放量滞涨时降级。
+    priority: 12
+    tradable: true
+    applies_to: manual
+    tags: [抱团, 容量]
+  - id: node_dragon
+    name: 节点龙
+    definition: 情绪冰点或转折节点率先涨停、带动修复的标的。
+    identification: 出现在破局节点、转折节点或情绪修复节点；当日板块共振且次日有溢价；节点失败不恋战。
+    priority: 13
+    tradable: true
+    applies_to: manual
+    tags: [节点, 修复]
+  - id: strength_dragon
+    name: 强度龙
+    definition: 分时强度、封单、承接等强度指标领先的龙头。
+    identification: 同高度候选里强度分最高；只用于质量排序与证据，不能越过周期高度与出现时间。
+    priority: 14
+    tradable: true
+    applies_to: manual
+    tags: [强度, 排序]
+
+emotion_cycle:
+  - id: cycle_ice
+    name: 冰点
+    definition: 情绪周期最低迷阶段，亏钱效应极致，连板高度被压缩。
+    identification: 涨停家数少、跌停家数多、连板高度压到 2 到 3 板、昨日涨停溢价为负、炸板率高。
+    signals:
+      - 跌停家数明显多于涨停家数
+      - 连板高度压缩至 2 到 3 板
+      - 昨日涨停平均溢价为负
+      - 炸板率偏高，封板意愿弱
+    operation: 空仓或极轻仓试错，只做首板与低位 1进2 的确认机会，不做高位接力。
+    position_cap: 0.10
+    applies_to: manual
+    tags: [冰点, 防守]
+  - id: cycle_start
+    name: 启动
+    definition: 情绪从冰点回升、新题材开始发酵的初始阶段。
+    identification: 跌停明显减少、出现 3 板以上破局、首板数量回升、昨日涨停溢价转正。
+    signals:
+      - 跌停家数快速下降
+      - 出现 3 板以上空间板破局
+      - 首板数量与晋级率同步回升
+      - 昨日涨停平均溢价转正
+    operation: 试错新题材启动期龙头，优先分歧低吸，不追一致加速。
+    position_cap: 0.50
+    applies_to: manual
+    tags: [启动, 试错]
+  - id: cycle_ferment
+    name: 发酵
+    definition: 主线明确、赚钱效应扩散、连板梯队完整的主升阶段。
+    identification: 主线题材涨停家数扩散、梯队完整、龙头加速、补涨开始出现。
+    signals:
+      - 主线题材涨停家数持续增加
+      - 连板梯队完整，龙头与中军同步走强
+      - 龙头加速，补涨首板开始出现
+      - 市场成交额温和放大
+    operation: 持有龙头，分歧加仓，参与补涨首板，避免频繁换股。
+    position_cap: 0.70
+    applies_to: manual
+    tags: [发酵, 主升]
+  - id: cycle_climax
+    name: 高潮
+    definition: 情绪最亢奋阶段，涨停潮与一致加速同时出现。
+    identification: 涨停潮、空间板缩量加速、跟风杂毛齐涨、成交额显著放大。
+    signals:
+      - 涨停家数达到阶段峰值
+      - 空间板缩量一字或快速加速
+      - 跟风与杂毛补涨齐涨
+      - 成交额显著放大
+    operation: 不追一致，兑现为主，只保留核心龙头，仓位逐步下降。
+    position_cap: 0.40
+    applies_to: manual
+    tags: [高潮, 兑现]
+  - id: cycle_divergence
+    name: 分歧
+    definition: 龙头首次出现断板、炸板或大跌，资金开始分化的阶段。
+    identification: 龙头炸板或断板、跌停开始出现、高位股分化、补涨与龙头争夺身位。
+    signals:
+      - 龙头炸板或断板，换手显著放大
+      - 跌停家数开始增加
+      - 高位股分化，晋级率下降
+      - 补涨与卡位票开始争夺身位
+    operation: 降仓去弱留强，等待首阴低吸或弱转强确认，不接一致加速。
+    position_cap: 0.20
+    applies_to: manual
+    tags: [分歧, 降仓]
+  - id: cycle_retreat
+    name: 退潮
+    definition: 情绪周期结束、亏钱效应扩散的阶段。
+    identification: 龙头跌停、连板断层、跌停家数增加、昨日涨停大幅负溢价。
+    signals:
+      - 龙头跌停或连续大跌
+      - 连板高度断层，晋级率极低
+      - 跌停家数持续增加
+      - 昨日涨停平均溢价大幅为负
+    operation: 空仓，只卖不买，禁止退潮反抽接力。
+    position_cap: 0.00
+    applies_to: manual
+    tags: [退潮, 空仓]
+
+nodes:
+  - id: node_breakout
+    name: 破局节点
+    definition: 市场空间板突破前期高度压制、重新打开短线空间的节点。
+    identification: 空间板突破近 5 到 10 日最高连板并封住，跌停数不增加，指数与题材共振。
+    confirmations:
+      - 空间板突破近期高度并封板
+      - 竞价跌停数明显减少
+      - 高位活口次日有溢价
+      - 指数与题材共振，不出现单边拖累
+    operation: 确认后参与破局龙或先于龙，破局失败不接力。
+    applies_to: manual
+    tags: [节点, 破局]
+  - id: node_turning
+    name: 转折节点
+    definition: 情绪由退潮转向修复的分歧点，旧龙头止跌、新方向开始试错。
+    identification: 冰点后首日跌停减少、首板晋级率回升、前龙头止跌、出现新题材首板。
+    confirmations:
+      - 跌停家数连续两日下降
+      - 首板晋级率回升
+      - 前龙头止跌或出现反包
+      - 新题材出现 2 家以上首板
+    operation: 小仓位试错新题材，优先低位首板与 1进2，不重仓押注单一方向。
+    applies_to: manual
+    tags: [节点, 转折]
+  - id: node_repair
+    name: 情绪修复节点
+    definition: 退潮后赚钱效应恢复、昨日涨停溢价转正的节点。
+    identification: 昨日涨停溢价连续为正、连板高度回升、炸板率下降、新题材出现。
+    confirmations:
+      - 昨日涨停平均溢价连续为正
+      - 连板高度重新抬升
+      - 炸板率下降，封板质量改善
+      - 新题材出现并形成梯队
+    operation: 提升仓位做启动期龙头，确认修复失败则退回防守。
+    applies_to: manual
+    tags: [节点, 修复]
+
+ladder:
+  - id: ladder_leader
+    name: 龙头
+    definition: 梯队中身位最高、带动性最强的核心标的。
+    identification: 连板高度第一或周期峰值第一，分歧最抗跌，能带动同题材晋级。
+    operation: 只做龙头分歧低吸或弱转强，不追高位一致。
+    applies_to: manual
+    tags: [梯队, 核心]
+  - id: ladder_mid
+    name: 中军
+    definition: 题材内大市值、大成交额的容量核心，负责承接大资金。
+    identification: 流通市值与成交额居前，沿均线运行，回撤小，常与趋势龙重合。
+    operation: 趋势不破可持有，跌破 MA10 减仓。
+    applies_to: manual
+    tags: [梯队, 容量]
+  - id: ladder_front
+    name: 前排
+    definition: 仅次于龙头的强势股，通常 2 板以上，负责助攻与卡位。
+    identification: 板高仅次于龙头，首封时间早，封单与承接较好。
+    operation: 龙头分歧时观察前排能否卡位，失败不恋战。
+    applies_to: manual
+    tags: [梯队, 助攻]
+  - id: ladder_back
+    name: 后排
+    definition: 首板或低位跟涨的梯队成员，主要提供补涨与情绪扩散。
+    identification: 板高较低，跟随龙头与题材强度波动，独立逻辑弱。
+    operation: 只做题材强势时的低位补涨首板，不做后排接力。
+    applies_to: manual
+    tags: [梯队, 低位]
+  - id: ladder_supplement
+    name: 补涨
+    definition: 龙头分歧后出现的跟涨标的，用于承接溢出资金。
+    identification: 出现时间晚于龙头分歧，高度不超过原龙头，题材未终结。
+    operation: 低位补涨首板可做，仓位低于龙头，不承担锚定。
+    applies_to: manual
+    tags: [梯队, 补涨]
+  - id: ladder_follower
+    name: 跟风
+    definition: 没有独立逻辑、完全跟随龙头波动的标的。
+    identification: 无题材地位、无高度、无成交，龙头走弱时率先下跌。
+    operation: 不参与，只作为情绪观察样本。
+    applies_to: manual
+    tags: [梯队, 回避]
+  - id: ladder_junk
+    name: 杂毛
+    definition: 无题材、无身位、无成交的噪音标的。
+    identification: 涨停缺乏逻辑，封单弱，次日无溢价，常见于情绪高潮期普涨。
+    operation: 不看不做，避免被普涨行情误导。
+    applies_to: manual
+    tags: [梯队, 噪音]
+
+board_types:
+  - id: board_one_word
+    name: 一字板
+    definition: 开盘即涨停且全天未开板的板型。
+    identification: 竞价即封死，封单大、换手低，常见于重大利好或强一致。
+    operation: 排板需谨慎，重点看次日承接与开板换手，不在高位一字板追单。
+    applies_to: manual
+    tags: [板型, 一致]
+  - id: board_t_shape
+    name: T字板
+    definition: 开盘涨停后盘中开板、随后重新回封的板型。
+    identification: 分时开板后快速回封，换手较一字板充分，封单重新堆积。
+    operation: 观察回封速度与封单质量，回封弱则降低预期。
+    applies_to: manual
+    tags: [板型, 换手]
+  - id: board_turnover
+    name: 换手板
+    definition: 经过充分换手后封住涨停的板型。
+    identification: 盘中震荡换手后封板，成交额与换手率明显放大，筹码交换充分。
+    operation: 换手板更适合分歧低吸与弱转强，重点看封板后的承接。
+    applies_to: manual
+    tags: [板型, 换手]
+  - id: board_rotten
+    name: 烂板
+    definition: 反复开板、封单弱、收盘勉强封住的板型。
+    identification: 多次开板，封单反复撤换，尾盘回封勉强。
+    operation: 次日容易低开，弱转强可观察，否则不接力。
+    applies_to: manual
+    tags: [板型, 弱势]
+  - id: board_reversal
+    name: 反包
+    definition: 前一日断板或收阴，次日涨停收复前一日失地的板型。
+    identification: 次日高开或低开后快速涨停，收盘价覆盖前一日实体。
+    operation: 反包需要题材与情绪配合，确认封板后可轻仓参与。
+    applies_to: manual
+    tags: [板型, 修复]
+  - id: board_n_plus_n
+    name: N+N
+    definition: 连续涨停后调整若干日，再次涨停形成 N+N 结构的形态。
+    identification: 第一段涨停后横盘或回踩不破关键位，随后再度涨停启动。
+    operation: 二波启动确认后参与，跌破调整平台低点则放弃。
+    applies_to: manual
+    tags: [板型, 二波]
+  - id: board_first_yin
+    name: 首阴
+    definition: 连板龙头启动后首次收阴或首次断板的形态。
+    identification: 前期连续涨停，当日收阴或断板，但未出现连续跌停与板块崩塌。
+    operation: 首阴是观察分歧的窗口，次日不破关键位可低吸，破位则退出。
+    applies_to: manual
+    tags: [板型, 分歧]
+
+entry_patterns:
+  - id: entry_divergence_low_buy
+    name: 分歧低吸
+    definition: 龙头首次分歧回踩关键均线或平台时低吸的买点。
+    identification: 龙头分歧但未出现连续跌停，回踩 MA5 或 MA10 获得承接，板块仍有涨停助攻。
+    operation: 分批低吸，跌破分歧低点止损，不追高位一致。
+    applies_to: manual
+    tags: [买点, 分歧]
+  - id: entry_weak_to_strong
+    name: 弱转强
+    definition: 前一日表现弱势，次日竞价或分时明显转强的买点。
+    identification: 前一日烂板、断板或大阴，次日高开或低开后快速拉升，量能匹配。
+    operation: 竞价确认后轻仓参与，转强失败不补仓。
+    applies_to: manual
+    tags: [买点, 转强]
+  - id: entry_first_yin
+    name: 首阴
+    definition: 龙头首次收阴或断板后的低吸买点。
+    identification: 首阴当日未跌停，板块未崩塌，次日不破首阴低点。
+    operation: 次日承接确认后低吸，破位止损。
+    applies_to: manual
+    tags: [买点, 首阴]
+  - id: entry_second_wave
+    name: 二波
+    definition: 龙头或题材调整后再度启动的第二波买点。
+    identification: 第一波结束后调整不破关键平台，再度放量涨停启动。
+    operation: 二波启动确认后参与，跌破调整平台止损。
+    applies_to: code
+    tags: [买点, 二波]
+  - id: entry_one_to_two
+    name: 1进2
+    definition: 首板次日晋级 2 板的买点。
+    identification: 首板封板质量好，次日竞价高开且量能匹配，题材有助攻。
+    operation: 竞价确认后打板或半路，失败不接力。
+    applies_to: manual
+    tags: [买点, 晋级]
+  - id: entry_supplement_first_board
+    name: 补涨首板
+    definition: 龙头分歧后同题材低位首板的补涨买点。
+    identification: 题材未终结，低位股首次涨停，龙头仍有锚定作用。
+    operation: 轻仓参与，仓位低于龙头，题材转弱立即退出。
+    applies_to: code
+    tags: [买点, 补涨]
+  - id: entry_auction_confirm
+    name: 竞价确认
+    definition: 通过竞价高开幅度、量能与板块共振确认买点的前置条件。
+    identification: 竞价高开在合理区间，竞价量能匹配，板块内多数标的同步高开。
+    operation: 竞价确认后再下单，竞价不及预期则放弃。
+    applies_to: manual
+    tags: [买点, 竞价]
+
+exit_patterns:
+  - id: exit_blow_volume
+    name: 爆量
+    definition: 高位出现异常放量滞涨或炸板，资金分歧加剧的卖点。
+    identification: 成交额显著放大但股价滞涨或炸板，封单快速减少。
+    operation: 分批减仓，不等待二次确认。
+    applies_to: manual
+    tags: [卖点, 放量]
+  - id: exit_broken_board
+    name: 断板
+    definition: 连板龙头断板且次日无法反包的卖点。
+    identification: 当日未涨停，次日不能快速反包，板块助攻减少。
+    operation: 次日不能反包则卖出，不参与调整。
+    applies_to: manual
+    tags: [卖点, 断板]
+  - id: exit_ma10_break
+    name: 破MA10
+    definition: 趋势龙收盘跌破 MA10 的趋势卖点。
+    identification: 收盘价跌破 MA10 且次日不能收回，均线开始走平或拐头。
+    operation: 跌破即减仓，连续两日不收回清仓。
+    applies_to: manual
+    tags: [卖点, 趋势]
+  - id: exit_regulation
+    name: 监管
+    definition: 股票进入严重异常、停牌核查或重点监控的卖点。
+    identification: 触发严重异常、停牌核查或进入 10 个交易日重点监控。
+    operation: 进监管只锚定不交易，持仓者只卖不买，等待解除后再评估。
+    applies_to: manual
+    tags: [卖点, 监管]
+  - id: exit_retreat
+    name: 退潮
+    definition: 情绪进入退潮阶段、亏钱效应扩散的卖点。
+    identification: 龙头跌停、连板断层、跌停家数增加、昨日涨停溢价大幅为负。
+    operation: 清仓或只保留极轻仓，禁止逆势加仓。
+    applies_to: manual
+    tags: [卖点, 退潮]
+  - id: exit_rebound
+    name: 反抽
+    definition: 退潮期下跌后的技术性反抽卖点。
+    identification: 连续下跌后出现缩量反抽，板块无新首板，龙头未修复。
+    operation: 反抽只卖不买，不把反抽当二波。
+    applies_to: manual
+    tags: [卖点, 反抽]
+
+position_rules:
+  - id: position_main_uptrend
+    name: 主升
+    definition: 主升阶段（启动到发酵）的仓位上限。
+    identification: 主线明确、连板梯队完整、赚钱效应扩散。
+    operation: 可持有核心龙头与补涨，单票不超过总仓位的三分之一，保留现金应对分歧。
+    position_cap: 0.70
+    stages: [启动, 发酵]
+    applies_to: code
+    tags: [仓位, 主升]
+  - id: position_chaos
+    name: 混沌
+    definition: 情绪方向不明、主线缺失时的仓位上限。
+    identification: 题材轮动快、连板高度低、昨日涨停溢价反复。
+    operation: 只做低位首板与 1进2 试错，不重仓单一题材。
+    position_cap: 0.20
+    stages: [混沌, 分歧]
+    applies_to: code
+    tags: [仓位, 混沌]
+  - id: position_retreat
+    name: 退潮
+    definition: 退潮阶段的仓位上限。
+    identification: 龙头跌停、连板断层、跌停家数持续增加。
+    operation: 空仓或只卖不买，禁止反抽接力。
+    position_cap: 0.00
+    stages: [退潮]
+    applies_to: code
+    tags: [仓位, 退潮]
+  - id: position_regulation_watch
+    name: 监管观察
+    definition: 原龙头进入监管、题材进入监管观察期的仓位上限。
+    identification: 监管龙头重点监控后跌停 2 到 3 次，但题材仍有涨停或新首板。
+    operation: 监管股只锚定不交易；题材内只做低位 1进2 或补涨，不追高。
+    position_cap: 0.10
+    stages: [监管观察]
+    applies_to: code
+    tags: [仓位, 监管]
+
+regulation:
+  - id: reg_abnormal
+    name: 异常波动
+    definition: 连续 3 个交易日累计偏离达到阈值：主板正负 20%，创业板与科创板正负 30%，ST 主板约正负 12%。
+    identification: 3 日累计偏离触及对应板块阈值，同一轮 3 日窗口只计一次独立事件。
+    operation: 提示风险，不必然停止交易；接近阈值时避免追高。
+    applies_to: code
+    tags: [监管, 异动]
+  - id: reg_severe
+    name: 严重异常
+    definition: 10 日累计偏离正负 100%、30 日累计偏离正负 200%，或 10 日内同向异常波动主板 4 次、创业板与科创板 3 次。
+    identification: 满足上述任一条件即判定严重异常，并开启 10 个交易日重点监控。
+    operation: 只锚定不交易，不进入任何买入候选。
+    applies_to: code
+    tags: [监管, 严重异常]
+  - id: reg_suspend
+    name: 停牌核查
+    definition: 严重异常后次一交易日披露核查公告，无法披露则停牌核查，交易所可停牌 1 到 5 个交易日。
+    identification: 触发严重异常后下一交易日起无行情，且市场正常交易。
+    operation: 停牌期间不参与，复牌后按剩余监控期继续观察。
+    applies_to: manual
+    tags: [监管, 停牌]
+  - id: reg_monitor
+    name: 重点监控
+    definition: 自严重异常或核查日起 10 个交易日为重点监控期。
+    identification: 严重异常、停牌核查或重点监控期间，股票处于监管锚定状态。
+    operation: 进监管只锚定不交易；重点监控后 2 到 3 个跌停属正常调整，不因此直接终结题材，强负反馈才降级。
+    applies_to: manual
+    tags: [监管, 重点监控]
+  - id: reg_release
+    name: 解除
+    definition: 监控期满或复牌次日起重置全部异动指标，首日状态为解除。
+    identification: 第 11 个交易日或复牌次日，reg_state 为解除，之后无新触发则为正常。
+    operation: 解除后重新评估锚定健康度，不因解除立即追高。
+    applies_to: manual
+    tags: [监管, 解除]
+
+anti_patterns:
+  - id: anti_three_board_group
+    name: 三板组
+    definition: 多只 3 板同期晋级、互相卡位、缺乏绝对龙头的结构。
+    identification: 同题材或同梯队多只 3 板并存，封单接近，次日容易集体核按钮。
+    operation: 不参与三板组内部卡位，等分出唯一龙头再考虑。
+    applies_to: manual
+    tags: [反模式, 卡位]
+  - id: anti_junk
+    name: 杂毛
+    definition: 无题材、无身位、无成交的噪音标的。
+    identification: 涨停缺乏逻辑，封单弱，次日无溢价，常见于情绪高潮期普涨。
+    operation: 不看不做，避免被普涨行情误导。
+    applies_to: manual
+    tags: [反模式, 噪音]
+  - id: anti_follower
+    name: 跟风
+    definition: 没有独立逻辑、完全跟随龙头波动的标的。
+    identification: 无题材地位、无高度、无成交，龙头走弱时率先下跌。
+    operation: 不参与，只作为情绪观察样本。
+    applies_to: manual
+    tags: [反模式, 跟风]
+  - id: anti_high_acceleration
+    name: 高位一致加速
+    definition: 高位缩量一字或快速一致加速，筹码断层、接力风险极高。
+    identification: 高位连续一字或秒板，换手极低，板块跟风减少，监管风险上升。
+    operation: 不追一致加速，持仓者分批兑现，等分歧后再评估。
+    applies_to: manual
+    tags: [反模式, 一致]
+  - id: anti_retreat_rebound
+    name: 退潮反抽
+    definition: 退潮期下跌后的技术性反抽，不是新周期启动。
+    identification: 连续下跌后缩量反抽，板块无新首板，龙头未修复，晋级率极低。
+    operation: 反抽只卖不买，不把反抽当二波。
+    applies_to: manual
+    tags: [反模式, 反抽]

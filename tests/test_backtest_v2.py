@@ -8,7 +8,12 @@ import pandas as pd
 
 from qd.backtest import engine
 from qd.backtest.data import MarketData
-from qd.backtest.metrics import attach_ended_check, compute_dragon_premium, compute_metrics
+from qd.backtest.metrics import (
+    attach_ended_check,
+    attach_regulated_check,
+    compute_dragon_premium,
+    compute_metrics,
+)
 from qd.config import load_config
 from qd.strategies.base import Candidate
 
@@ -346,6 +351,120 @@ def test_attach_ended_check_counts_buys_inside_exit_only_window(tmp_db):
     assert attach_ended_check(tmp_db, trades) == 2
     assert attach_ended_check(tmp_db, []) == 0
     assert attach_ended_check(tmp_db, [{"theme": "其他题材", "buy_date": DATES[2]}]) == 0
+
+
+REGULATION_COLS = ["date", "code", "reg_state", "is_black_room", "trade_forbidden"]
+
+
+def test_market_data_reads_regulation_as_of(tmp_db):
+    _seed_base(tmp_db)
+    tmp_db.upsert(
+        "stock_regulation_daily",
+        pd.DataFrame(
+            [{"date": DATES[1], "code": CODE, "reg_state": "重点监控",
+              "is_black_room": True, "trade_forbidden": True}]
+        ),
+        REGULATION_COLS,
+    )
+
+    md = MarketData.load(tmp_db, DATES[0], DATES[-1], cfg=load_config())
+
+    # 只读当日监管行：前一日与后一日都不受未来数据影响
+    assert md.is_trade_forbidden(DATES[0], CODE) is False
+    assert md.is_trade_forbidden(DATES[1], CODE) is True
+    assert md.is_trade_forbidden(DATES[2], CODE) is False
+    ctx = md.context(DATES[1], load_config())
+    assert not ctx.regulation.empty
+    assert ctx.is_trade_forbidden(CODE) is True
+
+
+def test_market_data_falls_back_to_identity_trade_forbidden(tmp_db):
+    _seed_base(tmp_db)
+    tmp_db.upsert(
+        "stock_identity_daily",
+        pd.DataFrame(
+            [{"date": DATES[2], "code": CODE, "theme_id": THEME_ID,
+              "theme_name": THEME_NAME, "identities": "[]", "primary_identity": "",
+              "reg_state": "严重异常", "is_black_room": True, "trade_forbidden": True}]
+        ),
+        ["date", "code", "theme_id", "theme_name", "identities", "primary_identity",
+         "reg_state", "is_black_room", "trade_forbidden"],
+    )
+
+    md = MarketData.load(tmp_db, DATES[0], DATES[-1], cfg=load_config())
+
+    assert md.regulation_by_date == {}
+    assert md.is_trade_forbidden(DATES[2], CODE) is True
+    assert md.is_trade_forbidden(DATES[1], CODE) is False
+
+
+def test_attach_regulated_check_counts_forbidden_buy_days(tmp_db):
+    tmp_db.upsert(
+        "stock_regulation_daily",
+        pd.DataFrame(
+            [{"date": DATES[1], "code": CODE, "reg_state": "严重异常",
+              "is_black_room": True, "trade_forbidden": True},
+             {"date": DATES[2], "code": "600001", "reg_state": "正常",
+              "is_black_room": False, "trade_forbidden": False}]
+        ),
+        REGULATION_COLS,
+    )
+    trades = [
+        {"code": CODE, "buy_date": DATES[1]},      # 监管禁买日
+        {"code": CODE, "buy_date": DATES[2]},      # 已解除
+        {"code": "600001", "buy_date": DATES[2]},  # 非监管股
+        {"code": "600002", "buy_date": DATES[1]},  # 当日无监管行
+    ]
+
+    assert attach_regulated_check(tmp_db, trades) == 1
+    assert attach_regulated_check(tmp_db, []) == 0
+    assert attach_regulated_check(tmp_db, [{"code": CODE, "buy_date": DATES[0]}]) == 0
+
+
+def test_compute_metrics_outputs_zero_regulated_buy_count_by_default():
+    equity = pd.DataFrame(
+        [
+            {"date": DATES[0], "equity": 100000.0, "drawdown": 0.0, "gross_exposure": 0.5},
+            {"date": DATES[1], "equity": 101000.0, "drawdown": 0.0, "gross_exposure": 0.5},
+        ]
+    )
+    metrics = compute_metrics(equity, [{"ret": 0.01, "hold_days": 1}], pd.DataFrame(),
+                              100000.0, DATES[0], DATES[1])
+    assert metrics["regulated_buy_count"] == 0
+
+    metrics = compute_metrics(equity, [], pd.DataFrame(), 100000.0, DATES[0], DATES[1],
+                              regulated_buy_count=3)
+    assert metrics["regulated_buy_count"] == 3
+
+
+def test_identity_split_uses_priority_groups():
+    equity = pd.DataFrame(
+        [
+            {"date": DATES[0], "equity": 100000.0, "drawdown": 0.0, "gross_exposure": 0.5},
+            {"date": DATES[1], "equity": 101000.0, "drawdown": 0.0, "gross_exposure": 0.5},
+        ]
+    )
+    trades = [
+        {"ret": 0.05, "hold_days": 2, "identities": '["总龙", "题材龙", "情绪龙"]'},
+        {"ret": 0.02, "hold_days": 1, "identities": '["板块龙"]'},
+        {"ret": 0.01, "hold_days": 1, "identities": '["情绪龙"]'},
+        {"ret": -0.01, "hold_days": 1, "identities": '["趋势龙"]'},
+        {"ret": 0.03, "hold_days": 1, "identities": '["补涨龙"]'},
+        {"ret": 0.00, "hold_days": 1, "identities": '["高波动套利"]'},
+        {"ret": 0.01, "hold_days": 1, "identities": '["前排"]'},
+        {"ret": 0.01, "hold_days": 1, "identities": ""},
+    ]
+    identity = compute_metrics(equity, trades, pd.DataFrame(), 100000.0,
+                               DATES[0], DATES[1])["identity_split"]
+
+    assert list(identity) == ["总龙", "题材龙", "情绪龙", "趋势龙", "补涨龙", "套利", "其他"]
+    assert identity["总龙"]["trades"] == 1          # 多标签按优先级只归一组
+    assert identity["题材龙"]["trades"] == 1        # 板块龙归入题材龙
+    assert identity["情绪龙"]["trades"] == 1
+    assert identity["趋势龙"]["trades"] == 1
+    assert identity["补涨龙"]["trades"] == 1
+    assert identity["套利"]["trades"] == 1
+    assert identity["其他"]["trades"] == 2
 
 
 def test_compute_dragon_premium_beats_theme_median(tmp_db):

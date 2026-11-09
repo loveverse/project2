@@ -84,6 +84,21 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "second_wave": {"enabled": True, "score_min": 60, "top_n": 5, "stop": -0.06, "target": 0.12, "max_hold": 8},
         "high_low_switch": {"enabled": True, "score_min": 60, "top_n": 5, "stop": -0.05, "target": 0.08, "max_hold": 3},
         "catch_up": {"enabled": False, "score_min": 60, "top_n": 5, "stop": -0.04, "target": 0.08, "max_hold": 4},
+        "daily_selection": {
+            "enabled": True,
+            "allowed_tiers": ["主线", "确认", "启动", "观察"],
+            "include_gem_star": False,
+            "top_n": 10,
+            "weak_top_n": 3,
+            "min_score": 45,
+            "allow_weak_trade": True,
+            "weak_position_cap": 0.10,
+            "weak_single_cap": 0.05,
+            "score_weights": {
+                "theme": 0.25, "role": 0.25, "board": 0.15,
+                "seal": 0.15, "money": 0.10, "momentum": 0.10,
+            },
+        },
         "resonance": {
             "enabled": True,
             "index_ret_min": 0.8,
@@ -147,7 +162,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "intraday_full_times": ["10:00", "11:00", "13:30", "14:30"],
         "intraday_close": "15:00",
         "close_verify": "15:40",
-        "minute_retention_days": 10,
+        # 0 = 不清理；全市场分时归档需长期保留供回测
+        "minute_retention_days": 0,
+        "minute_archive": "15:50",
+        "minute_archive_interval": 0.2,
     },
     "themes": {},
     "concept": {

@@ -11,12 +11,17 @@ from qd.features.theme_roles import (
     LEADER_STATE_ACKNOWLEDGED,
     LEADER_STATE_CANDIDATE,
     LEADER_STATE_CONFIRMED,
+    ROLE_ANCHOR,
     ROLE_CATCHUP,
     ROLE_COLS,
     ROLE_FOLLOWER,
     ROLE_FRONT,
     ROLE_MID,
     ROLE_PIONEER,
+    ROLE_SUPPLEMENT,
+    ROLE_THEME,
+    ROLE_THEME_EMOTION,
+    ROLE_TREND,
     assign_roles,
     rebuild_theme_roles,
     score_dragon,
@@ -658,11 +663,12 @@ def test_rebuild_theme_roles_idempotent(tmp_db):
     assert count_first == count_second
     assert first["dates"] == 2
     assert first["roles"] == 10  # 前一日 4 个角色，最后一日 6 个（含 2 个补涨）
-    assert len(first["dragons"]) == 3  # 首日总龙，末日总龙 + 补涨龙
+    # 新口径：启动期只有 seed（600001），没有补涨成员，不强行造补涨龙
+    assert len(first["dragons"]) == 2  # 两个交易日各一只总龙
     stored_dragons = tmp_db.query(
         "SELECT dragon_type, COUNT(*) AS n FROM theme_dragon_daily GROUP BY 1 ORDER BY 1"
     )
-    assert set(stored_dragons["dragon_type"]) == {"总龙", "补涨龙"}
+    assert set(stored_dragons["dragon_type"]) == {"总龙"}
     scored = tmp_db.query(
         "SELECT score, leader_state, score_json FROM theme_dragon_daily "
         "WHERE dragon_type = '总龙'"
@@ -677,8 +683,9 @@ def test_rebuild_theme_roles_idempotent(tmp_db):
     latest = tmp_db.query(
         "SELECT role, code FROM theme_role_daily WHERE date = ? ORDER BY role", (end,)
     )
+    # 600003 是本周期 fresh 首板，被龙头结构覆盖为题材龙（原情绪先锋不再重复）
     assert set(latest["role"]) == {
-        ROLE_PIONEER, ROLE_FRONT, ROLE_MID, ROLE_FOLLOWER, ROLE_CATCHUP,
+        ROLE_THEME, ROLE_FRONT, ROLE_MID, ROLE_FOLLOWER, ROLE_CATCHUP,
     }
 
 
@@ -686,3 +693,194 @@ def test_rebuild_theme_roles_empty_features(tmp_db):
     result = rebuild_theme_roles(tmp_db, "2024-06-01", "2024-06-28", warmup_days=5)
     assert result == {"roles": 0, "dates": 0, "dragons": []}
     assert tmp_db.count("theme_role_daily") == 0
+
+
+# ---------------------------------------------------------------------------
+# 新口径：启动期定龙头 + 周期高度唯一
+# ---------------------------------------------------------------------------
+ROBOT_ID = "R_ROBOT"
+ROBOT_NAME = "机器人"
+ANCHOR_DATES = ["2026-10-26", "2026-10-30", "2026-11-06"]
+
+
+def _leader_row(
+    date: str,
+    code: str,
+    name: str,
+    role: str,
+    rank: int,
+    *,
+    peak: int,
+    zt_count: int,
+    appear: str,
+    phase: str,
+    supplement: bool = False,
+) -> dict:
+    return {
+        "date": date, "theme_id": ROBOT_ID, "theme_name": ROBOT_NAME,
+        "code": code, "name": name, "role": role, "role_rank": rank,
+        "leader_mode": "双龙头", "appear_date": appear, "appear_phase": phase,
+        "cycle_peak_boards": peak, "cycle_zt_count": zt_count,
+        "cycle_dt_pre_reg": 0, "cycle_start_date": "2026-10-16",
+        "cycle_id": f"{ROBOT_ID}@2026-10-16", "is_supplement": supplement,
+        "height_exceeds_incumbent": False, "is_arbitrage": False,
+        "reg_state": "正常", "is_black_room": False, "trade_forbidden": False,
+        "anchor_health": "健康",
+    }
+
+
+def _anchor_leader_frame(dates: list[str]) -> pd.DataFrame:
+    rows: list[dict] = []
+    for date in dates:
+        rows.append(
+            _leader_row(
+                date, "603278", "大业股份", ROLE_THEME_EMOTION, 1,
+                peak=6, zt_count=6, appear="2026-10-16", phase="启动期",
+            )
+        )
+        rows.append(
+            _leader_row(
+                date, "605488", "福莱新材", ROLE_TREND, 2,
+                peak=2, zt_count=7, appear="2026-10-19", phase="启动期",
+            )
+        )
+        rows.append(
+            _leader_row(
+                date, "002578", "闽发铝业", ROLE_SUPPLEMENT, 3,
+                peak=5, zt_count=6, appear="2026-11-02", phase="延续期",
+                supplement=True,
+            )
+        )
+    return pd.DataFrame(rows)
+
+
+def _anchor_stats_frame(dates: list[str], challenger_peak: int = 0) -> pd.DataFrame:
+    rows: list[dict] = []
+    for date in dates:
+        for code, peak, launch in (
+            ("603278", 6, True), ("605488", 2, False), ("002578", 5, False),
+        ):
+            rows.append(
+                {
+                    "date": date, "theme_id": ROBOT_ID, "code": code,
+                    "theme_launch_date": "2026-10-16", "appear_date": "2026-10-16",
+                    "appear_phase": "启动期", "cycle_peak_boards": peak,
+                    "cycle_zt_count": peak, "cycle_dt_pre_reg": 0,
+                    "is_launch_leader": launch, "is_supplement": code == "002578",
+                    "height_exceeds_incumbent": False, "is_arbitrage": False,
+                    "incumbent_code": "603278", "incumbent_peak_boards": 6,
+                }
+            )
+        if challenger_peak:
+            rows.append(
+                {
+                    "date": date, "theme_id": ROBOT_ID, "code": "002999",
+                    "theme_launch_date": "2026-10-16", "appear_date": "2026-10-28",
+                    "appear_phase": "延续期", "cycle_peak_boards": challenger_peak,
+                    "cycle_zt_count": challenger_peak, "cycle_dt_pre_reg": 0,
+                    "is_launch_leader": False, "is_supplement": False,
+                    "height_exceeds_incumbent": True, "is_arbitrage": False,
+                    "incumbent_code": "603278", "incumbent_peak_boards": 6,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _anchor_inputs(dates: list[str]):
+    features: list[dict] = []
+    for date in dates:
+        features.append(
+            _feature(date, "603278", "大业股份", 0, is_zt=False, pct_chg=-10.0)
+        )
+        features.append(
+            _feature(date, "605488", "福莱新材", 0, is_zt=False, pct_chg=-0.7)
+        )
+        features.append(
+            _feature(date, "002578", "闽发铝业", 5, is_zt=True)
+        )
+    strength = pd.DataFrame(
+        [
+            {
+                "date": date, "theme_id": ROBOT_ID, "theme_name": ROBOT_NAME,
+                "zt_count": 3, "max_board": 5, "leader_code": "603278",
+                "leader_boards": 5, "persistence": 16, "leader_seal": 1e8,
+                "leader_broken": False, "confidence": "exact",
+            }
+            for date in dates
+        ]
+    )
+    mainline = pd.DataFrame(
+        [{"date": date, "theme_id": ROBOT_ID, "tier": "观察"} for date in dates]
+    )
+    roles = _anchor_leader_frame(dates)
+    return features, roles, strength, mainline
+
+
+def test_select_dragons_unique_anchor_total():
+    dates = ANCHOR_DATES
+    features, roles, strength, mainline = _anchor_inputs(dates)
+    leader = _anchor_leader_frame(dates)
+    stats = _anchor_stats_frame(dates)
+
+    dragons = select_dragons(
+        roles, strength, pd.DataFrame(features), mainline,
+        leader_structure=leader, cycle_stats=stats,
+    )
+    assert list(dragons.columns) == DRAGON_COLS
+    total = dragons[dragons["dragon_type"] == "总龙"]
+    assert total["date"].tolist() == dates
+    assert set(total["code"]) == {"603278"}
+    assert (total["boards"] == 0).all()
+    assert set(total["cycle_peak_boards"]) == {6}
+    assert set(total["leader_state"]) == {"锚定"}
+    assert (total["appear_date"] == "2026-10-16").all()
+
+    # 闽发只能补涨龙，永远不是总龙
+    assert not (
+        (dragons["dragon_type"] == "总龙") & (dragons["code"] == "002578")
+    ).any()
+    catchup = dragons[dragons["dragon_type"] == "补涨龙"]
+    assert set(catchup["code"]) == {"002578"}
+
+    relation = json.loads(total.iloc[0]["relation_json"])
+    assert relation["total"] == "603278"
+    assert relation["sector"] == "603278"
+    assert relation["catchup"] == "002578"
+
+
+def test_only_height_exceeding_challenger_replaces_total():
+    dates = [ANCHOR_DATES[-1]]
+    features, roles, strength, mainline = _anchor_inputs(dates)
+    features.append(_feature(dates[0], "002999", "挑战者", 7, is_zt=True))
+    leader = _anchor_leader_frame(dates)
+    stats = _anchor_stats_frame(dates, challenger_peak=7)
+
+    replaced = select_dragons(
+        roles, strength, pd.DataFrame(features), mainline,
+        leader_structure=leader, cycle_stats=stats,
+    )
+    total = replaced[replaced["dragon_type"] == "总龙"]
+    assert total["code"].tolist() == ["002999"]
+
+    # 冲高断板（7 板但当日未封）不接替
+    features_break = [
+        row for row in features if not (row["code"] == "002999" and row["is_zt"])
+    ]
+    features_break.append(
+        _feature(dates[0], "002999", "挑战者", 7, is_zt=False, pct_chg=3.0)
+    )
+    broken = select_dragons(
+        roles, strength, pd.DataFrame(features_break), mainline,
+        leader_structure=leader, cycle_stats=stats,
+    )
+    assert broken[broken["dragon_type"] == "总龙"]["code"].tolist() == ["603278"]
+
+    # 只有 5 板的延续期票不接替
+    stats5 = _anchor_stats_frame(dates)
+    stats5.loc[stats5["code"] == "002578", "height_exceeds_incumbent"] = False
+    five = select_dragons(
+        roles, strength, pd.DataFrame(features), mainline,
+        leader_structure=leader, cycle_stats=stats5,
+    )
+    assert five[five["dragon_type"] == "总龙"]["code"].tolist() == ["603278"]
+    assert ROLE_ANCHOR not in set(five["role"])

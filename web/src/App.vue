@@ -17,10 +17,7 @@ const nav = [
 ]
 
 const title = computed(() => (route.meta.title as string) || '短线情绪周期')
-watch(title, (value) => { document.title = `${value} · 擒龙工作台` }, { immediate: true })
-const subtitle = computed(
-  () => (route.meta.sub as string) || '收盘后生成次日计划，竞价阶段只分析候选池并微调'
-)
+watch(title, (value) => { document.title = `${value} · 量化工作台` }, { immediate: true })
 const isFullscreen = computed(() => Boolean(route.meta.fullscreen))
 const latestDaily = computed(() => health.value?.latest?.daily || health.value?.latest?.market || '-')
 const latestIntraday = computed(() => health.value?.latest?.intraday || '')
@@ -31,7 +28,6 @@ const dataDate = computed(() => {
 })
 const intraday = computed(() => health.value?.intraday || {})
 const liveTime = computed(() => formatTime(intraday.value.ts, ''))
-const marketStatus = computed(() => intraday.value.market_status || '')
 // 盘中数据比盘后数据更新时，才在全局提示中展示盘中实时信息
 const hasLiveIntraday = computed(() => Boolean(latestIntraday.value && latestIntraday.value > latestDaily.value))
 const ready = computed(() => Boolean(health.value?.ready))
@@ -59,42 +55,25 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app-shell" :class="{ 'app-fullscreen': isFullscreen }">
-    <aside class="sidebar" v-if="!isFullscreen">
-      <div class="brand">
-        <div class="brand-mark">QD</div>
-        <div>
-          <div class="brand-name">量化工作台</div>
-          <div class="brand-sub">短线情绪周期 · T+1</div>
-        </div>
-      </div>
-      <nav class="nav">
-        <div class="nav-group">决策</div>
-        <RouterLink v-for="item in nav.slice(0, 2)" :key="item.to" :to="item.to" class="nav-link"
-          :class="{ active: route.path === item.to }" :title="item.sub">
-          <span>{{ item.label }}</span>
-        </RouterLink>
-        <div class="nav-group">研究</div>
-        <RouterLink v-for="item in nav.slice(2)" :key="item.to" :to="item.to" class="nav-link"
-          :class="{ active: route.path === item.to }" :title="item.sub">
-          <span>{{ item.label }}</span>
-        </RouterLink>
-      </nav>
-      <div class="sidebar-foot">
-        <div>数据日：{{ dataDate }}</div>
-        <div v-if="hasLiveIntraday">盘中数据：{{ liveTime }} · 涨停 {{ intraday.zt_count ?? '-' }}</div>
-        <div>市场：{{ marketStatus || '休市' }}</div>
-        <div>调度器：{{ schedulerRunning ? '运行中' : '未启动' }}</div>
-        <div>盘后批处理 · 盘中自动抓取</div>
-      </div>
-    </aside>
-
     <main class="main" :class="{ 'main-fullscreen': isFullscreen }">
       <div class="topbar" v-if="!isFullscreen">
         <div class="topbar-left">
-          <div>
-            <div class="page-title">{{ title }}</div>
-            <div class="page-sub">{{ subtitle }}</div>
+          <div class="topbar-brand">
+            <div class="brand-mark">QD</div>
+            <span class="brand-name">量化工作台</span>
           </div>
+          <nav class="topbar-nav">
+            <RouterLink
+              v-for="item in nav"
+              :key="item.to"
+              :to="item.to"
+              class="top-nav-link"
+              :class="{ active: route.path === item.to }"
+              :title="item.sub"
+            >
+              {{ item.label }}
+            </RouterLink>
+          </nav>
         </div>
         <div class="topbar-right">
           <span class="health" :style="{ color: healthError ? '#fecaca' : undefined }">
@@ -116,3 +95,28 @@ onBeforeUnmount(() => {
     </main>
   </div>
 </template>
+
+<style scoped lang="less">
+.topbar { margin-bottom: 18px; }
+.topbar-left { gap: 20px; }
+.topbar-brand { display: flex; align-items: center; gap: 8px; }
+.topbar-brand .brand-name { font-size: 14px; font-weight: 700; letter-spacing: 0.5px; }
+.topbar-nav { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.top-nav-link {
+  padding: 6px 13px; border-radius: 8px; font-size: 12px;
+  color: var(--muted); border: 1px solid transparent; transition: all 0.15s ease;
+
+  &:hover { color: var(--text); background: rgba(56, 189, 248, 0.08); }
+
+  &.active {
+    color: #fff;
+    background: linear-gradient(90deg, rgba(56, 189, 248, 0.22), rgba(168, 85, 247, 0.08));
+    border-color: rgba(56, 189, 248, 0.35);
+  }
+}
+
+@media (max-width: 860px) {
+  .topbar-left { flex-direction: column; align-items: flex-start; gap: 8px; }
+  .topbar-nav { width: 100%; }
+}
+</style>

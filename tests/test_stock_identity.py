@@ -14,9 +14,13 @@ from qd.features.stock_identity import (
     IDENTITY_CROSS,
     IDENTITY_EARLY,
     IDENTITY_FOLLOWER,
+    IDENTITY_EMOTION,
     IDENTITY_FRONT,
     IDENTITY_MID,
+    IDENTITY_SUPPLEMENT,
+    IDENTITY_THEME,
     IDENTITY_TOTAL,
+    IDENTITY_TREND,
     assign_identities,
     rebuild_stock_identity,
 )
@@ -491,3 +495,204 @@ def test_rebuild_stock_identity_empty_input(tmp_db):
     result = rebuild_stock_identity(tmp_db, "2024-06-01", "2024-06-28", warmup_days=5)
     assert result == {"rows": 0, "dates": 0}
     assert tmp_db.count("stock_identity_daily") == 0
+
+
+# ---------------------------------------------------------------------------
+# 龙头结构定位：总龙/题材龙/情绪龙/趋势龙/补涨龙
+# ---------------------------------------------------------------------------
+def test_dragon_structure_identities_and_regulation():
+    theme_id, theme_name = "BK_ROBOT", "机器人"
+    day = DATES[-1]
+    features = pd.DataFrame(
+        [
+            _feature(day, "603278", "大业股份", 0, is_zt=False, pct_chg=-10.0),
+            _feature(day, "605488", "福莱新材", 0, is_zt=False, pct_chg=-0.7),
+            _feature(day, "002578", "闽发铝业", 5, is_zt=True, pct_chg=10.0),
+        ]
+    )
+    roles = pd.DataFrame(
+        [
+            _role(day, theme_id, "603278", "大业股份", "锚定/监管", 0),
+            _role(day, theme_id, "605488", "福莱新材", "趋势龙", 0),
+            _role(day, theme_id, "002578", "闽发铝业", "补涨龙", 5),
+        ]
+    )
+    roles["reg_state"] = ""
+    roles["is_black_room"] = False
+    roles["trade_forbidden"] = False
+    roles["is_launch_leader"] = False
+    roles["is_supplement"] = False
+    roles["cycle_peak_boards"] = 0
+    roles["cycle_dt_pre_reg"] = 0
+    roles["is_arbitrage"] = False
+    roles.loc[roles["code"] == "603278", "reg_state"] = "重点监控"
+    roles.loc[roles["code"] == "603278", "is_black_room"] = True
+    roles.loc[roles["code"] == "603278", "trade_forbidden"] = True
+    roles.loc[roles["code"] == "603278", "is_launch_leader"] = True
+    roles.loc[roles["code"] == "603278", "cycle_peak_boards"] = 6
+    # 福莱新材只是 watch 预警，不构成小黑屋，不得因此被锚定
+    roles.loc[roles["code"] == "605488", "reg_state"] = "异常波动"
+    roles.loc[roles["code"] == "002578", "is_supplement"] = True
+    strength = pd.DataFrame(
+        [_strength(day, theme_id, theme_name, zt_count=3, max_board=5, leader_code="603278")]
+    )
+    dragons = pd.DataFrame(
+        [
+            {
+                "date": day, "theme_id": theme_id, "theme_name": theme_name,
+                "dragon_type": "总龙", "code": "603278", "name": "大业股份",
+                "role": "题材龙/情绪龙", "boards": 0, "first_seal_time": "",
+                "leader_state": "锚定/监管",
+            },
+            {
+                "date": day, "theme_id": theme_id, "theme_name": theme_name,
+                "dragon_type": "补涨龙", "code": "002578", "name": "闽发铝业",
+                "role": "补涨龙", "boards": 5, "first_seal_time": "09:25:00",
+                "leader_state": "",
+            },
+        ]
+    )
+
+    result = assign_identities(
+        features, roles, strength, pd.DataFrame(), dragons, pd.DataFrame(), None, DATES
+    )
+    rows = _rows(result)
+    total_labels = json.loads(rows[(day, theme_id, "603278")]["identities"])
+    assert total_labels == [IDENTITY_TOTAL, IDENTITY_THEME, IDENTITY_EMOTION]
+    assert IDENTITY_TREND not in total_labels
+    assert rows[(day, theme_id, "603278")]["reg_state"] == "重点监控"
+    assert bool(rows[(day, theme_id, "603278")]["trade_forbidden"]) is True
+
+    catchup_labels = json.loads(rows[(day, theme_id, "002578")]["identities"])
+    assert IDENTITY_SUPPLEMENT in catchup_labels
+    assert IDENTITY_TOTAL not in catchup_labels
+    assert IDENTITY_CROSS not in catchup_labels
+
+    trend_labels = json.loads(rows[(day, theme_id, "605488")]["identities"])
+    assert trend_labels == [IDENTITY_TREND]
+    assert not bool(rows[(day, theme_id, "605488")]["is_black_room"])
+    assert not bool(rows[(day, theme_id, "605488")]["trade_forbidden"])
+
+
+def test_watch_warning_does_not_force_anchor_but_manual_event_does():
+    """福莱新材仅 watch 预警 → 趋势龙；大业人工事件 → 监管锚定。"""
+    from qd.features.regulation import compute_regulation
+
+    theme_id, theme_name = "BK_REG", "监管验证"
+    day = DATES[-1]
+
+    # 605488：主板 3 次同向 + 10 日偏离 77%，只触发 watch
+    watch_dates = DATES[-15:-5]
+    watch_bars = pd.DataFrame(
+        {
+            "date": watch_dates,
+            "close": 10.0 * (1 + pd.Series([11.0] * 7 + [0.0] * 3) / 100).cumprod(),
+            "pct_chg": [11.0] * 7 + [0.0] * 3,
+        }
+    )
+    watch_index = pd.DataFrame({"date": watch_dates, "pct_chg": 0.0})
+    watch_out = compute_regulation(
+        watch_bars, watch_index, code="605488", name="福莱新材", events=[]
+    )
+    watch_row = watch_out.iloc[-1]
+    assert bool(watch_row["is_watch"])
+    assert not bool(watch_row["is_black_room"])
+    assert not bool(watch_row["trade_forbidden"])
+
+    # 603278：人工确认 2026-10-26 ~ 2026-11-06 严重异常/重点监控
+    event_dates = pd.bdate_range(end="2026-11-06", periods=12).strftime("%Y-%m-%d").tolist()
+    event_bars = pd.DataFrame(
+        {"date": event_dates, "close": 10.0, "pct_chg": [0.0] * len(event_dates)}
+    )
+    event_index = pd.DataFrame({"date": event_dates, "pct_chg": 0.0})
+    events = [
+        {
+            "code": "603278",
+            "start": "2026-10-26",
+            "end": "2026-11-06",
+            "reason": "绕异动失败，交易所重点监控（人工确认）",
+        }
+    ]
+    manual_out = compute_regulation(
+        event_bars, event_index, code="603278", name="大业股份", events=events
+    )
+    manual_row = manual_out.iloc[-1]
+    assert manual_row["reg_state"] == "重点监控"
+    assert bool(manual_row["is_black_room"])
+    assert bool(manual_row["trade_forbidden"])
+    assert manual_row["reg_source"] == "manual"
+
+    features = pd.DataFrame(
+        [
+            _feature(day, "603278", "大业股份", 0),
+            _feature(day, "605488", "福莱新材", 0),
+        ]
+    )
+    roles = pd.DataFrame(
+        [
+            _role(day, theme_id, "603278", "大业股份", "锚定/监管", 0),
+            _role(day, theme_id, "605488", "福莱新材", "趋势龙", 0),
+        ]
+    )
+    roles["reg_state"] = ["重点监控", "异常波动"]
+    roles["is_black_room"] = [True, False]
+    roles["trade_forbidden"] = [True, False]
+    roles["next_zt_severe"] = [False, True]
+    roles["next_zt_reason"] = ["", "明日涨停后10日偏离 105.00 >= 100.00"]
+    roles["is_launch_leader"] = [True, False]
+    roles["cycle_peak_boards"] = [6, 0]
+    roles["cycle_dt_pre_reg"] = 0
+    roles["is_arbitrage"] = False
+    strength = pd.DataFrame(
+        [_strength(day, theme_id, theme_name, zt_count=3, max_board=6, leader_code="603278")]
+    )
+    dragons = pd.DataFrame(
+        [
+            {
+                "date": day, "theme_id": theme_id, "theme_name": theme_name,
+                "dragon_type": "总龙", "code": "603278", "name": "大业股份",
+                "role": "锚定/监管", "boards": 0, "first_seal_time": "",
+                "leader_state": "锚定/监管",
+            }
+        ]
+    )
+    result = assign_identities(
+        features, roles, strength, pd.DataFrame(), dragons, pd.DataFrame(), None, DATES
+    )
+    rows = _rows(result)
+    assert rows[(day, theme_id, "603278")]["trade_forbidden"] is True
+    assert "锚定" in str(rows[(day, theme_id, "603278")]["leader_state"])
+    trend = rows[(day, theme_id, "605488")]
+    assert json.loads(trend["identities"]) == [IDENTITY_TREND]
+    assert bool(trend["is_black_room"]) is False
+    assert bool(trend["next_zt_severe"]) is True
+    assert "10日偏离" in trend["next_zt_reason"]
+
+
+def test_supplement_and_anchor_cannot_be_cross_dragon():
+    new_id, new_name = "BK_NEW2", "新题材"
+    old_id, old_name = "BK_OLD2", "老题材"
+    day = DATES[66]
+    for role, supplement in (("补涨龙", True), ("补涨", False), ("锚定/监管", False)):
+        features = [
+            _feature(DATES[65], "600031", "甲", 1, is_zt=True, pct_chg=10.0),
+            _feature(day, "600031", "甲", 2, is_zt=True, pct_chg=10.0),
+        ]
+        roles = pd.DataFrame([_role(day, new_id, "600031", "甲", role, 2)])
+        roles["is_supplement"] = supplement
+        roles["is_launch_leader"] = role == "锚定/监管"
+        strength = pd.DataFrame(
+            [
+                _strength(DATES[65], old_id, old_name, zt_count=0, max_board=0),
+                _strength(day, new_id, new_name, zt_count=3, max_board=2),
+            ]
+        )
+        mainline = pd.DataFrame(
+            [{"date": DATES[65], "theme_id": old_id, "tier": "退潮"}]
+        )
+        result = assign_identities(
+            pd.DataFrame(features), roles, strength, mainline,
+            pd.DataFrame(), pd.DataFrame(), None, DATES,
+        )
+        labels = json.loads(_rows(result)[(day, new_id, "600031")]["identities"])
+        assert IDENTITY_CROSS not in labels

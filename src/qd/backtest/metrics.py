@@ -9,7 +9,18 @@ import pandas as pd
 
 SETUP_ORDER = ("启动最强", "先于", "绕异动二波", "低位1进2", "波段二波", "未标注")
 DRAGON_IDENTITY = "总龙"
-DRAGON_STATES = ("候选", "确认", "公认总龙")
+DRAGON_STATES = ("候选", "确认", "公认总龙", "锚定/监管")
+
+# 分层统计优先级：一只交易命中多个标签时取第一个分组；板块龙归入题材龙
+IDENTITY_GROUPS = (
+    ("总龙", (DRAGON_IDENTITY,)),
+    ("题材龙", ("题材龙", "板块龙")),
+    ("情绪龙", ("情绪龙",)),
+    ("趋势龙", ("趋势龙",)),
+    ("补涨龙", ("补涨龙",)),
+    ("套利", ("高波动套利", "套利")),
+)
+IDENTITY_OTHER = "其他"
 
 
 def _max_consecutive_losses(trades: list[dict]) -> int:
@@ -97,11 +108,25 @@ def _setup_split(trades: list[dict]) -> dict:
 
 
 def _identity_split(trades: list[dict]) -> dict:
+    """按定位优先分组：总龙 > 题材龙/板块龙 > 情绪龙 > 趋势龙 > 补涨龙 > 套利 > 其他。
+
+    有成交时固定输出全部龙头分组，没有成交的层给 0 值，便于验收核对分层是否覆盖。
+    """
+    if not trades:
+        return {}
     groups: dict[str, list[dict]] = {}
     for trade in trades:
-        label = DRAGON_IDENTITY if DRAGON_IDENTITY in _identity_labels(trade) else "其他"
+        labels = _identity_labels(trade)
+        label = IDENTITY_OTHER
+        for group, aliases in IDENTITY_GROUPS:
+            if any(alias in labels for alias in aliases):
+                label = group
+                break
         groups.setdefault(label, []).append(trade)
-    return {label: _full_stats(rows) for label, rows in groups.items()}
+    ordered = [group for group, _ in IDENTITY_GROUPS]
+    if IDENTITY_OTHER in groups:
+        ordered.append(IDENTITY_OTHER)
+    return {label: _full_stats(groups.get(label, [])) for label in ordered}
 
 
 def _exit_reason_split(trades: list[dict]) -> dict:
@@ -146,12 +171,43 @@ def attach_ended_check(db, trades: list[dict]) -> int:
     return count
 
 
+def attach_regulated_check(db, trades: list[dict]) -> int:
+    """统计买入日 ``trade_forbidden=1`` 的交易数，验收要求为 0；表缺失返回 0。"""
+    if not trades:
+        return 0
+    pairs: set[tuple[str, str]] = set()
+    for trade in trades:
+        buy_date = str(trade.get("buy_date") or "")[:10]
+        code = str(trade.get("code") or "").strip()
+        if buy_date and code:
+            pairs.add((buy_date, code))
+    if not pairs:
+        return 0
+    dates = sorted({buy_date for buy_date, _ in pairs})
+    try:
+        rows = db.query(
+            "SELECT date, code FROM stock_regulation_daily "
+            "WHERE trade_forbidden AND date BETWEEN ? AND ?",
+            (dates[0], dates[-1]),
+        )
+    except Exception:  # noqa: BLE001 - 监管表缺失时视为无监管交易
+        return 0
+    if rows is None or rows.empty:
+        return 0
+    forbidden = {
+        (str(row.get("date") or "")[:10], str(row.get("code") or "").strip())
+        for row in rows.to_dict("records")
+    }
+    return sum(1 for pair in pairs if pair in forbidden)
+
+
 def compute_dragon_premium(db, start: str, end: str) -> dict:
     """总龙次日溢价：个股 D+1 涨幅减去同题材 D 日涨停股 D+1 涨幅中位数。"""
+    placeholders = ", ".join("?" for _ in DRAGON_STATES)
     try:
         dragons = db.query(
             "SELECT date, theme_id, code FROM theme_dragon_daily "
-            "WHERE dragon_type = '总龙' AND leader_state IN (?, ?, ?) "
+            f"WHERE dragon_type = '总龙' AND leader_state IN ({placeholders}) "
             "AND date BETWEEN ? AND ?",
             (*DRAGON_STATES, str(start)[:10], str(end)[:10]),
         )
@@ -248,6 +304,7 @@ def compute_metrics(
     start: str = "",
     end: str = "",
     ended_theme_trades: int = 0,
+    regulated_buy_count: int = 0,
 ) -> dict:
     if equity is None or equity.empty:
         return {
@@ -265,6 +322,7 @@ def compute_metrics(
             "identity_split": {},
             "exit_reason_split": {},
             "ended_theme_trades": 0,
+            "regulated_buy_count": 0,
         }
     df = equity.copy().reset_index(drop=True)
     eq = df["equity"].astype(float)
@@ -355,5 +413,6 @@ def compute_metrics(
         "identity_split": _identity_split(trades),
         "exit_reason_split": _exit_reason_split(trades),
         "ended_theme_trades": int(ended_theme_trades),
+        "regulated_buy_count": int(regulated_buy_count),
         "target_mdd_ok": mdd <= 0.0135,
     }

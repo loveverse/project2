@@ -1,4 +1,12 @@
-import type { AdjustMode, ChartMode } from './types'
+import type { AdjustMode, ChartMode, WorkspaceTab } from './types'
+
+export const WORKSPACE_TABS: { key: WorkspaceTab; label: string }[] = [
+  { key: 'terminal', label: '工作台' },
+  { key: 'cockpit', label: '驾驶舱' },
+  { key: 'backtest', label: '回测' },
+  { key: 'learn', label: '学习' },
+  { key: 'knowledge', label: '短线知识库' }
+]
 
 export const BOARD_LABELS: Record<string, string> = {
   sh: '沪市',

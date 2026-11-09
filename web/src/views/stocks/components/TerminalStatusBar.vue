@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { num } from '../../../format'
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     selected?: any
     profile?: any
@@ -61,6 +62,20 @@ withDefaults(
     minutesError: ''
   }
 )
+
+// profile 缺失监管/周期对象时整块不渲染
+const regulation = computed(() => props.profile?.regulation || null)
+const cycle = computed(() => props.profile?.cycle || null)
+const regulationTitle = computed(() => {
+  const info = regulation.value || {}
+  const parts: string[] = []
+  if (info.reg_reason) parts.push(`原因 ${info.reg_reason}`)
+  if (info.monitor_until) parts.push(`监控至 ${info.monitor_until}`)
+  if (info.black_room_until) parts.push(`重点监控至 ${info.black_room_until}`)
+  if (info.anchor_health) parts.push(`锚定 ${info.anchor_health}`)
+  parts.push('进监管只锚定不交易，监管期间 2-3 个跌停属正常')
+  return parts.join(' · ')
+})
 </script>
 
 <template>
@@ -107,6 +122,30 @@ withDefaults(
         <span v-if="minutesData?.reason" class="muted">{{ minutesData.reason }}</span>
         <span v-if="minutesError" class="down">{{ minutesError }}</span>
       </template>
+      <template v-if="regulation && regulation.reg_state">
+        <span class="reg-flag" :class="{ 'reg-blackroom': regulation.is_black_room }" :title="regulationTitle">
+          监管 {{ regulation.reg_state }}
+        </span>
+        <span v-if="regulation.is_black_room" class="reg-flag reg-blackroom" :title="regulationTitle">重点监控</span>
+        <span v-if="regulation.is_black_room && regulation.trade_forbidden" class="reg-flag reg-blackroom">仅锚定</span>
+        <span v-if="regulation.monitor_until">监控至 {{ regulation.monitor_until }}</span>
+        <span v-if="regulation.next_zt_severe" class="zt-severe-flag" :title="regulation.next_zt_reason || '次日涨停将触发严重异动'">
+          次日涨停触异动
+        </span>
+        <span v-if="regulation.next_zt_severe && regulation.next_zt_reason" class="zt-severe-reason">
+          {{ regulation.next_zt_reason }}
+        </span>
+        <span v-if="regulation.dev10 != null">10日偏离 {{ num(regulation.dev10, 1) }}%</span>
+        <span v-if="regulation.dev30 != null">30日偏离 {{ num(regulation.dev30, 1) }}%</span>
+      </template>
+      <template v-if="cycle && cycle.cycle_peak_boards != null">
+        <span>周期峰值 {{ cycle.cycle_peak_boards }}板</span>
+        <span v-if="cycle.cycle_zt_count != null">累计涨停 {{ cycle.cycle_zt_count }}</span>
+        <span v-if="cycle.cycle_dt_count != null">跌停 {{ cycle.cycle_dt_count }}</span>
+        <span v-if="cycle.appear_phase && cycle.appear_phase !== '未出现'">阶段 {{ cycle.appear_phase }}</span>
+        <span class="arb-flag" v-if="cycle.is_arbitrage">高波动套利</span>
+        <span class="reg-flag reg-blackroom" v-if="cycle.trade_forbidden && !(regulation && regulation.is_black_room)" :title="regulationTitle">仅锚定</span>
+      </template>
     </template>
     <span v-else class="muted">加载中…</span>
   </div>
@@ -118,4 +157,25 @@ withDefaults(
   padding: 6px 16px; border-top: 1px solid var(--border);
   background: rgba(10, 17, 32, 0.88); color: var(--muted); font-size: 11px;
 }
+.reg-flag {
+  padding: 1px 7px; border-radius: 999px; font-weight: 700;
+  color: #fde68a; background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+}
+.reg-flag.reg-blackroom {
+  color: #fecaca; background: rgba(239, 68, 68, 0.2);
+  border-color: rgba(239, 68, 68, 0.6);
+}
+.arb-flag {
+  padding: 1px 7px; border-radius: 999px; font-weight: 700;
+  color: #fed7aa; background: rgba(249, 115, 22, 0.16);
+  border: 1px solid rgba(249, 115, 22, 0.48);
+}
+.zt-severe-flag {
+  padding: 1px 7px; border-radius: 999px; font-weight: 700;
+  color: #fff1f2;
+  background: linear-gradient(90deg, rgba(239, 68, 68, 0.36), rgba(249, 115, 22, 0.36));
+  border: 1px solid rgba(248, 113, 113, 0.85);
+}
+.zt-severe-reason { color: #fecaca; }
 </style>

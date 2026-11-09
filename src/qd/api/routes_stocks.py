@@ -915,6 +915,90 @@ def _close_on_or_before(db, code: str, cutoff: str) -> float | None:
     return None if value is None else value
 
 
+def _json_list(raw) -> list[str]:
+    """公告/定位表中的 JSON 字符串数组，非法或缺失时返回空列表。"""
+    try:
+        payload = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(payload, (list, tuple)):
+        return []
+    return [_raw(item) for item in payload if _raw(item)]
+
+
+def _stock_regulation(db, code: str, cutoff: str) -> dict:
+    """该股最新监管状态（不晚于最新 K 线日期）；缺表或空表返回空对象。"""
+    conditions = ["code = ?"]
+    params: list = [code]
+    if cutoff:
+        conditions.append("date <= ?")
+        params.append(cutoff)
+    try:
+        frame = db.query(
+            f"SELECT * FROM stock_regulation_daily WHERE {' AND '.join(conditions)} "
+            f"ORDER BY date DESC LIMIT 1",
+            tuple(params),
+        )
+    except Exception:  # noqa: BLE001 - 旧库可能尚未建监管日表
+        return {}
+    if frame.empty:
+        return {}
+    row = frame.iloc[0]
+    return {
+        "date": _text(row.get("date")),
+        "reg_state": _raw(row.get("reg_state")),
+        "is_watch": _flag(row.get("is_watch")),
+        "is_severe": _flag(row.get("is_severe")),
+        "is_black_room": _flag(row.get("is_black_room")),
+        "trade_forbidden": _flag(row.get("trade_forbidden")),
+        "dev3": _num(row.get("dev3")),
+        "dev10": _num(row.get("dev10")),
+        "dev30": _num(row.get("dev30")),
+        "monitor_start": _text(row.get("monitor_start")),
+        "monitor_until": _text(row.get("monitor_until")),
+        "black_room_until": _text(row.get("black_room_until")),
+        "reg_reason": _raw(row.get("reg_reason")),
+        "anchor_health": _raw(row.get("anchor_health")),
+        "next_zt_severe": _flag(row.get("next_zt_severe")),
+        "next_zt_reason": _raw(row.get("next_zt_reason")),
+    }
+
+
+def _stock_cycle(db, code: str) -> dict:
+    """该股最新一条定位记录中的周期与出现时间字段；缺表或空表返回空对象。"""
+    try:
+        frame = db.query(
+            "SELECT * FROM stock_identity_daily WHERE code = ? "
+            "ORDER BY date DESC, theme_id LIMIT 1",
+            (code,),
+        )
+    except Exception:  # noqa: BLE001 - 旧库可能尚未建定位日表
+        return {}
+    if frame.empty:
+        return {}
+    row = frame.iloc[0]
+    return {
+        "date": _text(row.get("date")),
+        "theme_id": _raw(row.get("theme_id")),
+        "theme_name": _raw(row.get("theme_name")),
+        "identities": _json_list(row.get("identities")),
+        "primary_identity": _raw(row.get("primary_identity")),
+        "leader_state": _raw(row.get("leader_state")),
+        "cycle_peak_boards": _int(row.get("cycle_peak_boards")),
+        "cycle_zt_count": _int(row.get("cycle_zt_count")),
+        "cycle_dt_count": _int(row.get("cycle_dt_count")),
+        "cycle_dt_pre_reg": _int(row.get("cycle_dt_pre_reg")),
+        "is_arbitrage": _flag(row.get("is_arbitrage")),
+        "appear_date": _text(row.get("appear_date")),
+        "appear_phase": _raw(row.get("appear_phase")),
+        "is_supplement": _flag(row.get("is_supplement")),
+        "anchor_health": _raw(row.get("anchor_health")),
+        "reg_state": _raw(row.get("reg_state")),
+        "is_black_room": _flag(row.get("is_black_room")),
+        "trade_forbidden": _flag(row.get("trade_forbidden")),
+    }
+
+
 @router.get("/stocks/{code}/profile")
 def stock_profile(code: str) -> dict:
     db = get_database()
@@ -980,6 +1064,8 @@ def stock_profile(code: str) -> dict:
         "return_1y": return_1y,
         "return_3y": return_3y,
         "adjust_available": adj_count > 0,
+        "regulation": _stock_regulation(db, stock_code, last_bar),
+        "cycle": _stock_cycle(db, stock_code),
     }
 
 

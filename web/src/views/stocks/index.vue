@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { dailyChartOption as buildDailyChartOption } from './chart/daily'
 import { useIntraday } from './composables/useIntraday'
 import { useStockDetail } from './composables/useStockDetail'
 import { useStockSearch } from './composables/useStockSearch'
 import { useTrading } from './composables/useTrading'
-import type { ThemeGroup } from './types'
+import type { ThemeGroup, WorkspaceTab } from './types'
 import CompareToolbar from './components/CompareToolbar.vue'
 import DataStatusDrawer from './components/DataStatusDrawer.vue'
 import IntradayDialog from './components/IntradayDialog.vue'
@@ -18,6 +19,15 @@ import TerminalToolbar from './components/TerminalToolbar.vue'
 import ThemeSidebar from './components/ThemeSidebar.vue'
 import TradeDialog from './components/TradeDialog.vue'
 
+// 工作区标签：驾驶舱/回测/学习/知识库在当页内嵌，不再跳出全屏终端
+const CockpitView = defineAsyncComponent(() => import('../cockpit/index.vue'))
+const BacktestView = defineAsyncComponent(() => import('../backtest/index.vue'))
+const LearnView = defineAsyncComponent(() => import('../learn/index.vue'))
+const KnowledgeView = defineAsyncComponent(() => import('../knowledge/index.vue'))
+
+const route = useRoute()
+const router = useRouter()
+
 // 组件状态桥接
 const marketTrading = ref(false)
 const dataDate = ref('')
@@ -29,6 +39,21 @@ const compareData = ref<any>({ dates: [], series: [] })
 const compareIndexOn = ref(true)
 const picksOpen = ref(false)
 const themeOptions = computed(() => themeGroups.value.map((group) => group.theme_name))
+
+const WORKSPACE_VIEWS: WorkspaceTab[] = ['cockpit', 'backtest', 'learn', 'knowledge']
+const workspaceTab = computed<WorkspaceTab>(() => {
+  const view = String(route.query.view || '') as WorkspaceTab
+  return WORKSPACE_VIEWS.includes(view) ? view : 'terminal'
+})
+function selectWorkspaceTab(tab: WorkspaceTab) {
+  if (tab === workspaceTab.value) return
+  // 离开个股终端前先关闭持仓、数据状态等浮层，避免残留到其他工作区
+  if (tab !== 'terminal') closeTerminalOverlays()
+  const query = { ...route.query }
+  if (tab === 'terminal') delete query.view
+  else query.view = tab
+  void router.replace({ query })
+}
 
 // 惰性变量：先声明，供 setup 期内的回调引用，避免循环依赖的 TDZ。
 let detail!: ReturnType<typeof useStockDetail>
@@ -45,6 +70,34 @@ const { intradayBars, intradayBarsDate, intradayBarsLoading, intradayBarsError, 
 
 const trading = useTrading({ selected, profile, marketTrading, closePicks: () => { picksOpen.value = false }, openIntradayDialog })
 const { account, tradeRows, positionOpen, positionLoading, positionError, tradesLoading, tradesError, tradeNote, settingsCash, settingsDirty, settingsBusy, settingsError, importBusy, positionRows, currentPosition, canSell, loadPositions, openPositionPanel, togglePosition, tradeDialog, tradeAmount, tradeFeeBreakdown, tradeCashAfter, tradeAvailableShares, openTrade, buyCurrent, sellCurrent, setTradeFraction, closeTrade, submitTrade, deleteTradeRow, importSnapshot, saveSettings, openTodayIntraday } = trading
+
+let themeGroupsOpenBefore = true
+
+// 关闭个股终端内已打开的所有浮层（持仓、选强、数据状态、对比、交易、分时、搜索）
+function closeTerminalOverlays() {
+  drawerOpen.value = false
+  positionOpen.value = false
+  picksOpen.value = false
+  compareOpen.value = false
+  searchOpen.value = false
+  closeTrade()
+  closeIntradayDialog()
+}
+
+watch(
+  workspaceTab,
+  (tab, prev) => {
+    // 切到其他工作区时自动收起左侧主线分组和终端浮层，回到个股终端时恢复主线分组状态
+    if (tab !== 'terminal') {
+      if (prev === 'terminal' || prev === undefined) themeGroupsOpenBefore = themeGroupsOpen.value
+      themeGroupsOpen.value = false
+      closeTerminalOverlays()
+      return
+    }
+    if (prev && prev !== 'terminal') themeGroupsOpen.value = themeGroupsOpenBefore
+  },
+  { immediate: true }
+)
 
 const chartOption = computed(() =>
   buildDailyChartOption({
@@ -83,7 +136,13 @@ function togglePicks() {
 async function onBuyPick(item: any) {
   if (!item?.code) return
   await selectStock({ code: item.code, name: item.name })
-  openTrade(item.code, item.name, 'buy', Number(item.price) || 0)
+  openTrade(
+    item.code,
+    item.name,
+    'buy',
+    Number(item.buy_price ?? item.price) || 0,
+    Number(item.buy_shares) || 0
+  )
 }
 
 function onSellPosition(pos: any) {
@@ -112,12 +171,14 @@ function setTradeShares(value: string) {
 
       <TerminalToolbar
         ref="toolbarRef"
+        :workspace-tab="workspaceTab"
         :theme-groups-open="themeGroupsOpen" :position-open="positionOpen" :picks-open="picksOpen" :compare-open="compareOpen"
         :query="query" :include-delisted="includeDelisted" :search-loading="searchLoading" :search-error="searchError"
         :results="results" :searched="searched" :selected-code="selected?.code" :profile="profile"
         :current-position="currentPosition" :can-sell="canSell" :chart-mode="chartMode" :adjust="adjust"
         :show-chan="showChan" :show-strokes="showStrokes" :show-segments="showSegments" :show-zhongshu="showZhongshu"
         :show-signals="showSignals" :bars-loading="barsLoading"
+        @select-workspace-tab="selectWorkspaceTab"
         @toggle-groups="themeGroupsOpen = !themeGroupsOpen" @update:chart-mode="setChartMode" @update:adjust="setAdjust"
         @toggle-chan="showChan = !showChan" @toggle-stroke="showStrokes = !showStrokes" @toggle-segment="showSegments = !showSegments"
         @toggle-zhongshu="showZhongshu = !showZhongshu" @toggle-signal="showSignals = !showSignals"
@@ -128,47 +189,56 @@ function setTradeShares(value: string) {
         @select-stock="selectStock" @search-focus="searchOpen = true"
       />
 
-      <StockChartPanel
-        :selected="selected" :detail-loading="detailLoading" :detail-error="detailError" :bars-error="barsError"
-        :rows="rows" :bars-loading="barsLoading" :chart-mode="chartMode" :chart-option="chartOption"
-        :intraday-bars-loading="intradayBarsLoading" :intraday-bars-error="intradayBarsError" :intraday-bars="intradayBars"
-        :timeshare-reason="timeshareReason" :timeshare-loading="timeshareLoading" :timeshare-has-data="timeshareHasData"
-        :timeshare-option="timeshareOption" :minutes-loading="minutesLoading" :minutes-error="minutesError"
-        :minute-rows="minuteRows" :minutes-data="minutesData" :minute-option="minuteOption"
-        :verdict-summary="verdictSummary" :verdict-confidence-label="verdictConfidenceLabel"
-        :chan-loading="chanLoading" :chan-error="chanError" :bars="bars" :profile="profile"
-        :timeshare-fallback="timeshareFallback" :intraday-bar-option="intradayBarOption" :timeshare-data="timeshareData"
-        @chart-click="onChartClick"
-      />
+      <template v-if="workspaceTab === 'terminal'">
+        <StockChartPanel
+          :selected="selected" :detail-loading="detailLoading" :detail-error="detailError" :bars-error="barsError"
+          :rows="rows" :bars-loading="barsLoading" :chart-mode="chartMode" :chart-option="chartOption"
+          :intraday-bars-loading="intradayBarsLoading" :intraday-bars-error="intradayBarsError" :intraday-bars="intradayBars"
+          :timeshare-reason="timeshareReason" :timeshare-loading="timeshareLoading" :timeshare-has-data="timeshareHasData"
+          :timeshare-option="timeshareOption" :minutes-loading="minutesLoading" :minutes-error="minutesError"
+          :minute-rows="minuteRows" :minutes-data="minutesData" :minute-option="minuteOption"
+          :verdict-summary="verdictSummary" :verdict-confidence-label="verdictConfidenceLabel"
+          :chan-loading="chanLoading" :chan-error="chanError" :bars="bars" :profile="profile"
+          :timeshare-fallback="timeshareFallback" :intraday-bar-option="intradayBarOption" :timeshare-data="timeshareData"
+          @chart-click="onChartClick"
+        />
 
-      <CompareToolbar
-        v-model:open="compareOpen"
-        :bars="bars"
-        :theme-options="themeOptions"
-        @update:data="compareData = $event"
-        @update:index-on="compareIndexOn = $event"
-      />
+        <CompareToolbar
+          v-model:open="compareOpen"
+          :bars="bars"
+          :theme-options="themeOptions"
+          @update:data="compareData = $event"
+          @update:index-on="compareIndexOn = $event"
+        />
 
-      <TerminalStatusBar
-        :selected="selected" :profile="profile" :chart-mode="chartMode" :rows="rows" :bars="bars"
-        :bars-adjust-label="barsAdjustLabel" :chan="chan" :chan-loading="chanLoading" :show-chan="showChan"
-        :strokes="strokes" :segments="segments" :zhongshu="zhongshu" :signals="signals" :chan-error="chanError"
-        :adjust-warning="adjustWarning" :timeshare-data="timeshareData" :timeshare-fallback="timeshareFallback"
-        :intraday-bars="intradayBars" :intraday-bars-date="intradayBarsDate" :timeshare-loading="timeshareLoading"
-        :timeshare-error="timeshareError" :intraday-bars-error="intradayBarsError" :minutes-data="minutesData"
-        :minute-period="minutePeriod" :minute-rows="minuteRows" :minutes-loading="minutesLoading" :minutes-error="minutesError"
-      />
+        <TerminalStatusBar
+          :selected="selected" :profile="profile" :chart-mode="chartMode" :rows="rows" :bars="bars"
+          :bars-adjust-label="barsAdjustLabel" :chan="chan" :chan-loading="chanLoading" :show-chan="showChan"
+          :strokes="strokes" :segments="segments" :zhongshu="zhongshu" :signals="signals" :chan-error="chanError"
+          :adjust-warning="adjustWarning" :timeshare-data="timeshareData" :timeshare-fallback="timeshareFallback"
+          :intraday-bars="intradayBars" :intraday-bars-date="intradayBarsDate" :timeshare-loading="timeshareLoading"
+          :timeshare-error="timeshareError" :intraday-bars-error="intradayBarsError" :minutes-data="minutesData"
+          :minute-period="minutePeriod" :minute-rows="minuteRows" :minutes-loading="minutesLoading" :minutes-error="minutesError"
+        />
 
-      <IntradayDialog
-        :open="intradayDialog.open" :dialog="intradayDialog" :summary="dialogSummary" :warnings="dialogWarnings"
-        :can-refresh="dialogCanRefresh" :has-data="dialogHasData" :option="dialogOption"
-        @close="closeIntradayDialog" @refresh="loadIntradayDialog"
-      />
+        <IntradayDialog
+          :open="intradayDialog.open" :dialog="intradayDialog" :summary="dialogSummary" :warnings="dialogWarnings"
+          :can-refresh="dialogCanRefresh" :has-data="dialogHasData" :option="dialogOption"
+          @close="closeIntradayDialog" @refresh="loadIntradayDialog"
+        />
 
-      <DataStatusDrawer
-        v-model:open="drawerOpen"
-        @update:data-date="dataDate = $event"
-      />
+        <DataStatusDrawer
+          v-model:open="drawerOpen"
+          @update:data-date="dataDate = $event"
+        />
+      </template>
+
+      <div class="workspace-scroll" v-else>
+        <CockpitView v-if="workspaceTab === 'cockpit'" />
+        <BacktestView v-else-if="workspaceTab === 'backtest'" />
+        <LearnView v-else-if="workspaceTab === 'learn'" />
+        <KnowledgeView v-else-if="workspaceTab === 'knowledge'" />
+      </div>
     </div>
 
     <PositionSidebar
@@ -214,5 +284,12 @@ function setTradeShares(value: string) {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.workspace-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 24px 40px;
 }
 </style>

@@ -97,6 +97,7 @@ def _theme_v2_chain(db: Database, cfg: dict, target: str) -> dict:
     from qd.features.dual_axis import rebuild_dual_axis
     from qd.features.leader_lifecycle import rebuild_leader_lifecycle
     from qd.features.mainline import rebuild_mainline
+    from qd.features.regulation import rebuild_stock_regulation
     from qd.features.stock_identity import rebuild_stock_identity
     from qd.features.theme_end import rebuild_theme_end
     from qd.features.theme_rebuild import rebuild_theme_v2
@@ -107,6 +108,7 @@ def _theme_v2_chain(db: Database, cfg: dict, target: str) -> dict:
         # 先落涨停原因，v2 强度依赖唯一主因；缺失时才退回行业兜底
         ("limit_reason", lambda: sync_limit_reason(db, cfg, date=target)),
         ("theme_v2", lambda: rebuild_theme_v2(db, cfg, target, target)),
+        ("regulation", lambda: rebuild_stock_regulation(db, target, target)),
         ("mainline", lambda: rebuild_mainline(db, target, target)),
         ("theme_roles", lambda: rebuild_theme_roles(db, target, target)),
         ("dual_axis", lambda: rebuild_dual_axis(db, target, target)),
@@ -194,6 +196,13 @@ def _close_verify(db: Database, cfg: dict) -> dict:
     from qd.sync.intraday_sync import verify_close_complete
 
     return verify_close_complete(db, retry=True, cfg=cfg)
+
+
+def _minute_archive(db: Database, cfg: dict) -> dict:
+    """收盘后把当天全部沪深个股的 1 分钟分时与开盘竞价归档，供回看与回测。"""
+    from qd.sync.minute_archive import archive_minute_day
+
+    return archive_minute_day(db, cfg)
 
 
 def _auction_tick(db: Database, cfg: dict) -> dict:
@@ -312,6 +321,15 @@ def build_scheduler(cfg: dict | None = None) -> BackgroundScheduler:
         CronTrigger(day_of_week="mon-fri", hour=hour, minute=minute, timezone=tz),
         id="close_verify",
         name="收盘完整性校验",
+    )
+
+    # 全市场分时归档依赖当日行情已落库，放在收盘校验之后；耗时较长但只跑一次
+    hour, minute = _at(schedule.get("minute_archive", "15:50"), (15, 50))
+    scheduler.add_job(
+        _guard("minute_archive", _minute_archive),
+        CronTrigger(day_of_week="mon-fri", hour=hour, minute=minute, timezone=tz),
+        id="minute_archive",
+        name="收盘全市场分时+竞价归档",
     )
 
     hour, minute = _at(schedule.get("daily_stats", "17:00"), (17, 0))

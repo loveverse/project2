@@ -54,6 +54,12 @@ def _seed(db: Database) -> None:
             "leader_code": "600001",
             "confidence": "exact",
             "persistence": 8 if day == LATEST else 3,
+            "leader_mode": "双龙头",
+            "cycle_leader_code": "600001",
+            "cycle_leader_name": "甲",
+            "cycle_leader_peak_boards": 4,
+            "leader_reg_state": "重点监控" if day == LATEST else "正常",
+            "anchor_health": "监管观察",
         }
         for index, day in enumerate(DATES)
     ]
@@ -61,7 +67,8 @@ def _seed(db: Database) -> None:
         "theme_strength_daily",
         pd.DataFrame(strength),
         ["date", "theme_id", "theme_name", "zt_count", "max_board", "index_close",
-         "leader_code", "confidence", "persistence"],
+         "leader_code", "confidence", "persistence", "leader_mode", "cycle_leader_code",
+         "cycle_leader_name", "cycle_leader_peak_boards", "leader_reg_state", "anchor_health"],
     )
 
     closes = {
@@ -161,19 +168,41 @@ def _seed(db: Database) -> None:
     identities = [
         {"date": LATEST, "theme_id": THEME_ID, "theme_name": THEME_NAME, "code": "600001",
          "name": "甲", "identities": '["总龙", "先于", "绕异动"]', "primary_identity": "总龙",
-         "is_early": True, "is_cross": False, "is_anomaly_ok": True, "leader_state": "确认"},
+         "is_early": True, "is_cross": False, "is_anomaly_ok": True, "leader_state": "确认",
+         "reg_state": "重点监控", "is_black_room": True, "black_room_until": "2024-07-05",
+         "trade_forbidden": True, "cycle_peak_boards": 4, "cycle_zt_count": 4,
+         "cycle_dt_count": 1, "cycle_dt_pre_reg": 0, "is_arbitrage": False,
+         "appear_date": "2024-06-24", "appear_phase": "启动期", "is_supplement": False,
+         "is_launch_leader": True, "anchor_health": "监管观察",
+         "next_zt_severe": True, "next_zt_reason": "明日涨停将触发第3次同向异动"},
         {"date": LATEST, "theme_id": THEME_ID, "theme_name": THEME_NAME, "code": "600002",
-         "name": "乙", "identities": '["补涨"]', "primary_identity": "补涨",
-         "is_early": False, "is_cross": False, "is_anomaly_ok": False, "leader_state": "候选"},
+         "name": "乙", "identities": '["补涨龙"]', "primary_identity": "补涨龙",
+         "is_early": False, "is_cross": False, "is_anomaly_ok": False, "leader_state": "候选",
+         "reg_state": "正常", "is_black_room": False, "black_room_until": "",
+         "trade_forbidden": False, "cycle_peak_boards": 2, "cycle_zt_count": 2,
+         "cycle_dt_count": 0, "cycle_dt_pre_reg": 0, "is_arbitrage": False,
+         "appear_date": "2024-06-27", "appear_phase": "延续期", "is_supplement": True,
+         "is_launch_leader": False, "anchor_health": "监管观察",
+         "next_zt_severe": False, "next_zt_reason": ""},
         {"date": LATEST, "theme_id": THEME_ID, "theme_name": THEME_NAME, "code": "600003",
          "name": "丙", "identities": '["情绪先锋", "伴生"]', "primary_identity": "情绪先锋",
-         "is_early": False, "is_cross": False, "is_anomaly_ok": False, "leader_state": ""},
+         "is_early": False, "is_cross": False, "is_anomaly_ok": False, "leader_state": "",
+         "reg_state": "正常", "is_black_room": False, "black_room_until": "",
+         "trade_forbidden": False, "cycle_peak_boards": 1, "cycle_zt_count": 1,
+         "cycle_dt_count": 0, "cycle_dt_pre_reg": 0, "is_arbitrage": False,
+         "appear_date": "2024-06-24", "appear_phase": "启动期", "is_supplement": False,
+         "is_launch_leader": False, "anchor_health": "",
+         "next_zt_severe": False, "next_zt_reason": ""},
     ]
     db.upsert(
         "stock_identity_daily",
         pd.DataFrame(identities),
         ["date", "theme_id", "theme_name", "code", "name", "identities", "primary_identity",
-         "is_early", "is_cross", "is_anomaly_ok", "leader_state"],
+         "is_early", "is_cross", "is_anomaly_ok", "leader_state", "reg_state", "is_black_room",
+         "black_room_until", "trade_forbidden", "cycle_peak_boards", "cycle_zt_count",
+         "cycle_dt_count", "cycle_dt_pre_reg", "is_arbitrage", "appear_date", "appear_phase",
+         "is_supplement", "is_launch_leader", "anchor_health", "next_zt_severe",
+         "next_zt_reason"],
     )
 
     ends = [{
@@ -321,8 +350,11 @@ def test_mainline_default_filters_weak(seeded_client):
     assert [item["theme_name"] for item in body["mainlines"]] == [THEME_NAME, "算力"]
     assert body["mainlines"][0]["tier"] == "主线"
     for field in ("theme_name", "tier", "score", "percentile", "zt_count", "max_board",
-                  "rs_5d", "confidence"):
+                  "rs_5d", "confidence", "leader_mode", "cycle_leader_code",
+                  "cycle_leader_name", "anchor_health"):
         assert field in body["mainlines"][0]
+    assert body["mainlines"][0]["leader_mode"] == "双龙头"
+    assert body["mainlines"][0]["anchor_health"] == "监管观察"
 
     types = {item["dragon_type"] for item in body["dragons"]}
     assert types == {"总龙", "板块龙"}
@@ -364,15 +396,34 @@ def test_theme_groups_default_and_include_weak(seeded_client):
     assert [group["theme_name"] for group in body["groups"]] == [THEME_NAME]
 
     theme_group = body["groups"][0]
-    for field in ("theme_name", "tier", "score", "zt_count", "max_board", "stocks"):
+    for field in ("theme_name", "tier", "score", "zt_count", "max_board", "stocks",
+                  "leader_mode", "cycle_leader_code", "cycle_leader_name",
+                  "cycle_leader_peak_boards", "leader_reg_state", "anchor_health"):
         assert field in theme_group
+    assert theme_group["leader_mode"] == "双龙头"
+    assert theme_group["cycle_leader_code"] == "600001"
+    assert theme_group["cycle_leader_peak_boards"] == 4
+    assert theme_group["anchor_health"] == "监管观察"
     assert [stock["code"] for stock in theme_group["stocks"]] == ["600003", "600001", "600002"]
     leader = next(stock for stock in theme_group["stocks"] if stock["code"] == "600001")
     for field in ("code", "name", "role", "boards", "money_score", "sector_score",
-                  "quadrant", "lifecycle_state"):
+                  "quadrant", "lifecycle_state", "reg_state", "is_black_room",
+                  "cycle_peak_boards", "appear_phase", "is_supplement",
+                  "next_zt_severe", "next_zt_reason"):
         assert field in leader
     assert leader["boards"] == 4
     assert leader["lifecycle_state"] == "加速"
+    assert leader["reg_state"] == "重点监控"
+    assert leader["is_black_room"] is True
+    assert leader["cycle_peak_boards"] == 4
+    assert leader["appear_phase"] == "启动期"
+    assert leader["is_supplement"] is False
+    assert leader["next_zt_severe"] is True
+    assert "同向异动" in leader["next_zt_reason"]
+
+    supplement = next(stock for stock in theme_group["stocks"] if stock["code"] == "600002")
+    assert supplement["appear_phase"] == "延续期"
+    assert supplement["is_supplement"] is True
 
     weak = seeded_client.get(
         "/api/research/theme-groups", params={"date": LATEST, "include_weak": "true"}
@@ -412,6 +463,8 @@ def test_mainline_identity_persistence_and_end_fields(seeded_client):
     assert core["is_cross"] is False
     assert core["is_anomaly_ok"] is True
     assert core["leader_state"] == "确认"
+    assert core["next_zt_severe"] is True
+    assert "同向异动" in core["next_zt_reason"]
 
     ended = next(item for item in body["mainlines"] if item["theme_name"] == "算力")
     assert ended["ended"] is True

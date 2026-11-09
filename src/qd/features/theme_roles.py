@@ -1,30 +1,44 @@
 """板块内角色引擎与市场总龙/板块龙双轨。
 
 口径：
-- 角色按 ``date × theme`` 联合计算：情绪先锋、前排/空间龙、中军/容量核心、
+- 基础角色按 ``date × theme`` 计算：情绪先锋、前排/空间龙、中军/容量核心、
   跟风、补涨；每只股票每个题材每日只保留一个主角色；
-- 情绪先锋优先用首封时间，全部缺失时用本轮题材周期首个涨停日的最高板代理，
-  并标记 ``proxy=true``；
-- 前排按「板高 → 封单/流通市值 → 首封时间 → 成交额」排序；
-- 中军按流通市值（缺失用成交额/换手率估算）与成交额排序，可不在涨停名单；
-- 补涨只取题材未退潮、5 日涨幅落后前排至少 5 个百分点且当日上涨的扩散成员；
-- 市场总龙取全市场最高板涨停股，板块龙取主线题材内角色优先级最高者，
-  聚焦列表最多 2 只且同一只去重。
+- 在此之上由 ``leader_structure`` 按启动期确定题材龙（含情绪龙）、趋势龙与
+  补涨龙，覆盖到对应股票的角色行；
+- 市场总龙只能来自启动期龙头，或高度严格超过原龙头且当日封板的挑战者；
+  排序先看周期最高板、累计涨停、监管前跌停，再看出现与启动时间，五维分数
+  只作质量分与状态机，不参与排序；断板不摘帽，监管只加锚定标记；
+- 板块龙取每个未终结、涨停 ≥2 或主线/轮动题材的启动期龙头，补涨票不得入选；
+  补涨龙单独写入 ``theme_dragon_daily``。
 
-纯函数 ``assign_roles`` / ``select_dragons`` 不读写库；``rebuild_theme_roles``
-负责读库、向前多读 warmup 交易日并幂等写入 ``theme_role_daily``。
+纯函数 ``assign_roles`` / ``classify_leader_structure`` / ``select_dragons``
+不读写库；``rebuild_theme_roles`` 负责读库、向前多读 warmup 交易日并幂等写入
+``theme_role_daily`` / ``theme_dragon_daily``，同步回写题材强度龙头字段。
 """
 
 from __future__ import annotations
 
+import bisect
 import json
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from qd.features.cycle_stats import CYCLE_STATS_COLS, compute_cycle_stats
 from qd.features.ladder import first_seal_minutes
-from qd.features.mainline import TIER_MAINLINE, TIER_RETREAT
+from qd.features.leader_structure import (
+    LEADER_MODE_NONE,
+    ROLE_ANCHOR,
+    ROLE_CATCHUP,
+    ROLE_EMOTION,
+    ROLE_SUPPLEMENT,
+    ROLE_THEME,
+    ROLE_THEME_EMOTION,
+    ROLE_TREND,
+    classify_leader_structure,
+)
+from qd.features.mainline import TIER_MAINLINE, TIER_RETREAT, TIER_ROTATION
 from qd.logging import get_logger
 from qd.utils.calendar import to_date
 
@@ -34,24 +48,49 @@ ROLE_PIONEER = "情绪先锋"
 ROLE_FRONT = "前排/空间龙"
 ROLE_MID = "中军/容量核心"
 ROLE_FOLLOWER = "跟风"
-ROLE_CATCHUP = "补涨"
 ROLE_PRIORITY = {
+    ROLE_ANCHOR: 0,
+    ROLE_THEME: 1,
+    ROLE_EMOTION: 1,
+    ROLE_THEME_EMOTION: 1,
     ROLE_PIONEER: 1,
     ROLE_FRONT: 2,
+    ROLE_TREND: 2,
     ROLE_MID: 3,
+    ROLE_SUPPLEMENT: 3,
     ROLE_FOLLOWER: 4,
     ROLE_CATCHUP: 5,
 }
+# 龙头结构输出的 seed 角色（总龙/板块龙候选来源）
+SEED_ROLES = (ROLE_ANCHOR, ROLE_THEME, ROLE_EMOTION, ROLE_THEME_EMOTION)
 
-ROLE_COLS = [
+ROLE_BASE_COLS = [
     "date", "theme_id", "code", "name", "role", "role_rank", "proxy", "metrics_json",
     "cycle_id", "cycle_start_date", "role_event",
 ]
+# 周期与出现时间字段（Task 2），由 compute_cycle_stats 计算后并入角色行
+ROLE_CYCLE_COLS = [col for col in CYCLE_STATS_COLS if col not in ("date", "theme_id", "code")]
+ROLE_COLS = ROLE_BASE_COLS + ROLE_CYCLE_COLS
+
+_CYCLE_FLAG_COLS = (
+    "is_launch_leader", "is_supplement", "height_exceeds_incumbent", "is_arbitrage",
+)
+_CYCLE_INT_COLS = (
+    "cycle_peak_boards", "cycle_zt_count", "cycle_dt_count", "cycle_dt_pre_reg",
+    "incumbent_peak_boards",
+)
+_CYCLE_TEXT_COLS = (
+    "theme_launch_date", "appear_date", "appear_phase", "leader_divergence_date",
+    "cycle_first_zt_date", "incumbent_code",
+)
+_CYCLE_FLOAT_COLS = ("appear_lag", "cycle_max_drawdown")
 DRAGON_COLS = [
     "date", "code", "name", "theme_id", "theme_name", "role", "dragon_type",
     "boards", "seal_amount", "first_seal_time",
     "cycle_id", "cycle_start_date", "relation_json",
     "score", "leader_state", "score_json",
+    "appear_date", "appear_phase", "cycle_peak_boards", "cycle_zt_count",
+    "cycle_dt_pre_reg", "reg_state", "is_black_room", "trade_forbidden",
 ]
 
 DRAGON_TOTAL = "总龙"
@@ -84,6 +123,8 @@ _END_COLS = ["date", "theme_id", "end_date", "exit_only_until"]
 
 CATCHUP_MIN_GAP = 5.0
 CATCHUP_LIMIT = 5
+# 周期统计需要覆盖完整周期，回读历史默认不少于 120 个交易日
+CYCLE_WARMUP_DAYS = 120
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +186,31 @@ def _json_number(value) -> float | None:
 
 def _empty(cols: list[str]) -> pd.DataFrame:
     return pd.DataFrame(columns=cols)
+
+
+def _finalize_cycle_cols(frame: pd.DataFrame) -> pd.DataFrame:
+    """补齐周期字段并统一类型/列顺序；缺失列与 NaN 一律走默认值。"""
+    out = frame.copy()
+    for col in _CYCLE_TEXT_COLS:
+        if col not in out.columns:
+            out[col] = ""
+        out[col] = out[col].map(_date_text if col.endswith("_date") else _text)
+    for col in _CYCLE_FLAG_COLS:
+        if col not in out.columns:
+            out[col] = False
+        out[col] = out[col].map(_truthy)
+    for col in _CYCLE_INT_COLS:
+        if col not in out.columns:
+            out[col] = 0
+        out[col] = pd.to_numeric(out[col], errors="coerce").fillna(0).astype(int)
+    for col in _CYCLE_FLOAT_COLS:
+        if col not in out.columns:
+            out[col] = np.nan if col == "appear_lag" else 0.0
+        out[col] = pd.to_numeric(out[col], errors="coerce")
+    for col in ROLE_COLS:
+        if col not in out.columns:
+            out[col] = None
+    return out[ROLE_COLS]
 
 
 # ---------------------------------------------------------------------------
@@ -291,6 +357,14 @@ def _normalize_roles(roles: pd.DataFrame | None) -> pd.DataFrame:
     for col, default in (
         ("name", ""), ("role", ""), ("role_rank", 1), ("proxy", False), ("metrics_json", ""),
         ("cycle_id", ""), ("cycle_start_date", ""), ("role_event", ""),
+        ("theme_launch_date", ""), ("appear_date", ""), ("appear_lag", np.nan),
+        ("appear_phase", ""), ("leader_divergence_date", ""), ("is_launch_leader", False),
+        ("is_supplement", False), ("height_exceeds_incumbent", False),
+        ("cycle_peak_boards", 0), ("cycle_zt_count", 0), ("cycle_dt_count", 0),
+        ("cycle_dt_pre_reg", 0), ("cycle_first_zt_date", ""), ("cycle_max_drawdown", 0.0),
+        ("is_arbitrage", False), ("incumbent_code", ""), ("incumbent_peak_boards", 0),
+        ("reg_state", ""), ("is_black_room", False), ("black_room_until", ""),
+        ("trade_forbidden", False), ("anchor_health", ""),
     ):
         if col not in df.columns:
             df[col] = default
@@ -305,6 +379,14 @@ def _normalize_roles(roles: pd.DataFrame | None) -> pd.DataFrame:
     df["cycle_id"] = df["cycle_id"].map(_text)
     df["cycle_start_date"] = df["cycle_start_date"].map(_date_text)
     df["role_event"] = df["role_event"].map(_text)
+    for col in _CYCLE_TEXT_COLS + ("reg_state", "black_room_until", "anchor_health"):
+        df[col] = df[col].map(_date_text if col.endswith("_date") else _text)
+    for col in _CYCLE_FLAG_COLS + ("is_black_room", "trade_forbidden"):
+        df[col] = df[col].map(_truthy)
+    for col in _CYCLE_INT_COLS:
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int)
+    for col in _CYCLE_FLOAT_COLS:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
     df = df[df["date"].ne("") & df["code"].ne("") & df["theme_id"].ne("")]
     return df.drop_duplicates(["date", "theme_id", "code"], keep="last").reset_index(drop=True)
 
@@ -847,14 +929,14 @@ def assign_roles(
 
     if not rows:
         return _empty(ROLE_COLS)
-    out = pd.DataFrame(rows, columns=ROLE_COLS)
+    out = pd.DataFrame(rows, columns=ROLE_BASE_COLS)
     out["_priority"] = out["role"].map(lambda role: ROLE_PRIORITY.get(str(role), 99))
     out = out.sort_values(
         ["date", "theme_id", "_priority", "role_rank", "code"],
         ascending=[True, True, True, True, True],
         kind="stable",
     ).drop(columns="_priority")
-    return out.reset_index(drop=True)
+    return _finalize_cycle_cols(out.reset_index(drop=True))
 
 
 # ---------------------------------------------------------------------------
@@ -1061,6 +1143,14 @@ def _dragon_row(
     score: float | None = None,
     leader_state: str = "",
     score_json: str = "",
+    appear_date: str = "",
+    appear_phase: str = "",
+    cycle_peak_boards: int = 0,
+    cycle_zt_count: int = 0,
+    cycle_dt_pre_reg: int = 0,
+    reg_state: str = "",
+    is_black_room: bool = False,
+    trade_forbidden: bool = False,
 ) -> dict:
     return {
         "date": date,
@@ -1079,10 +1169,18 @@ def _dragon_row(
         "score": None if score is None else round(float(score), 2),
         "leader_state": leader_state,
         "score_json": score_json,
+        "appear_date": appear_date,
+        "appear_phase": appear_phase,
+        "cycle_peak_boards": int(cycle_peak_boards),
+        "cycle_zt_count": int(cycle_zt_count),
+        "cycle_dt_pre_reg": int(cycle_dt_pre_reg),
+        "reg_state": reg_state,
+        "is_black_room": bool(is_black_room),
+        "trade_forbidden": bool(trade_forbidden),
     }
 
 
-def select_dragons(
+def _select_dragons_legacy(
     roles: pd.DataFrame | None,
     strength: pd.DataFrame | None,
     features: pd.DataFrame | None,
@@ -1092,10 +1190,10 @@ def select_dragons(
     reasons: pd.DataFrame | None = None,
     theme_ends: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """输出市场总龙 + 主线板块龙 + 补涨龙及关系链（去重，最多 ``max_focus`` 只）。
+    """旧口径：无龙头结构/周期统计时的兜底（按四要素总分选总龙）。
 
-    总龙按四要素总分降序选取；``history`` 传入含 warmup 的特征用于 5 日收益，
-    ``reasons`` 提供炸板次数，``theme_ends`` 用于屏蔽已终结题材。
+    仅在未传入 ``leader_structure`` 与 ``cycle_stats`` 时使用，保证历史调用与
+    老测试向前兼容；真实链路一律走启动期龙头 + 周期高度新口径。
     """
     feat = _normalize_features(features)
     if feat.empty:
@@ -1472,6 +1570,688 @@ def select_dragons(
 
 
 # ---------------------------------------------------------------------------
+# 龙头结构 → 总龙/板块龙/补涨龙
+# ---------------------------------------------------------------------------
+_LEADER_INPUT_COLS = [
+    "date", "theme_id", "theme_name", "code", "name", "role", "leader_mode",
+    "appear_date", "appear_phase", "cycle_peak_boards", "cycle_zt_count",
+    "cycle_dt_pre_reg", "cycle_start_date", "cycle_id", "is_supplement",
+    "height_exceeds_incumbent", "is_arbitrage", "reg_state", "is_black_room",
+    "trade_forbidden", "anchor_health",
+]
+_STAT_INPUT_COLS = [
+    "date", "theme_id", "code", "appear_date", "appear_phase", "cycle_peak_boards",
+    "cycle_zt_count", "cycle_dt_pre_reg", "cycle_start_date", "is_supplement",
+    "height_exceeds_incumbent", "is_launch_leader", "is_arbitrage", "incumbent_code",
+    "incumbent_peak_boards",
+]
+_REG_INPUT_COLS = [
+    "date", "code", "reg_state", "is_black_room", "trade_forbidden", "anchor_health",
+]
+
+
+def _normalize_leaders(leader_structure: pd.DataFrame | None) -> pd.DataFrame:
+    if leader_structure is None or leader_structure.empty or not {
+        "date", "theme_id", "code"
+    }.issubset(leader_structure.columns):
+        return _empty(_LEADER_INPUT_COLS)
+    df = leader_structure.copy()
+    for col, default in (
+        ("theme_name", ""), ("name", ""), ("role", ""), ("leader_mode", ""),
+        ("appear_date", ""), ("appear_phase", ""), ("cycle_peak_boards", 0),
+        ("cycle_zt_count", 0), ("cycle_dt_pre_reg", 0), ("cycle_start_date", ""),
+        ("cycle_id", ""), ("is_supplement", False), ("height_exceeds_incumbent", False),
+        ("is_arbitrage", False), ("reg_state", ""), ("is_black_room", False),
+        ("trade_forbidden", False), ("anchor_health", ""),
+    ):
+        if col not in df.columns:
+            df[col] = default
+    df["date"] = df["date"].map(_date_text)
+    df["theme_id"] = df["theme_id"].map(_text)
+    df["code"] = df["code"].map(_norm_code)
+    for col in ("theme_name", "name", "role", "leader_mode", "appear_phase",
+                "cycle_id", "reg_state", "anchor_health"):
+        df[col] = df[col].map(_text)
+    for col in ("appear_date", "cycle_start_date"):
+        df[col] = df[col].map(_date_text)
+    for col in ("is_supplement", "height_exceeds_incumbent", "is_arbitrage",
+                "is_black_room", "trade_forbidden"):
+        df[col] = df[col].map(_truthy)
+    for col in ("cycle_peak_boards", "cycle_zt_count", "cycle_dt_pre_reg"):
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int)
+    df = df[df["date"].ne("") & df["theme_id"].ne("") & df["code"].ne("")]
+    return df.drop_duplicates(["date", "theme_id", "code"], keep="last").reset_index(drop=True)[
+        _LEADER_INPUT_COLS
+    ]
+
+
+def _normalize_dragon_stats(cycle_stats: pd.DataFrame | None) -> pd.DataFrame:
+    if cycle_stats is None or cycle_stats.empty or not {
+        "date", "theme_id", "code"
+    }.issubset(cycle_stats.columns):
+        return _empty(_STAT_INPUT_COLS)
+    df = cycle_stats.copy()
+    for col, default in (
+        ("appear_date", ""), ("appear_phase", ""), ("cycle_peak_boards", 0),
+        ("cycle_zt_count", 0), ("cycle_dt_pre_reg", 0), ("theme_launch_date", ""),
+        ("is_supplement", False), ("height_exceeds_incumbent", False),
+        ("is_launch_leader", False), ("is_arbitrage", False), ("incumbent_code", ""),
+        ("incumbent_peak_boards", 0),
+    ):
+        if col not in df.columns:
+            df[col] = default
+    df["date"] = df["date"].map(_date_text)
+    df["theme_id"] = df["theme_id"].map(_text)
+    df["code"] = df["code"].map(_norm_code)
+    df["appear_date"] = df["appear_date"].map(_date_text)
+    df["appear_phase"] = df["appear_phase"].map(_text)
+    df["cycle_start_date"] = df["theme_launch_date"].map(_date_text)
+    df["incumbent_code"] = df["incumbent_code"].map(_norm_code)
+    for col in ("is_supplement", "height_exceeds_incumbent", "is_launch_leader", "is_arbitrage"):
+        df[col] = df[col].map(_truthy)
+    for col in ("cycle_peak_boards", "cycle_zt_count", "cycle_dt_pre_reg",
+                "incumbent_peak_boards"):
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int)
+    df = df[df["date"].ne("") & df["theme_id"].ne("") & df["code"].ne("")]
+    return df.drop_duplicates(["date", "theme_id", "code"], keep="last").reset_index(drop=True)[
+        _STAT_INPUT_COLS
+    ]
+
+
+def _normalize_regulation_input(regulation: pd.DataFrame | None) -> pd.DataFrame:
+    if regulation is None or regulation.empty or not {"date", "code"}.issubset(
+        regulation.columns
+    ):
+        return _empty(_REG_INPUT_COLS)
+    df = regulation.copy()
+    for col, default in (
+        ("reg_state", ""), ("is_black_room", False), ("trade_forbidden", False),
+        ("anchor_health", ""),
+    ):
+        if col not in df.columns:
+            df[col] = default
+    df["date"] = df["date"].map(_date_text)
+    df["code"] = df["code"].map(_norm_code)
+    df["reg_state"] = df["reg_state"].map(_text)
+    df["anchor_health"] = df["anchor_health"].map(_text)
+    for col in ("is_black_room", "trade_forbidden"):
+        df[col] = df[col].map(_truthy)
+    df = df[df["date"].ne("") & df["code"].ne("")]
+    return df.drop_duplicates(["date", "code"], keep="last").reset_index(drop=True)[
+        _REG_INPUT_COLS
+    ]
+
+
+def _candidate_order(item: dict) -> tuple:
+    """总龙/板块龙排序：周期高度优先，五维分数不参与排序。"""
+    return (
+        -int(_num(item.get("cycle_peak_boards"))),
+        -int(_num(item.get("cycle_zt_count"))),
+        int(_num(item.get("cycle_dt_pre_reg"))),
+        _text(item.get("appear_date")) or "9999-12-31",
+        _text(item.get("cycle_start_date")) or "9999-12-31",
+        -_num(item.get("amount")),
+        _text(item.get("code")),
+    )
+
+
+def _is_seed_role(role: str) -> bool:
+    return _text(role) in SEED_ROLES
+
+
+def _select_dragons_structured(
+    roles: pd.DataFrame | None,
+    strength: pd.DataFrame | None,
+    features: pd.DataFrame | None,
+    mainline: pd.DataFrame | None,
+    max_focus: int,
+    history: pd.DataFrame | None,
+    reasons: pd.DataFrame | None,
+    theme_ends: pd.DataFrame | None,
+    leader_df: pd.DataFrame,
+    stats_df: pd.DataFrame,
+    regulation: pd.DataFrame | None,
+) -> pd.DataFrame:
+    feat = _normalize_features(features)
+    if feat.empty:
+        return _empty(DRAGON_COLS)
+    role_df = _normalize_roles(roles)
+    strength_df = _normalize_strength(strength)
+    mainline_df = _normalize_mainline(mainline)
+    reason_df = _normalize_reasons(reasons)
+    reg_df = _normalize_regulation_input(regulation)
+    max_focus = max(0, int(max_focus))
+    if max_focus <= 0:
+        return _empty(DRAGON_COLS)
+
+    ret5_pct_map = _ret5_map(feat, history)
+    active_ends = _active_theme_ends(theme_ends)
+    reason_by_key = {
+        (str(row["date"]), str(row["code"])): row for row in reason_df.to_dict("records")
+    }
+    reg_by_key = {
+        (str(row["date"]), str(row["code"])): row for row in reg_df.to_dict("records")
+    }
+    feat_by_key = {
+        (str(row["date"]), str(row["code"])): row for row in feat.to_dict("records")
+    }
+    strength_by_key = {
+        (str(row["date"]), str(row["theme_id"])): row
+        for row in strength_df.to_dict("records")
+    }
+    tier_by_key = {
+        (str(row["date"]), str(row["theme_id"])): _text(row["tier"])
+        for row in mainline_df.to_dict("records")
+    }
+    leader_by_key = {
+        (str(row["date"]), str(row["theme_id"]), str(row["code"])): row
+        for row in leader_df.to_dict("records")
+    }
+    leader_theme_by_key = {
+        (str(row["date"]), str(row["code"])): str(row["theme_id"])
+        for row in leader_df.to_dict("records")
+    }
+    leader_theme_by_code: dict[str, str] = {}
+    for row in leader_df.to_dict("records"):
+        leader_theme_by_code.setdefault(str(row["code"]), str(row["theme_id"]))
+    role_by_key: dict[tuple[str, str], dict] = {}
+    role_by_theme: dict[tuple[str, str], list[dict]] = {}
+    for row in role_df.to_dict("records"):
+        key = (str(row["date"]), str(row["code"]))
+        existing = role_by_key.get(key)
+        if existing is None or _role_order(row) < _role_order(existing):
+            role_by_key[key] = row
+        role_by_theme.setdefault((str(row["date"]), str(row["theme_id"])), []).append(row)
+
+    trade_dates = sorted(set(feat["date"].astype(str)) | set(leader_df["date"].astype(str)))
+    position = {date: index for index, date in enumerate(trade_dates)}
+    previous_date = {
+        date: (trade_dates[index - 1] if index > 0 else "")
+        for date, index in position.items()
+    }
+    market_board: dict[str, float] = {}
+    for date, day in feat.groupby("date", sort=True):
+        boards = [
+            _num(row.get("boards"))
+            for row in day.to_dict("records")
+            if _truthy(row.get("is_zt"))
+        ]
+        market_board[str(date)] = max(boards) if boards else 0.0
+
+    def _theme_of(date: str, code: str) -> str:
+        theme_id = leader_theme_by_key.get((date, code))
+        if theme_id:
+            return theme_id
+        role = role_by_key.get((date, code))
+        if role is not None:
+            return _text(role.get("theme_id"))
+        return leader_theme_by_code.get(code, "")
+
+    def _ret5_frac(date: str, code: str) -> float:
+        value = ret5_pct_map.get((date, code), np.nan)
+        return 0.0 if pd.isna(value) else float(value) / 100.0
+
+    zt_theme_count: dict[tuple[str, str], float] = {}
+    theme_board: dict[tuple[str, str], float] = {}
+    for row in feat.to_dict("records"):
+        if not _truthy(row.get("is_zt")):
+            continue
+        key = (str(row["date"]), _theme_of(str(row["date"]), str(row["code"])))
+        zt_theme_count[key] = zt_theme_count.get(key, 0.0) + 1.0
+        theme_board[key] = max(theme_board.get(key, 0.0), _num(row.get("boards")))
+
+    def _theme_zt(date: str, theme_id: str) -> float:
+        row = strength_by_key.get((date, theme_id), {})
+        return max(_num(row.get("zt_count")), zt_theme_count.get((date, theme_id), 0.0))
+
+    def _theme_max_board(date: str, theme_id: str) -> float:
+        row = strength_by_key.get((date, theme_id), {})
+        return max(_num(row.get("max_board")), theme_board.get((date, theme_id), 0.0))
+
+    def _reg(date: str, code: str) -> dict:
+        return reg_by_key.get((date, code), {})
+
+    def _make_candidate(
+        *,
+        date: str,
+        theme_id: str,
+        code: str,
+        role: str,
+        peak: int,
+        zt_count: int,
+        dt_pre: int,
+        appear_date: str,
+        appear_phase: str,
+        cycle_start: str,
+        cycle_id: str,
+        source: str,
+        trade_forbidden: bool = False,
+        reg_state: str = "",
+        is_black_room: bool = False,
+    ) -> dict:
+        feature = feat_by_key.get((date, code), {})
+        reason = reason_by_key.get((date, code), {})
+        reg = _reg(date, code)
+        return {
+            "date": date,
+            "theme_id": theme_id,
+            "code": code,
+            "name": _text(feature.get("name"))
+            or _text(leader_by_key.get((date, theme_id, code), {}).get("name")),
+            "role": role,
+            "cycle_peak_boards": int(peak),
+            "cycle_zt_count": int(zt_count),
+            "cycle_dt_pre_reg": int(dt_pre),
+            "appear_date": _text(appear_date),
+            "appear_phase": _text(appear_phase),
+            "cycle_start_date": _text(cycle_start),
+            "cycle_id": cycle_id,
+            "boards": _num(feature.get("boards")),
+            "is_zt": _truthy(feature.get("is_zt")),
+            "amount": _num(feature.get("amount")),
+            "seal_amount": _num(reason.get("seal_amount")),
+            "first_seal_time": _text(reason.get("first_seal_time")),
+            "reg_state": _text(reg.get("reg_state")) or reg_state,
+            "is_black_room": _truthy(reg.get("is_black_room")) or is_black_room,
+            "trade_forbidden": _truthy(reg.get("trade_forbidden")) or trade_forbidden,
+            "source": source,
+        }
+
+    rows: list[dict] = []
+    streak_map: dict[tuple[str, str], int] = {}
+    drive_map: dict[tuple[str, str], float] = {}
+
+    for date in trade_dates:
+        day_leader = leader_df[leader_df["date"] == date]
+        day_stats = stats_df[stats_df["date"] == date]
+        if day_leader.empty and day_stats.empty:
+            continue
+        day_features = [
+            row for (item_date, _), row in feat_by_key.items() if item_date == date
+        ]
+        if not day_features:
+            continue
+        day_market_board = market_board.get(date, 0.0)
+        zt_rows = [row for row in day_features if _truthy(row.get("is_zt"))]
+
+        candidates: dict[tuple[str, str], dict] = {}
+
+        # 1) 启动期龙头（leader_structure 的 seed）
+        for row in day_leader.to_dict("records"):
+            theme_id = _text(row.get("theme_id"))
+            if not _is_seed_role(_text(row.get("role"))):
+                continue
+            if _truthy(row.get("is_supplement")) or _truthy(row.get("is_arbitrage")):
+                continue
+            if _theme_ended(active_ends, theme_id, date):
+                continue
+            tier = tier_by_key.get((date, theme_id), "")
+            # 日线 tier 退潮不等于周期终结：原总龙断板/退潮标签下仍保持锚定，
+            # 只有 theme_end_daily 终结或出现更高周期峰值才接替。
+            if _theme_zt(date, theme_id) < 3 and tier not in (TIER_MAINLINE, TIER_ROTATION):
+                continue
+            code = _text(row.get("code"))
+            candidates[(theme_id, code)] = _make_candidate(
+                date=date,
+                theme_id=theme_id,
+                code=code,
+                role=_text(row.get("role")),
+                peak=int(_num(row.get("cycle_peak_boards"))),
+                zt_count=int(_num(row.get("cycle_zt_count"))),
+                dt_pre=int(_num(row.get("cycle_dt_pre_reg"))),
+                appear_date=_text(row.get("appear_date")),
+                appear_phase=_text(row.get("appear_phase")),
+                cycle_start=_text(row.get("cycle_start_date")),
+                cycle_id=_text(row.get("cycle_id")),
+                source="seed",
+            )
+
+        # 1b) 无 leader_structure 时用周期统计里的启动期龙头兜底
+        if not candidates and not day_stats.empty:
+            for row in day_stats.to_dict("records"):
+                if not _truthy(row.get("is_launch_leader")):
+                    continue
+                if _truthy(row.get("is_supplement")) or _truthy(row.get("is_arbitrage")):
+                    continue
+                theme_id = _text(row.get("theme_id"))
+                if _theme_ended(active_ends, theme_id, date):
+                    continue
+                tier = tier_by_key.get((date, theme_id), "")
+                if _theme_zt(date, theme_id) < 3 and tier not in (TIER_MAINLINE, TIER_ROTATION):
+                    continue
+                code = _text(row.get("code"))
+                candidates[(theme_id, code)] = _make_candidate(
+                    date=date,
+                    theme_id=theme_id,
+                    code=code,
+                    role=ROLE_THEME,
+                    peak=int(_num(row.get("cycle_peak_boards"))),
+                    zt_count=int(_num(row.get("cycle_zt_count"))),
+                    dt_pre=int(_num(row.get("cycle_dt_pre_reg"))),
+                    appear_date=_text(row.get("appear_date")),
+                    appear_phase=_text(row.get("appear_phase")),
+                    cycle_start=_text(row.get("cycle_start_date")),
+                    cycle_id=f"{theme_id}@{_text(row.get('cycle_start_date'))}",
+                    source="seed",
+                )
+
+        # 2) 挑战者：高度严格超过原龙头且当日封板
+        for row in day_stats.to_dict("records"):
+            if not _truthy(row.get("height_exceeds_incumbent")):
+                continue
+            if _truthy(row.get("is_supplement")) or _truthy(row.get("is_arbitrage")):
+                continue
+            theme_id = _text(row.get("theme_id"))
+            code = _text(row.get("code"))
+            feature = feat_by_key.get((date, code))
+            if feature is None or not _truthy(feature.get("is_zt")):
+                continue
+            if _theme_ended(active_ends, theme_id, date):
+                continue
+            tier = tier_by_key.get((date, theme_id), "")
+            if _theme_zt(date, theme_id) < 3 and tier not in (TIER_MAINLINE, TIER_ROTATION):
+                continue
+            if (theme_id, code) in candidates:
+                continue
+            candidates[(theme_id, code)] = _make_candidate(
+                date=date,
+                theme_id=theme_id,
+                code=code,
+                role="卡位",
+                peak=int(_num(row.get("cycle_peak_boards"))),
+                zt_count=int(_num(row.get("cycle_zt_count"))),
+                dt_pre=int(_num(row.get("cycle_dt_pre_reg"))),
+                appear_date=_text(row.get("appear_date")),
+                appear_phase=_text(row.get("appear_phase")),
+                cycle_start=_text(row.get("cycle_start_date")),
+                cycle_id=f"{theme_id}@{_text(row.get('cycle_start_date'))}",
+                source="challenger",
+            )
+
+        if not candidates:
+            continue
+
+        ordered = sorted(candidates.values(), key=_candidate_order)
+        total = ordered[0]
+        total_code = _text(total.get("code"))
+        total_theme = _text(total.get("theme_id"))
+        theme_name = _text(
+            strength_by_key.get((date, total_theme), {}).get("theme_name")
+        ) or total_theme
+        ended = _theme_ended(active_ends, total_theme, date)
+
+        # 五维分数只作为质量分与状态机，不参与总龙排序
+        theme_zt = _theme_zt(date, total_theme)
+        prev_row = strength_by_key.get((previous_date.get(date, ""), total_theme), {})
+        prev_zt_count = _num(prev_row.get("zt_count"))
+        divergence = bool(prev_zt_count > 0 and theme_zt <= prev_zt_count * 0.6)
+        theme_zt_rows = [
+            row for row in zt_rows if _theme_of(date, _text(row.get("code"))) == total_theme
+        ]
+        pct_values = [_num(row.get("pct_chg")) for row in theme_zt_rows]
+        sector_pct_median = float(np.median(pct_values)) if pct_values else 0.0
+        ret5_values = [_ret5_frac(date, _text(row.get("code"))) for row in theme_zt_rows]
+        sector_ret5 = float(np.median(ret5_values)) if ret5_values else 0.0
+        drag_boards = sum(
+            1
+            for row in role_by_theme.get((date, total_theme), [])
+            if _text(row.get("role")) == ROLE_FOLLOWER
+        )
+        scoring = {
+            **feat_by_key.get((date, total_code), {}),
+            "open_count": _num(reason_by_key.get((date, total_code), {}).get("open_count")),
+        }
+        score, parts = score_dragon(
+            scoring,
+            market_max_board=day_market_board,
+            zt_count=theme_zt,
+            prev_zt_count=prev_zt_count,
+            sector_pct_median=sector_pct_median,
+            stock_ret5=_ret5_frac(date, total_code),
+            sector_ret5=sector_ret5,
+            divergence=divergence,
+            persistence=_num(strength_by_key.get((date, total_theme), {}).get("persistence")),
+            tier=tier_by_key.get((date, total_theme), ""),
+            ended=ended,
+            drag_boards=drag_boards,
+        )
+        key = (total_code, total_theme)
+        if _truthy(total.get("is_zt")):
+            streak = streak_map.get(key, 0) + 1 if score >= DRAGON_SCORE_STREAK else 0
+            streak_map[key] = streak
+            previous_drive = drive_map.get(key, 0.0)
+            drive_now = _num(parts.get("drive"))
+            if ended:
+                leader_state = LEADER_STATE_ENDED
+            elif _truthy(total.get("trade_forbidden")):
+                leader_state = "锚定/监管"
+            elif (
+                streak >= 3
+                and _num(strength_by_key.get((date, total_theme), {}).get("persistence")) >= 5
+                and _num(total.get("boards")) >= day_market_board
+            ):
+                leader_state = LEADER_STATE_ACKNOWLEDGED
+            elif streak >= 2 and (drive_now > 0 or previous_drive > 0):
+                leader_state = LEADER_STATE_CONFIRMED
+            else:
+                leader_state = LEADER_STATE_CANDIDATE
+            drive_map[key] = drive_now
+        elif _truthy(total.get("trade_forbidden")) or _text(total.get("role")) == ROLE_ANCHOR:
+            leader_state = "锚定/监管"
+        elif ended:
+            leader_state = LEADER_STATE_ENDED
+        elif int(_num(total.get("cycle_peak_boards"))) >= 2:
+            # 断板/炸板不摘帽：周期峰值股票非涨停日仍保持总龙锚定
+            leader_state = "锚定"
+        else:
+            leader_state = LEADER_STATE_CANDIDATE
+
+        # 板块龙：每个未终结、zt_count>=2 或主线/轮动的题材取 seed/挑战者第一名
+        sector_by_theme: dict[str, dict] = {}
+        for theme_id in sorted({_text(item.get("theme_id")) for item in ordered}):
+            if _theme_ended(active_ends, theme_id, date):
+                continue
+            tier = tier_by_key.get((date, theme_id), "")
+            if _theme_zt(date, theme_id) < 2 and tier not in (TIER_MAINLINE, TIER_ROTATION):
+                continue
+            theme_candidates = [
+                item for item in ordered if _text(item.get("theme_id")) == theme_id
+            ]
+            if theme_candidates:
+                sector_by_theme[theme_id] = theme_candidates[0]
+
+        sector_themes = sorted(
+            sector_by_theme,
+            key=lambda theme_id: (
+                -_theme_zt(date, theme_id),
+                -_theme_max_board(date, theme_id),
+                theme_id,
+            ),
+        )[:max_focus]
+
+        # 补涨龙：每个题材把 role=补涨龙 的股票单独写出
+        catchup_by_theme: dict[str, dict] = {}
+        for row in day_leader.to_dict("records"):
+            if _text(row.get("role")) != ROLE_SUPPLEMENT:
+                continue
+            theme_id = _text(row.get("theme_id"))
+            if _theme_ended(active_ends, theme_id, date):
+                continue
+            catchup_by_theme.setdefault(theme_id, row)
+
+        def _relation(theme_id: str) -> str:
+            catchup = catchup_by_theme.get(theme_id, {})
+            followers = [
+                _text(row.get("code"))
+                for row in role_by_theme.get((date, theme_id), [])
+                if _text(row.get("role")) == ROLE_FOLLOWER
+            ][:5]
+            sector = sector_by_theme.get(theme_id, {})
+            return json.dumps(
+                {
+                    "total": total_code,
+                    "sector": _text(sector.get("code")),
+                    "catchup": _text(catchup.get("code")),
+                    "followers": followers,
+                },
+                ensure_ascii=False,
+            )
+
+        rows.append(
+            _dragon_row(
+                date=date,
+                code=total_code,
+                name=_text(total.get("name")),
+                theme_id=total_theme,
+                theme_name=theme_name,
+                role=_text(total.get("role")),
+                dragon_type=DRAGON_TOTAL,
+                boards=_num(total.get("boards")),
+                seal_amount=_num(total.get("seal_amount")),
+                first_seal_time=_text(total.get("first_seal_time")),
+                cycle_id=_text(total.get("cycle_id")),
+                cycle_start_date=_text(total.get("cycle_start_date")),
+                relation_json=_relation(total_theme),
+                score=score,
+                leader_state=leader_state,
+                score_json=json.dumps(parts, ensure_ascii=False),
+                appear_date=_text(total.get("appear_date")),
+                appear_phase=_text(total.get("appear_phase")),
+                cycle_peak_boards=int(_num(total.get("cycle_peak_boards"))),
+                cycle_zt_count=int(_num(total.get("cycle_zt_count"))),
+                cycle_dt_pre_reg=int(_num(total.get("cycle_dt_pre_reg"))),
+                reg_state=_text(total.get("reg_state")),
+                is_black_room=_truthy(total.get("is_black_room")),
+                trade_forbidden=_truthy(total.get("trade_forbidden")),
+            )
+        )
+
+        focus_codes = {total_code}
+        for theme_id in sector_themes:
+            item = sector_by_theme[theme_id]
+            code = _text(item.get("code"))
+            if code in focus_codes:
+                continue
+            focus_codes.add(code)
+            rows.append(
+                _dragon_row(
+                    date=date,
+                    code=code,
+                    name=_text(item.get("name")),
+                    theme_id=theme_id,
+                    theme_name=_text(
+                        strength_by_key.get((date, theme_id), {}).get("theme_name")
+                    ) or theme_id,
+                    role=_text(item.get("role")),
+                    dragon_type=DRAGON_SECTOR,
+                    boards=_num(item.get("boards")),
+                    seal_amount=_num(item.get("seal_amount")),
+                    first_seal_time=_text(item.get("first_seal_time")),
+                    cycle_id=_text(item.get("cycle_id")),
+                    cycle_start_date=_text(item.get("cycle_start_date")),
+                    relation_json=_relation(theme_id),
+                    appear_date=_text(item.get("appear_date")),
+                    appear_phase=_text(item.get("appear_phase")),
+                    cycle_peak_boards=int(_num(item.get("cycle_peak_boards"))),
+                    cycle_zt_count=int(_num(item.get("cycle_zt_count"))),
+                    cycle_dt_pre_reg=int(_num(item.get("cycle_dt_pre_reg"))),
+                    reg_state=_text(item.get("reg_state")),
+                    is_black_room=_truthy(item.get("is_black_room")),
+                    trade_forbidden=_truthy(item.get("trade_forbidden")),
+                )
+            )
+
+        for theme_id, row in catchup_by_theme.items():
+            code = _text(row.get("code"))
+            if code in focus_codes:
+                continue
+            focus_codes.add(code)
+            feature = feat_by_key.get((date, code), {})
+            rows.append(
+                _dragon_row(
+                    date=date,
+                    code=code,
+                    name=_text(row.get("name")) or _text(feature.get("name")),
+                    theme_id=theme_id,
+                    theme_name=_text(
+                        strength_by_key.get((date, theme_id), {}).get("theme_name")
+                    ) or theme_id,
+                    role=ROLE_SUPPLEMENT,
+                    dragon_type=DRAGON_CATCHUP,
+                    boards=_num(feature.get("boards")),
+                    seal_amount=_num(
+                        reason_by_key.get((date, code), {}).get("seal_amount")
+                    ),
+                    first_seal_time=_text(
+                        reason_by_key.get((date, code), {}).get("first_seal_time")
+                    ),
+                    cycle_id=_text(row.get("cycle_id")),
+                    cycle_start_date=_text(row.get("cycle_start_date")),
+                    relation_json=_relation(theme_id),
+                    appear_date=_text(row.get("appear_date")),
+                    appear_phase=_text(row.get("appear_phase")),
+                    cycle_peak_boards=int(_num(row.get("cycle_peak_boards"))),
+                    cycle_zt_count=int(_num(row.get("cycle_zt_count"))),
+                    cycle_dt_pre_reg=int(_num(row.get("cycle_dt_pre_reg"))),
+                    reg_state=_text(row.get("reg_state")),
+                    is_black_room=_truthy(row.get("is_black_room")),
+                    trade_forbidden=_truthy(row.get("trade_forbidden")),
+                )
+            )
+
+    if not rows:
+        return _empty(DRAGON_COLS)
+    return pd.DataFrame(rows, columns=DRAGON_COLS).reset_index(drop=True)
+
+
+def select_dragons(
+    roles: pd.DataFrame | None,
+    strength: pd.DataFrame | None,
+    features: pd.DataFrame | None,
+    mainline: pd.DataFrame | None,
+    max_focus: int = 3,
+    history: pd.DataFrame | None = None,
+    reasons: pd.DataFrame | None = None,
+    theme_ends: pd.DataFrame | None = None,
+    leader_structure: pd.DataFrame | None = None,
+    cycle_stats: pd.DataFrame | None = None,
+    regulation: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """输出市场总龙 + 板块龙 + 补涨龙。
+
+    新口径：总龙只能来自 ``leader_structure`` 的启动期龙头，或高度严格超过原龙头
+    且当日封板的挑战者；总龙断板不摘帽，监管只加锚定标记，每日唯一。未传龙头
+    结构/周期统计时退回旧四要素口径，保证历史调用兼容。
+    """
+    leader_df = _normalize_leaders(leader_structure)
+    stats_df = _normalize_dragon_stats(cycle_stats)
+    if leader_df.empty and stats_df.empty:
+        return _select_dragons_legacy(
+            roles,
+            strength,
+            features,
+            mainline,
+            max_focus=max_focus,
+            history=history,
+            reasons=reasons,
+            theme_ends=theme_ends,
+        )
+    return _select_dragons_structured(
+        roles,
+        strength,
+        features,
+        mainline,
+        max_focus,
+        history,
+        reasons,
+        theme_ends,
+        leader_df,
+        stats_df,
+        regulation,
+    )
+
+
+# ---------------------------------------------------------------------------
 # DB 入口
 # ---------------------------------------------------------------------------
 def _load_start(db, start_iso: str, warmup_days: int) -> str:
@@ -1527,6 +2307,237 @@ def _records(frame: pd.DataFrame | None) -> list[dict]:
     return out
 
 
+def _merge_cycle_stats(roles: pd.DataFrame, stats: pd.DataFrame | None) -> pd.DataFrame:
+    """把周期统计并入角色行；stats 为空时整列走默认值。"""
+    base = roles.drop(columns=[col for col in ROLE_CYCLE_COLS if col in roles.columns])
+    if stats is not None and not stats.empty:
+        base = base.merge(
+            stats[["date", "theme_id", "code", *ROLE_CYCLE_COLS]],
+            on=["date", "theme_id", "code"],
+            how="left",
+            sort=False,
+        )
+    return _finalize_cycle_cols(base)
+
+
+def _seed_map_from_stats(stats: pd.DataFrame | None) -> dict[tuple[str, str], str]:
+    """从基础角色算出的周期统计中提取每个周期「窗口冻结后」的 seed。
+
+    启动窗口内 seed 可能逐日变化，必须取该周期最后一个交易日的 incumbent，
+    不能用 setdefault 取到窗口首日的临时 seed（如机器人 10-16 的 000678）。
+    """
+    out: dict[tuple[str, str], str] = {}
+    if stats is None or stats.empty:
+        return out
+    latest: dict[tuple[str, str], tuple[str, str]] = {}
+    for row in stats.to_dict("records"):
+        code = _text(row.get("incumbent_code"))
+        theme_id = _text(row.get("theme_id"))
+        start = _date_text(row.get("theme_launch_date"))
+        date = _date_text(row.get("date"))
+        if not (code and theme_id and start):
+            continue
+        key = (theme_id, start)
+        if key not in latest or date >= latest[key][0]:
+            latest[key] = (date, code)
+    for key, (_, code) in latest.items():
+        out[key] = code
+    return out
+
+
+def _leader_candidate_universe(
+    roles_all: pd.DataFrame,
+    membership: pd.DataFrame | None,
+    features: pd.DataFrame | None,
+    start_iso: str,
+    end_iso: str,
+) -> pd.DataFrame:
+    """补出扩展成员的占位角色行，供周期统计覆盖容量核心（不写回角色表）。
+
+    只补「当日涨停/≥2 板」或「周期内至少 2 次涨停」的成员：后者用于识别
+    不涨停但走趋势的容量核心（如福莱新材）。写入角色表的仍只有最终龙头行。
+    """
+    if roles_all is None or roles_all.empty:
+        return roles_all
+    mem = _normalize_membership(membership)
+    feat = _normalize_features(features)
+    if mem.empty or feat.empty:
+        return roles_all
+    mem = mem[(mem["date"] >= start_iso) & (mem["date"] <= end_iso)]
+    if mem.empty:
+        return roles_all
+
+    feat_by_key = {
+        (str(row["date"]), str(row["code"])): row for row in feat.to_dict("records")
+    }
+    zt_dates: dict[str, list[str]] = {}
+    for row in feat.to_dict("records"):
+        if _truthy(row.get("is_zt")):
+            zt_dates.setdefault(str(row["code"]), []).append(str(row["date"]))
+    for dates in zt_dates.values():
+        dates.sort()
+
+    cycle_by_key: dict[tuple[str, str], str] = {}
+    starts_by_theme: dict[str, set[str]] = {}
+    base_keys: set[tuple[str, str, str]] = set()
+    for row in roles_all.to_dict("records"):
+        date = _date_text(row.get("date"))
+        theme_id = _text(row.get("theme_id"))
+        code = _norm_code(row.get("code"))
+        cycle_start = _date_text(row.get("cycle_start_date"))
+        base_keys.add((date, theme_id, code))
+        if not theme_id:
+            continue
+        if cycle_start:
+            cycle_by_key.setdefault((date, theme_id), cycle_start)
+            starts_by_theme.setdefault(theme_id, set()).add(cycle_start)
+
+    starts_sorted = {theme_id: sorted(values) for theme_id, values in starts_by_theme.items()}
+
+    def _cycle_start(date: str, theme_id: str) -> str:
+        start = cycle_by_key.get((date, theme_id))
+        if start:
+            return start
+        starts = starts_sorted.get(theme_id, [])
+        prior = [value for value in starts if value <= date]
+        if prior:
+            return prior[-1]
+        return starts[-1] if starts else date
+
+    rows: list[dict] = []
+    for row in mem.to_dict("records"):
+        date = _date_text(row.get("date"))
+        theme_id = _text(row.get("theme_id"))
+        code = _norm_code(row.get("code"))
+        if not date or not theme_id or not code or (date, theme_id, code) in base_keys:
+            continue
+        start = _cycle_start(date, theme_id)
+        feature = feat_by_key.get((date, code))
+        hot = feature is not None and (
+            _truthy(feature.get("is_zt")) or _num(feature.get("boards")) >= 2
+        )
+        if not hot:
+            dates = zt_dates.get(code, [])
+            zt_in_cycle = (
+                bisect.bisect_right(dates, date) - bisect.bisect_left(dates, start)
+            )
+            if zt_in_cycle < 2:
+                continue
+        rows.append(
+            {
+                "date": date,
+                "theme_id": theme_id,
+                "code": code,
+                "name": _text(feature.get("name")) if feature else "",
+                "role": "",
+                "role_rank": 99,
+                "proxy": True,
+                "metrics_json": "",
+                "cycle_id": f"{theme_id}@{start}",
+                "cycle_start_date": start,
+                "role_event": "领导候选",
+            }
+        )
+    if not rows:
+        return roles_all
+    proxy = pd.DataFrame(rows, columns=ROLE_BASE_COLS)
+    return _finalize_cycle_cols(pd.concat([roles_all, proxy], ignore_index=True))
+
+
+def _merge_leader_roles(
+    roles: pd.DataFrame,
+    leader: pd.DataFrame | None,
+    stats: pd.DataFrame | None,
+) -> pd.DataFrame:
+    """把龙头结构行覆盖进角色表：同 date/theme/code 覆盖 role/role_rank/证据。"""
+    if leader is None or leader.empty:
+        return roles
+    keys = leader[
+        [
+            "date", "theme_id", "code", "name", "role", "role_rank",
+            "evidence_json", "cycle_id", "cycle_start_date",
+        ]
+    ].copy()
+    keys = keys.rename(columns={"evidence_json": "metrics_json"})
+    keys["proxy"] = False
+    keys["role_event"] = "龙头结构"
+    if stats is not None and not stats.empty:
+        keys = keys.merge(
+            stats[["date", "theme_id", "code", *ROLE_CYCLE_COLS]],
+            on=["date", "theme_id", "code"],
+            how="left",
+            sort=False,
+        )
+    base = roles.copy()
+    base["_key"] = (
+        base["date"].astype(str) + "|" + base["theme_id"].astype(str) + "|"
+        + base["code"].astype(str)
+    )
+    keys["_key"] = (
+        keys["date"].astype(str) + "|" + keys["theme_id"].astype(str) + "|"
+        + keys["code"].astype(str)
+    )
+    keep = base[~base["_key"].isin(set(keys["_key"]))].drop(columns="_key")
+    new_rows = keys.drop(columns="_key")
+    for col in ROLE_BASE_COLS:
+        if col not in new_rows.columns:
+            new_rows[col] = None
+    combined = pd.concat([keep, new_rows], ignore_index=True)
+    return _finalize_cycle_cols(combined)
+
+
+def _update_strength_leaders(
+    db,
+    leader: pd.DataFrame | None,
+    start_iso: str,
+    end_iso: str,
+) -> int:
+    """把 leader_mode 与周期总龙写回 ``theme_strength_daily``。"""
+    if leader is None or leader.empty:
+        return 0
+    leaders = leader.copy()
+    leaders["date"] = leaders["date"].astype(str).str[:10]
+    summary: list[dict] = []
+    for (date, theme_id), group in leaders.groupby(["date", "theme_id"], sort=False):
+        seed = group[group["role"].map(_text).isin(SEED_ROLES)]
+        if seed.empty:
+            continue
+        seed = seed.sort_values("role_rank", kind="stable").iloc[0]
+        mode = next((_text(value) for value in group["leader_mode"] if _text(value)), "")
+        summary.append(
+            {
+                "date": str(date),
+                "theme_id": str(theme_id),
+                "leader_mode": mode or LEADER_MODE_NONE,
+                "cycle_leader_code": _norm_code(seed.get("code")),
+                "cycle_leader_name": _text(seed.get("name")),
+                "cycle_leader_peak_boards": int(_num(seed.get("cycle_peak_boards"))),
+                "leader_reg_state": _text(seed.get("reg_state")),
+                "anchor_health": _text(seed.get("anchor_health")),
+            }
+        )
+    if not summary:
+        return 0
+    rows = _query(
+        db,
+        "SELECT * FROM theme_strength_daily WHERE date BETWEEN ? AND ?",
+        (start_iso, end_iso),
+    )
+    if rows.empty:
+        return 0
+    rows = rows.copy()
+    rows["date"] = rows["date"].astype(str).str[:10]
+    rows["theme_id"] = rows["theme_id"].astype(str)
+    summary_df = pd.DataFrame(summary)
+    for col in summary_df.columns:
+        if col not in ("date", "theme_id") and col in rows.columns:
+            rows = rows.drop(columns=col)
+    updated = rows.merge(summary_df, on=["date", "theme_id"], how="inner")
+    if updated.empty:
+        return 0
+    return db.upsert("theme_strength_daily", updated, list(updated.columns))
+
+
 def rebuild_theme_roles(
     db,
     start: str,
@@ -1538,12 +2549,12 @@ def rebuild_theme_roles(
     end_iso = to_date(end).isoformat()
     if start_iso > end_iso:
         start_iso, end_iso = end_iso, start_iso
-    load_start = _load_start(db, start_iso, warmup_days)
+    load_start = _load_start(db, start_iso, max(int(warmup_days), CYCLE_WARMUP_DAYS))
 
     features = _query(
         db,
         "SELECT date, code, name, close, open, high, low, amount, pct_chg, boards, "
-        "is_zt, is_broken, turnover "
+        "is_zt, is_dt, is_broken, turnover "
         "FROM stock_daily_features WHERE date BETWEEN ? AND ?",
         (load_start, end_iso),
     )
@@ -1582,9 +2593,52 @@ def rebuild_theme_roles(
         "WHERE date BETWEEN ? AND ?",
         (load_start, end_iso),
     )
+    # Task 1 新表；不存在或为空时退化为无监管状态
+    regulation = _query(
+        db,
+        "SELECT date, code, reg_state, is_severe, is_black_room, trade_forbidden, "
+        "black_room_until, anchor_health "
+        "FROM stock_regulation_daily WHERE date BETWEEN ? AND ?",
+        (load_start, end_iso),
+    )
 
     roles_all = assign_roles(features, membership, reasons, strength, mainline)
+    # 先用基础角色确定每个周期的 seed，再用扩展成员 universe 计算完整周期统计，
+    # 避免扩展成员在启动窗口内抢 seed（如京城股份 vs 大业股份）。
+    seed_stats = compute_cycle_stats(
+        features,
+        roles_all,
+        strength=strength,
+        regulation=regulation,
+        theme_ends=theme_ends,
+    )
+    seed_map = _seed_map_from_stats(seed_stats)
+    universe = _leader_candidate_universe(
+        roles_all, membership, features, start_iso, end_iso
+    )
+    cycle_stats = compute_cycle_stats(
+        features,
+        universe,
+        strength=strength,
+        regulation=regulation,
+        theme_ends=theme_ends,
+        seed_map=seed_map,
+    )
+    roles_all = _merge_cycle_stats(roles_all, cycle_stats)
+    leader = classify_leader_structure(
+        roles_all,
+        features,
+        membership,
+        strength,
+        mainline,
+        cycle_stats,
+        reasons,
+        regulation=regulation,
+        theme_ends=theme_ends,
+    )
+    roles_all = _merge_leader_roles(roles_all, leader, cycle_stats)
     roles = _crop(roles_all, start_iso, end_iso)
+    leader_crop = _crop(leader, start_iso, end_iso) if not leader.empty else leader
     dragons = select_dragons(
         roles,
         _crop(strength, start_iso, end_iso),
@@ -1593,6 +2647,9 @@ def rebuild_theme_roles(
         history=features,
         reasons=reasons,
         theme_ends=theme_ends,
+        leader_structure=leader_crop,
+        cycle_stats=_crop(cycle_stats, start_iso, end_iso),
+        regulation=regulation,
     )
 
     written = db.upsert("theme_role_daily", roles, ROLE_COLS) if not roles.empty else 0
@@ -1600,6 +2657,8 @@ def rebuild_theme_roles(
     written_dragons = 0
     if not dragons.empty:
         written_dragons = db.upsert("theme_dragon_daily", dragons, DRAGON_COLS)
+    # 龙头结构证据回写题材强度：leader_mode/周期总龙/监管状态/锚定健康度
+    _update_strength_leaders(db, leader_crop, start_iso, end_iso)
     dates = int(roles["date"].nunique()) if not roles.empty else 0
     log.info(
         "%s ~ %s 角色重建：%d 行，%d 个交易日，总龙/板块龙/补涨龙 %d 只",

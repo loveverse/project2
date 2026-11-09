@@ -18,11 +18,19 @@ DEFAULT_PATH = ROOT / "config" / "anomaly_rules.yaml"
 DEFAULT_RULES: dict[str, Any] = {
     "version": "2026.1",
     "effective_from": "2026-01-01",
+    "monitor_days": 10,
+    "suspend_days_max": 5,
+    "abn_window": 3,
+    "severe_dev10_neg": -50.0,
+    "severe_dev30_neg": -70.0,
+    "watch_same_dir_10d": 3,
+    "watch_dev10": 50.0,
+    "watch_monitor_days": 10,
     "boards": {
-        "main": {"dev3": 20.0, "same_dir_10d": 3, "dev10": 100.0, "dev30": 200.0},
+        "main": {"dev3": 20.0, "same_dir_10d": 4, "dev10": 100.0, "dev30": 200.0},
         "gem": {"dev3": 30.0, "same_dir_10d": 3, "dev10": 100.0, "dev30": 200.0},
         "star": {"dev3": 30.0, "same_dir_10d": 3, "dev10": 100.0, "dev30": 200.0},
-        "st": {"dev3": 15.0, "same_dir_10d": 3, "dev10": 100.0, "dev30": 200.0},
+        "st": {"dev3": 12.0, "same_dir_10d": 3, "dev10": 100.0, "dev30": 200.0},
     },
 }
 

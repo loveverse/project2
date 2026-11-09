@@ -9,6 +9,8 @@ import pandas as pd
 
 from qd.features.stock_identity import IDENTITY_PRIORITY
 from qd.learn.params import active_params, apply_params
+from qd.predict import plan_rules
+from qd.predict.daily_selection import select_daily_top
 from qd.predict.forecast import compute_forecast, save_forecast
 from qd.risk.budget import evaluate_brakes
 from qd.risk.sizing import (
@@ -33,6 +35,7 @@ SIGNAL_COLS = [
     "invalidation_json", "capital_source", "position_hint",
     "boards", "theme_state", "fallback_json",
     "setup", "identities", "primary_identity", "dragon_state", "exit_hint", "take_profit_mode",
+    "reg_state", "is_black_room", "anchor_warning", "anchor_health", "score_json",
 ]
 
 DEFAULT_CAPITAL = 100000.0
@@ -174,14 +177,8 @@ def max_positions_of(cfg: dict[str, Any]) -> int:
 
 
 def board_trigger_cap(limit: float, is_st: bool) -> float:
-    """触发价允许的最高涨幅：10% 板 7%、20% 板 12%、30% 板 18%、ST 5%。"""
-    if is_st:
-        return 0.05
-    if limit >= 0.30:
-        return 0.18
-    if limit >= 0.20:
-        return 0.12
-    return 0.07
+    """触发价允许的最高涨幅（统一由 plan_rules 提供）。"""
+    return plan_rules.board_trigger_cap(limit, is_st)
 
 
 def _feature_rows(db: Database, date: str, codes: list[str]) -> dict[str, dict[str, Any]]:
@@ -211,55 +208,17 @@ def _avg_amount(db: Database, code: str, date: str) -> float:
 
 
 def _event_bonus_map(db: Database, date: str, codes: list[str]) -> dict[str, int]:
-    """读取当日涨停原因的事件催化加分；缺表/缺列时返回空映射。"""
-    if not codes:
-        return {}
-    unique = sorted({normalize_code(str(code)) for code in codes if str(code or "").strip()})
-    if not unique:
-        return {}
-    placeholders = ",".join("?" for _ in unique)
-    try:
-        df = db.query(
-            "SELECT code, event_bonus FROM stock_limit_reason "
-            f"WHERE date = ? AND code IN ({placeholders})",
-            [str(date)[:10], *unique],
-        )
-    except Exception:  # noqa: BLE001 - 旧库无 event_bonus 列时降级为 0 加分
-        return {}
-    if df is None or df.empty:
-        return {}
-    return {
-        normalize_code(str(row["code"])): int(_opt(row.get("event_bonus")) or 0)
-        for _, row in df.iterrows()
-    }
+    """读取当日涨停原因的事件催化加分（统一由 plan_rules 提供）。"""
+    return plan_rules.event_bonus_map(db, date, codes)
 
 
 def _apply_event_bonus(candidates: list[dict[str, Any]], bonuses: dict[str, int]) -> None:
-    """把事件催化加分合并进候选分：封顶 100，同步重算分档与理由。"""
-    for cand in candidates:
-        code = normalize_code(str(cand.get("code") or ""))
-        bonus = int(bonuses.get(code, 0) or 0)
-        if bonus <= 0:
-            continue
-        cand["score"] = round(min(100.0, float(cand.get("score") or 0.0) + bonus), 2)
-        cand["grade"] = grade_of(float(cand["score"]))
-        cand["reasons"] = [
-            *list(cand.get("reasons") or []),
-            f"事件催化 +{bonus}（事件题材成簇，按阶段加分封顶 10）",
-        ]
-        meta = cand.get("meta")
-        if not isinstance(meta, dict):
-            meta = {}
-        meta["event_bonus"] = bonus
-        cand["meta"] = meta
+    """把事件催化加分合并进候选分（统一由 plan_rules 提供）。"""
+    plan_rules.apply_event_bonus(candidates, bonuses)
 
 
 def _entry_mode(grade: str, score: float, executable: bool) -> str:
-    if not executable or grade == "观察":
-        return "none"
-    if grade == "核心" or float(score or 0.0) >= AUCTION_SCORE_MIN:
-        return "auction"
-    return "open"
+    return plan_rules.pick_entry_mode(grade, score, executable)
 
 
 def _primary_identity(labels: list[str]) -> str:
@@ -326,6 +285,8 @@ def _decorate_candidate(
     state_by_key: dict[tuple[str, str], str] | None = None,
     state_by_code: dict[str, str] | None = None,
     exit_themes: set[str] | None = None,
+    stage_cap_override: float | None = None,
+    single_cap_override: float | None = None,
 ) -> dict[str, Any]:
     """补全竞价/开盘方式、触发区间、股数、失效条件与资金来源。"""
     risk_cfg = cfg.get("risk", {}) or {}
@@ -340,12 +301,7 @@ def _decorate_candidate(
 
     ref_price = float(cand.get("ref_price") or 0.0)
     limit_up = ref_price * (1 + limit)
-    if setup == "低位1进2":
-        trigger_low = round(ref_price * 1.02, 2)
-        trigger_high = round(min(ref_price * 1.07, limit_up * 0.99), 2)
-    else:
-        trigger_low = round(ref_price * 0.99, 2)
-        trigger_high = round(min(ref_price * (1 + cap), limit_up * 0.99), 2)
+    trigger_low, trigger_high = plan_rules.trigger_range(ref_price, setup, limit, is_st)
 
     preclose = _opt((feature or {}).get("preclose")) or 0.0
     open_price = _opt((feature or {}).get("open")) or 0.0
@@ -359,18 +315,32 @@ def _decorate_candidate(
     executable = not (is_st or one_word)
 
     grade = str(cand.get("grade") or "")
-    entry_mode = _entry_mode(grade, float(cand.get("score") or 0.0), executable)
+    preferred = str(cand.get("entry_mode") or "")
+    if preferred == "none" or not executable:
+        entry_mode = "none"
+    elif preferred in ("auction", "open", "limit_seal"):
+        # 保留主线选强给出的买点（打板/竞价/低吸），避免被分数档位覆盖
+        entry_mode = preferred
+    else:
+        entry_mode = _entry_mode(grade, float(cand.get("score") or 0.0), executable)
 
     equity = float(account.get("equity") or 0.0)
     cash = float(account.get("cash") or 0.0)
     stage_cap = float((risk_cfg.get("stage_position_cap") or {}).get(stage, DEFAULT_STAGE_CAP))
+    if stage_cap_override is not None:
+        stage_cap = float(stage_cap_override)
     budget = stage_budget_value(
         equity,
         float(account.get("gross_value") or 0.0),
         stage_cap,
         float(risk_state.get("exposure_mult") or 1.0),
     )
-    single = single_cap(equity, float(risk_cfg.get("max_single_position", 0.30)))
+    single_cap_ratio = float(
+        single_cap_override
+        if single_cap_override is not None
+        else risk_cfg.get("max_single_position", 0.30)
+    )
+    single = single_cap(equity, single_cap_ratio)
     theme_value = float((account.get("theme_values") or {}).get(str(cand.get("theme") or ""), 0.0))
     theme_budget_value = theme_budget(
         equity, theme_value, float(risk_cfg.get("max_theme_exposure", 0.50))
@@ -381,7 +351,7 @@ def _decorate_candidate(
 
     shares = 0
     risk_amount = 0.0
-    if executable and grade != "观察" and entry_mode != "none":
+    if executable and entry_mode != "none":
         stress_loss = limit + float(risk_cfg.get("stress_gap", 0.05))
         shares, risk_amount = size_shares(
             equity=equity,
@@ -430,8 +400,19 @@ def _decorate_candidate(
     labels = [str(item) for item in (cand.get("identity_labels") or []) if str(item)]
     dragon_state = ""
     exit_hint = ""
+    reg_state = str(cand.get("reg_state") or "")
+    is_black_room = bool(cand.get("is_black_room"))
+    anchor_warning = str(cand.get("anchor_warning") or "")
+    anchor_health = str(cand.get("anchor_health") or "")
     if ctx is not None:
-        dragon_state = str(ctx.identity_row(code, theme).get("leader_state") or "")
+        identity = ctx.identity_row(code, theme)
+        reg_state = str(identity.get("reg_state") or reg_state)
+        is_black_room = _flag(identity, "is_black_room") or is_black_room
+        anchor_warning = ctx.anchor_warning(code, theme) or anchor_warning
+        anchor_health = (
+            ctx.anchor_health(theme) or str(identity.get("anchor_health") or "") or anchor_health
+        )
+        dragon_state = str(identity.get("leader_state") or "")
         exit_hint = ctx.exit_hint(theme)
     if not dragon_state:
         dragon_state = (state_by_key or {}).get((theme, code), "") or (state_by_code or {}).get(code, "")
@@ -458,6 +439,10 @@ def _decorate_candidate(
             "dragon_state": dragon_state,
             "exit_hint": exit_hint,
             "take_profit_mode": str(cand.get("take_profit_mode") or ""),
+            "reg_state": reg_state,
+            "is_black_room": is_black_room,
+            "anchor_warning": anchor_warning,
+            "anchor_health": anchor_health,
         }
     )
     return out
@@ -560,6 +545,7 @@ def make_plan(
     cfg: dict[str, Any],
     date: str | None = None,
     write: bool = True,
+    include_gem_star: bool | None = None,
 ) -> dict[str, Any]:
     """生成 T 日收盘后的 T+1 计划；冰点/退潮只输出风险提示，不给候选。"""
     repo = Repository(db)
@@ -616,38 +602,44 @@ def make_plan(
         if int(row.get("zt_count") or 0) > 0
     ]
 
-    forbidden = stage in FORBIDDEN_STAGES
+    # 主线强度 Top N：弱市也输出 Top 3（降仓试错），不再因冰点/退潮直接空仓
+    selection = select_daily_top(db, cfg_eff, date, include_gem_star=include_gem_star)
+    weak_market = bool(selection.get("weak_market"))
+    forbidden = False
     candidates: list[dict[str, Any]] = []
-    if not forbidden:
-        ctx = StrategyContext.load(db, cfg_eff, date, lookback=45)
-        state_by_key, state_by_code, exit_themes = _identity_maps(db, date)
-        raw_candidates = [c.to_dict() for c in collect(ctx, cfg_eff)]
-        _apply_event_bonus(
-            raw_candidates,
-            _event_bonus_map(db, date, [str(c["code"]) for c in raw_candidates]),
+    ctx = StrategyContext.load(db, cfg_eff, date, lookback=45)
+    state_by_key, state_by_code, exit_themes = _identity_maps(db, date)
+    raw_candidates = list(selection.get("candidates") or [])
+    _apply_event_bonus(
+        raw_candidates,
+        _event_bonus_map(db, date, [str(c["code"]) for c in raw_candidates]),
+    )
+    features = _feature_rows(db, date, [c["code"] for c in raw_candidates])
+    position_cap = float(selection.get("position_cap") or DEFAULT_STAGE_CAP)
+    single_cap_override = float(selection.get("single_cap") or 0.0) if weak_market else None
+    candidates = [
+        _decorate_candidate(
+            db,
+            cfg_eff,
+            date,
+            stage,
+            cand,
+            features.get(normalize_code(str(cand["code"]))),
+            account,
+            risk_state,
+            theme_states.get(str(cand.get("theme") or ""), ""),
+            theme_days_map.get(str(cand.get("theme") or ""), 0),
+            ctx=ctx,
+            state_by_key=state_by_key,
+            state_by_code=state_by_code,
+            exit_themes=exit_themes,
+            stage_cap_override=position_cap if weak_market else None,
+            single_cap_override=single_cap_override,
         )
-        features = _feature_rows(db, date, [c["code"] for c in raw_candidates])
-        candidates = [
-            _decorate_candidate(
-                db,
-                cfg_eff,
-                date,
-                stage,
-                cand,
-                features.get(normalize_code(str(cand["code"]))),
-                account,
-                risk_state,
-                theme_states.get(str(cand.get("theme") or ""), ""),
-                theme_days_map.get(str(cand.get("theme") or ""), 0),
-                ctx=ctx,
-                state_by_key=state_by_key,
-                state_by_code=state_by_code,
-                exit_themes=exit_themes,
-            )
-            for cand in raw_candidates
-        ]
-        attach_fallbacks(candidates, db, date)
-        candidates.sort(key=lambda c: (int(c.get("priority") or 99), -float(c.get("score") or 0)))
+        for cand in raw_candidates
+    ]
+    attach_fallbacks(candidates, db, date)
+    candidates.sort(key=lambda c: (int(c.get("priority") or 99), -float(c.get("score") or 0)))
 
     executable_count = sum(
         1
@@ -663,7 +655,7 @@ def make_plan(
                 rows.append(
                     {
                         "date": date,
-                        "strategy": cand["strategy"],
+                        "strategy": "mainline_strength",
                         "code": cand["code"],
                         "name": cand["name"],
                         "score": cand["score"],
@@ -696,6 +688,11 @@ def make_plan(
                         "dragon_state": cand.get("dragon_state") or "",
                         "exit_hint": cand.get("exit_hint") or "",
                         "take_profit_mode": cand.get("take_profit_mode") or "",
+                        "reg_state": cand.get("reg_state") or "",
+                        "is_black_room": bool(cand.get("is_black_room")),
+                        "anchor_warning": cand.get("anchor_warning") or "",
+                        "anchor_health": cand.get("anchor_health") or "",
+                        "score_json": json.dumps(cand.get("score_breakdown") or {}, ensure_ascii=False),
                     }
                 )
             db.upsert("signals", pd.DataFrame(rows), SIGNAL_COLS)
@@ -709,7 +706,15 @@ def make_plan(
         "position_suggestion": market.get("position_suggestion"),
         "param_version": version,
         "forbidden": forbidden,
-        "forbidden_reason": "冰点/退潮阶段禁止新开仓，只处理持仓" if forbidden else "",
+        "forbidden_reason": "",
+        "weak_market": weak_market,
+        "position_cap": round(float(selection.get("position_cap") or 0.0), 4),
+        "single_cap": round(float(selection.get("single_cap") or 0.0), 4),
+        "top_n": int(selection.get("top_n") or 0),
+        "include_gem_star": bool(selection.get("include_gem_star")),
+        "index_ret": selection.get("index_ret"),
+        "resonance_threshold": selection.get("resonance_threshold"),
+        "block_reason": selection.get("block_reason") or "",
         "forecast": forecast,
         "capital": round(float(account.get("capital") or 0.0), 2),
         "equity": round(float(account.get("equity") or 0.0), 2),

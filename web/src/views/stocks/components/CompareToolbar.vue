@@ -113,64 +113,54 @@ watch(
   <div class="terminal-compare" v-if="open">
     <div class="compare-controls">
       <span class="compare-title">图表叠加</span>
-      <label class="overlay-check">
-        <input
-          type="checkbox"
-          :checked="compareIndexOn"
-          @change="compareIndexOn = ($event.target as HTMLInputElement).checked"
-        />
-        大盘
-      </label>
-      <select
-        class="input compare-select"
-        :value="compareIndexCode"
+      <el-checkbox v-model="compareIndexOn" size="small" class="overlay-check">大盘</el-checkbox>
+      <el-select
+        v-model="compareIndexCode"
+        size="small"
+        class="compare-select"
+        style="width: 108px"
         :disabled="!compareIndexOn"
-        @change="compareIndexCode = ($event.target as HTMLSelectElement).value"
       >
-        <option v-for="idx in INDEX_OPTIONS" :key="idx.code" :value="idx.code">{{ idx.name }}</option>
-      </select>
-      <label class="overlay-check">
-        <input
-          type="checkbox"
-          :checked="compareThemeOn"
-          @change="compareThemeOn = ($event.target as HTMLInputElement).checked"
-        />
-        板块
-      </label>
-      <select
+        <el-option v-for="idx in INDEX_OPTIONS" :key="idx.code" :value="idx.code" :label="idx.name" />
+      </el-select>
+      <el-checkbox v-model="compareThemeOn" size="small" class="overlay-check">板块</el-checkbox>
+      <el-select
         v-if="themeOptions.length"
-        class="input compare-select"
-        :value="compareTheme"
+        v-model="compareTheme"
+        size="small"
+        class="compare-select"
+        style="width: 108px"
         :disabled="!compareThemeOn"
-        @change="compareTheme = ($event.target as HTMLSelectElement).value"
       >
-        <option value="">选择板块</option>
-        <option v-for="name in themeOptions" :key="name" :value="name">{{ name }}</option>
-      </select>
-      <input
+        <el-option label="选择板块" value="" />
+        <el-option v-for="name in themeOptions" :key="name" :value="name" :label="name" />
+      </el-select>
+      <el-input
         v-else
-        class="input compare-input"
-        :value="compareTheme"
+        v-model="compareTheme"
+        size="small"
+        class="compare-input"
+        style="width: 120px"
         :disabled="!compareThemeOn"
         placeholder="输入板块名称"
-        @input="compareTheme = ($event.target as HTMLInputElement).value"
       />
       <span class="compare-divider"></span>
-      <input
-        class="input compare-input"
-        :value="compareInput"
+      <el-input
+        v-model="compareInput"
+        size="small"
+        class="compare-input"
+        style="width: 120px"
         placeholder="个股 6 位代码"
-        @input="compareInput = ($event.target as HTMLInputElement).value"
         @keydown.enter.prevent="addCompareCode"
       />
-      <button class="btn btn-sm" @click="addCompareCode">叠加个股</button>
+      <el-button size="small" @click="addCompareCode">叠加个股</el-button>
       <span class="compare-chip" v-for="code in compareCodes" :key="code">
         {{ code }}
         <button class="compare-chip-x" title="移除" @click="removeCompareCode(code)">×</button>
       </span>
-      <button class="btn btn-sm" @click="loadCompare" :disabled="compareLoading">
+      <el-button size="small" :loading="compareLoading" @click="loadCompare">
         {{ compareLoading ? '刷新中…' : '刷新' }}
-      </button>
+      </el-button>
       <span class="tiny down" v-if="compareError">{{ compareError }}</span>
       <span class="tiny muted" v-else>
         区间与上方 K 线一致：{{ bars.start || '-' }} ~ {{ bars.end || '-' }}
@@ -189,13 +179,12 @@ watch(
   padding: 6px 12px; border-bottom: 1px solid rgba(148, 163, 184, 0.14);
 }
 .compare-title { color: #c4b5fd; font-size: 11px; font-weight: 800; letter-spacing: 0.5px; }
-.overlay-check {
-  display: inline-flex; align-items: center; gap: 4px; color: #93a4bd;
-  font-size: 11px; cursor: pointer; user-select: none;
-  input { accent-color: #38bdf8; }
-}
-.compare-select { width: 108px; padding: 5px 7px; font-size: 12px; }
-.compare-input { width: 120px; padding: 5px 9px; font-size: 12px; }
+.overlay-check { margin-right: 0; color: #93a4bd; font-size: 11px; }
+.overlay-check :deep(.el-checkbox__label) { font-size: 11px; color: #93a4bd; }
+.compare-select { width: 108px; }
+.compare-select :deep(.el-select__wrapper) { min-height: 26px; }
+.compare-input { width: 120px; }
+.compare-input :deep(.el-input__wrapper) { padding: 2px 9px; }
 .compare-divider { width: 1px; height: 16px; background: rgba(148, 163, 184, 0.24); }
 .compare-chip {
   display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 6px;

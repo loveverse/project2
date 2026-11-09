@@ -31,6 +31,13 @@ log = get_logger("api")
 async def lifespan(app: FastAPI):
     from qd.scheduler import scheduler_enabled, shutdown_scheduler, start_scheduler
 
+    # 回测任务只存在于当前进程内存：重启后遗留的 running 记录已不可能继续执行，
+    # 这里统一标记为 failed，避免前端一直显示“运行中”且持续轮询。
+    try:
+        get_database().execute("UPDATE backtest_runs SET status = 'failed' WHERE status = 'running'")
+    except Exception:  # noqa: BLE001 - 清理失败不阻塞启动
+        log.warning("清理遗留回测状态失败", exc_info=True)
+
     if scheduler_enabled():
         start_scheduler(get_config())
     yield

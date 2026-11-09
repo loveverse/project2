@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from qd.api.app import create_app
 from qd.api.routes_plan import _group_signals
 from qd.config import load_config
-from qd.predict import planner
+from qd.predict import daily_selection, planner
 from qd.predict.planner import SIGNAL_COLS, make_plan
 from qd.store.db import Database
 from qd.strategies.base import Candidate
@@ -20,6 +20,7 @@ NEW_COLS = [
     "invalidation_json", "capital_source", "position_hint",
     "boards", "theme_state", "fallback_json",
     "setup", "identities", "primary_identity", "dragon_state", "exit_hint", "take_profit_mode",
+    "reg_state", "is_black_room", "anchor_warning", "anchor_health", "score_json",
 ]
 
 
@@ -95,7 +96,7 @@ def _fake_collect(ctx, cfg=None):
 
 
 def _run_plan(tmp_db, monkeypatch, cfg):
-    monkeypatch.setattr(planner, "collect", _fake_collect)
+    monkeypatch.setattr(daily_selection, "collect", _fake_collect)
     _seed_plan_inputs(tmp_db)
     return make_plan(tmp_db, cfg, "2024-03-01", write=True)
 
@@ -129,7 +130,7 @@ def test_portfolio_capital_source_uses_snapshot(tmp_db, monkeypatch):
             "market_value": 20000.0, "current_price": 10.0, "theme": "医药",
         }]),
     )
-    monkeypatch.setattr(planner, "collect", _fake_collect)
+    monkeypatch.setattr(daily_selection, "collect", _fake_collect)
     plan = make_plan(tmp_db, cfg, "2024-03-01", write=True)
     assert plan["capital_source"] == "portfolio"
     assert plan["capital"] == pytest.approx(40000)
@@ -222,6 +223,8 @@ def test_old_database_migration_adds_signal_columns(tmp_path):
             "position_hint": 0.2, "boards": 2, "theme_state": "小主线", "fallback_json": "[]",
             "setup": "启动最强", "identities": '["总龙", "先于"]', "primary_identity": "总龙",
             "dragon_state": "确认", "exit_hint": "", "take_profit_mode": "trailing",
+            "reg_state": "", "is_black_room": False, "anchor_warning": "",
+            "anchor_health": "", "score_json": "{}",
         }]),
         SIGNAL_COLS,
     )
@@ -269,7 +272,7 @@ def _setup_collect(ctx, cfg=None):
 
 def test_plan_writes_setup_identity_exit_fields(tmp_db, monkeypatch):
     cfg = load_config()
-    monkeypatch.setattr(planner, "collect", _setup_collect)
+    monkeypatch.setattr(daily_selection, "collect", _setup_collect)
     _seed_plan_inputs(tmp_db)
     tmp_db.upsert(
         "stock_identity_daily",

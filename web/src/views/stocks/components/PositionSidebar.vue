@@ -52,8 +52,8 @@ const emit = defineEmits<{
   (e: 'update:settingsDirty', value: boolean): void
 }>()
 
-function onCashInput(event: Event) {
-  emit('update:settingsCash', (event.target as HTMLInputElement).value)
+function onCashInput(value: number | null | undefined) {
+  emit('update:settingsCash', value == null ? '' : String(value))
   emit('update:settingsDirty', true)
 }
 </script>
@@ -162,17 +162,17 @@ function onCashInput(event: Event) {
     <div class="position-foot">
       <div class="position-foot-line">
         <span class="tiny muted">初始资金</span>
-        <input
-          class="input position-cash-input"
-          type="number"
-          min="0"
-          step="1000"
-          :value="settingsCash"
-          @input="onCashInput"
+        <el-input-number
+          class="position-cash-input"
+          :model-value="settingsCash === '' ? undefined : Number(settingsCash)"
+          :min="0"
+          :step="1000"
+          controls-position="right"
+          @update:model-value="onCashInput"
         />
-        <button class="btn btn-sm" :disabled="settingsBusy" @click="emit('save-settings')">
+        <el-button size="small" :loading="settingsBusy" @click="emit('save-settings')">
           {{ settingsBusy ? '保存中…' : '保存' }}
-        </button>
+        </el-button>
       </div>
       <button
         class="btn btn-sm position-import"

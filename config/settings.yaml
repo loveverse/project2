@@ -52,8 +52,12 @@ schedule:
   # 收盘定稿快照与收盘完整性校验（校验失败时自动补拉一次）
   intraday_close: "15:00"
   close_verify: "15:40"
-  # 分钟线保留天数（0 = 不清理）
-  minute_retention_days: 10
+  # 分钟线保留天数（0 = 不清理；全市场分时归档需要长期保留供回测，默认不清理）
+  minute_retention_days: 0
+  # 收盘后全市场 1 分钟分时 + 竞价归档（遍历全部沪深个股，耗时较长，放在收盘校验之后）
+  minute_archive: "15:50"
+  # 归档逐只请求间隔（秒），腾讯分钟线约 600 次/入口后限流，0.2 秒可平稳跑完全市场
+  minute_archive_interval: 0.2
 
 trading:
   initial_cash: 100000

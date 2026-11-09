@@ -10,6 +10,10 @@ const emit = defineEmits<{
   (e: 'update:dataDate', value: string): void
 }>()
 
+function onVisible(value: boolean) {
+  if (!value) emit('update:open', false)
+}
+
 const status = ref<any>({})
 const coverage = ref<any>({})
 const statusLoading = ref(false)
@@ -181,51 +185,52 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="data-status-drawer">
-    <div class="terminal-drawer-backdrop" v-if="props.open" @click="emit('update:open', false)"></div>
-    <aside class="terminal-drawer" v-if="props.open">
-      <div class="terminal-drawer-head">
-        <div class="panel-title">数据状态</div>
-        <button class="btn btn-sm" @click="emit('update:open', false)">关闭</button>
+  <el-drawer
+    :model-value="props.open"
+    direction="rtl"
+    size="min(440px, 92vw)"
+    title="数据状态"
+    append-to-body
+    destroy-on-close
+    class="data-status-drawer-el"
+    @update:model-value="onVisible"
+  >
+    <div class="terminal-drawer-body">
+      <div class="error-box" v-if="statusError">{{ statusError }}</div>
+      <div class="error-box" v-if="syncError">{{ syncError }}</div>
+      <div
+        class="error-box"
+        v-if="syncNote"
+        style="border-color: rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.08); color: #bae6fd"
+      >
+        {{ syncNote }}
       </div>
-      <div class="terminal-drawer-body">
-        <div class="error-box" v-if="statusError">{{ statusError }}</div>
-        <div class="error-box" v-if="syncError">{{ syncError }}</div>
-        <div
-          class="error-box"
-          v-if="syncNote"
-          style="border-color: rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.08); color: #bae6fd"
-        >
-          {{ syncNote }}
-        </div>
 
-        <div class="chips" style="margin-bottom: 12px">
-          <button class="btn btn-sm" @click="loadStatus" :disabled="statusLoading || syncBusy">
-            {{ statusLoading ? '刷新中…' : '刷新' }}
-          </button>
-          <button class="btn btn-sm btn-primary" @click="syncToday" :disabled="syncBusy">
-            {{ syncMode === 'daily' ? '同步中…' : '同步今日' }}
-          </button>
-          <button class="btn btn-sm" @click="syncHistory" :disabled="syncBusy">
-            {{ syncMode === 'history' ? '补缺口中…' : '补缺口' }}
-          </button>
-        </div>
+      <div class="chips" style="margin-bottom: 12px">
+        <el-button size="small" :loading="statusLoading" :disabled="statusLoading || syncBusy" @click="loadStatus">
+          {{ statusLoading ? '刷新中…' : '刷新' }}
+        </el-button>
+        <el-button size="small" type="primary" :loading="syncMode === 'daily'" :disabled="syncBusy" @click="syncToday">
+          {{ syncMode === 'daily' ? '同步中…' : '同步今日' }}
+        </el-button>
+        <el-button size="small" :loading="syncMode === 'history'" :disabled="syncBusy" @click="syncHistory">
+          {{ syncMode === 'history' ? '补缺口中…' : '补缺口' }}
+        </el-button>
+      </div>
 
-        <div v-if="job" class="advice-item" style="margin-bottom: 12px">
-          <div class="grow">
-            <div class="name">
-              补缺口任务 <span class="mono tiny">{{ job.job_id }}</span>
-              <span class="badge" :class="jobStatusClass(job.status)" style="margin-left: 6px">{{ job.status || '-' }}</span>
-            </div>
-            <div class="reason">{{ jobProgress || job.error || '等待进度…' }}</div>
-            <div class="riskbar" v-if="progressPct" style="margin-top: 8px">
-              <span :style="{ width: progressPct + '%' }"></span>
-            </div>
-            <div class="tiny muted" v-if="job.result?.daily_bars != null" style="margin-top: 4px">
-              写入 {{ num(job.result.daily_bars) }} 行
-            </div>
+      <div v-if="job" class="advice-item" style="margin-bottom: 12px">
+        <div class="grow">
+          <div class="name">
+            补缺口任务 <span class="mono tiny">{{ job.job_id }}</span>
+            <span class="badge" :class="jobStatusClass(job.status)" style="margin-left: 6px">{{ job.status || '-' }}</span>
+          </div>
+          <div class="reason">{{ jobProgress || job.error || '等待进度…' }}</div>
+          <el-progress v-if="progressPct" :percentage="progressPct" :stroke-width="8" :show-text="false" style="margin-top: 8px" />
+          <div class="tiny muted" v-if="job.result?.daily_bars != null" style="margin-top: 4px">
+            写入 {{ num(job.result.daily_bars) }} 行
           </div>
         </div>
+      </div>
 
         <div class="loading" v-if="statusLoading && !status.ready">覆盖状态加载中…</div>
         <template v-else>
@@ -334,30 +339,14 @@ onBeforeUnmount(() => {
             “补缺口”按 2023-01-01 至最新交易日执行历史回补；长任务在后台运行，完成后自动刷新覆盖状态。
           </div>
         </template>
-      </div>
-    </aside>
-  </div>
+    </div>
+  </el-drawer>
 </template>
 
 <style scoped lang="less">
-.terminal-drawer-backdrop { position: fixed; inset: 0; z-index: 100; background: rgba(2, 8, 23, 0.62); }
-.terminal-drawer {
-  position: fixed; right: 0; top: 0; z-index: 101;
-  height: 100vh; width: min(440px, 92vw);
-  overflow-y: auto; background: #0c1526;
-  border-left: 1px solid var(--border);
-  box-shadow: -18px 0 48px rgba(2, 8, 23, 0.62);
-}
-.terminal-drawer-head {
-  position: sticky; top: 0; z-index: 2;
-  .flex-between();
-  gap: 10px;
-  padding: 14px 16px; border-bottom: 1px solid var(--border);
-  background: #0c1526;
-}
-.terminal-drawer-body { padding: 14px 16px 32px; }
+.terminal-drawer-body { padding: 0; }
 
 @media (max-width: 900px) {
-  .terminal-drawer { width: 100vw; }
+  .data-status-drawer-el { width: 100vw !important; }
 }
 </style>

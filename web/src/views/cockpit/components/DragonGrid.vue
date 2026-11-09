@@ -29,6 +29,13 @@ function scoreParts(parts: any) {
     .filter((part) => hasValue(parts[part.key]))
     .map((part) => ({ ...part, value: Number(parts[part.key]) }))
 }
+
+function anchorClass(value?: string) {
+  if (value === '健康') return 'success'
+  if (value === '监管观察') return 'warn'
+  if (value === '强负反馈') return 'danger'
+  return 'muted'
+}
 </script>
 
 <template>
@@ -46,6 +53,18 @@ function scoreParts(parts: any) {
         <span class="badge success" v-if="d.leader_state && d.leader_state !== d.state">{{ d.leader_state }}</span>
         <span class="badge" v-if="hasValue(d.score)">总龙分 {{ num(d.score, 1) }}</span>
         <span v-if="d.boards" class="badge danger">{{ d.boards }}板</span>
+        <span v-if="d.cycle_peak_boards" class="badge danger">周期峰值 {{ d.cycle_peak_boards }}板</span>
+        <span class="badge danger" v-if="d.is_black_room || d.reg_state === '重点监控'">
+          监管<span v-if="d.reg_state"> · {{ d.reg_state }}</span>
+        </span>
+        <span class="badge warn" v-if="d.appear_phase && d.appear_phase !== '未出现'">阶段 {{ d.appear_phase }}</span>
+        <span class="badge" :class="anchorClass(d.anchor_health)" v-if="d.anchor_health">
+          锚定 {{ d.anchor_health }}
+        </span>
+        <span class="badge danger" v-if="d.trade_forbidden || d.is_black_room" title="监管股只锚定不交易">
+          仅锚定
+        </span>
+        <span class="badge warn" v-if="d.is_arbitrage">高波动套利</span>
       </div>
       <div class="dragon-score-parts" v-if="scoreParts(d.score_parts).length">
         <span class="tiny muted">总龙四要素</span>

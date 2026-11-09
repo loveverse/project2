@@ -12,6 +12,7 @@ import pandas as pd
 from fastapi import APIRouter, Query
 
 from qd.api.deps import get_database, latest_date
+from qd.features.playbook import load_playbook
 
 router = APIRouter(prefix="/api/research", tags=["research"])
 
@@ -38,6 +39,23 @@ _MONEY_FIELDS = (
     "promotion_rate_all", "promotion_1to2",
     "promotion_2to3", "promotion_3to4plus", "first_board_premium",
     "prev_broken_repair_rate", "limit_amount_ratio", "index_ret",
+)
+
+# 定位表核心列与新口径扩展列：旧库可能缺扩展列，按 duckdb_columns 裁剪后降级为空值
+_IDENTITY_CORE_COLUMNS = (
+    "theme_id", "theme_name", "code", "identities", "primary_identity",
+    "is_early", "is_cross", "is_anomaly_ok", "leader_state",
+)
+_IDENTITY_EXTRA_COLUMNS = (
+    "reg_state", "is_black_room", "black_room_until", "trade_forbidden",
+    "cycle_peak_boards", "cycle_zt_count", "cycle_dt_count", "cycle_dt_pre_reg",
+    "is_arbitrage", "appear_date", "appear_phase", "is_supplement",
+    "is_launch_leader", "anchor_health", "next_zt_severe", "next_zt_reason",
+)
+_STRENGTH_CORE_COLUMNS = ("theme_id", "zt_20cm", "persistence")
+_STRENGTH_LEADER_COLUMNS = (
+    "leader_mode", "cycle_leader_code", "cycle_leader_name",
+    "cycle_leader_peak_boards", "leader_reg_state", "anchor_health",
 )
 
 
@@ -91,6 +109,29 @@ def _flag(value) -> bool:
 
 def _limit(value: int, low: int, high: int) -> int:
     return max(low, min(high, int(value)))
+
+
+def _table_columns(db, table: str) -> set[str]:
+    """读取表列名；旧库无 duckdb_columns 或表不存在时返回空集合。"""
+    try:
+        frame = db.query(
+            "SELECT column_name FROM duckdb_columns() WHERE table_name = ?", (table,)
+        )
+    except Exception:  # noqa: BLE001 - 缺表/旧引擎时按未知列处理
+        return set()
+    if frame is None or frame.empty or "column_name" not in frame.columns:
+        return set()
+    return {_text(value) for value in frame["column_name"].tolist() if _text(value)}
+
+
+def _select_columns(
+    db, table: str, required: tuple[str, ...], extra: tuple[str, ...]
+) -> list[str]:
+    """核心列必选，扩展列按实际表结构裁剪，避免旧库缺列导致整条查询失败。"""
+    available = _table_columns(db, table)
+    if not available:
+        return list(required)
+    return [*required, *(column for column in extra if column in available)]
 
 
 def _parse_codes(raw: str | None, limit: int = 3) -> list[str]:
@@ -672,13 +713,36 @@ def _identity_lookup(
     return by_theme_code.get((theme_id, code)) or by_code.get(code, {})
 
 
+def _identity_extra(identity: dict) -> dict:
+    """定位记录中的周期、出现时间与监管字段，统一缺省为空值。"""
+    return {
+        "reg_state": _text(identity.get("reg_state")),
+        "is_black_room": bool(identity.get("is_black_room", False)),
+        "black_room_until": _text(identity.get("black_room_until")),
+        "trade_forbidden": bool(identity.get("trade_forbidden", False)),
+        "cycle_peak_boards": _int(identity.get("cycle_peak_boards")),
+        "cycle_zt_count": _int(identity.get("cycle_zt_count")),
+        "cycle_dt_count": _int(identity.get("cycle_dt_count")),
+        "cycle_dt_pre_reg": _int(identity.get("cycle_dt_pre_reg")),
+        "is_arbitrage": bool(identity.get("is_arbitrage", False)),
+        "appear_date": _text(identity.get("appear_date")),
+        "appear_phase": _text(identity.get("appear_phase")),
+        "is_supplement": bool(identity.get("is_supplement", False)),
+        "is_launch_leader": bool(identity.get("is_launch_leader", False)),
+        "anchor_health": _text(identity.get("anchor_health")),
+        "next_zt_severe": _flag(identity.get("next_zt_severe")),
+        "next_zt_reason": _text(identity.get("next_zt_reason")),
+    }
+
+
 def _identity_maps(db, target: str) -> tuple[dict[tuple[str, str], dict], dict[str, dict]]:
     """当日个股定位，按 (theme_id, code) 精确匹配，另留 code 兜底。"""
+    columns = _select_columns(
+        db, "stock_identity_daily", _IDENTITY_CORE_COLUMNS, _IDENTITY_EXTRA_COLUMNS
+    )
     frame = _query(
         db,
-        "SELECT theme_id, theme_name, code, identities, primary_identity, "
-        "is_early, is_cross, is_anomaly_ok, leader_state "
-        "FROM stock_identity_daily WHERE date = ?",
+        f"SELECT {', '.join(columns)} FROM stock_identity_daily WHERE date = ?",
         (target,),
     )
     by_theme_code: dict[tuple[str, str], dict] = {}
@@ -696,6 +760,7 @@ def _identity_maps(db, target: str) -> tuple[dict[tuple[str, str], dict], dict[s
             "is_cross": _flag(row["is_cross"]),
             "is_anomaly_ok": _flag(row["is_anomaly_ok"]),
             "leader_state": _text(row["leader_state"]),
+            **_identity_extra(row.to_dict()),
         }
         for theme in (row["theme_id"], row["theme_name"]):
             key = _text(theme)
@@ -827,18 +892,16 @@ def mainline(
         "FROM theme_mainline_daily WHERE date = ? ORDER BY score DESC",
         (target,),
     )
+    strength_columns = _select_columns(
+        db, "theme_strength_daily", _STRENGTH_CORE_COLUMNS, _STRENGTH_LEADER_COLUMNS
+    )
     strength = _query(
         db,
-        "SELECT theme_id, zt_20cm, persistence FROM theme_strength_daily WHERE date = ?",
+        f"SELECT {', '.join(strength_columns)} FROM theme_strength_daily WHERE date = ?",
         (target,),
     )
-    strength_map = {
-        _text(row["theme_id"]): _int(row["zt_20cm"])
-        for _, row in strength.iterrows()
-    } if not strength.empty else {}
-    persistence_map = {
-        _text(row["theme_id"]): _int(row["persistence"])
-        for _, row in strength.iterrows()
+    strength_rows = {
+        _text(row["theme_id"]): row.to_dict() for _, row in strength.iterrows()
     } if not strength.empty else {}
     end_map = _end_events(db, target)
     identity_by_theme_code, identity_by_code = _identity_maps(db, target)
@@ -927,6 +990,7 @@ def mainline(
                 "is_cross": bool(identity.get("is_cross", False)),
                 "is_anomaly_ok": bool(identity.get("is_anomaly_ok", False)),
                 "leader_state": identity.get("leader_state", ""),
+                **_identity_extra(identity),
             })
             if len(out) >= limit:
                 break
@@ -946,6 +1010,7 @@ def mainline(
                 if start and start in calendar_index else None
             )
             ended_info = end_map.get(theme_id, {})
+            strength_row = strength_rows.get(theme_id, {})
             mainlines.append({
                 "theme_id": theme_id,
                 "theme_name": _text(row["theme_name"]),
@@ -954,8 +1019,8 @@ def mainline(
                 "percentile": _num(row["percentile"]),
                 "zt_count": _int(row["zt_count"]),
                 "max_board": _int(row["max_board"]),
-                "zt_20cm": strength_map.get(theme_id, 0),
-                "persistence": persistence_map.get(theme_id, 0),
+                "zt_20cm": _int(strength_row.get("zt_20cm")),
+                "persistence": _int(strength_row.get("persistence")),
                 "rs_5d": rs_5d,
                 "confidence": _text(row["confidence"]),
                 "cycle_start_date": start,
@@ -963,6 +1028,12 @@ def mainline(
                 "ended": bool(ended_info.get("ended", False)),
                 "end_date": ended_info.get("end_date", ""),
                 "end_reason": ended_info.get("end_reason", ""),
+                "leader_mode": _text(strength_row.get("leader_mode")),
+                "cycle_leader_code": _text(strength_row.get("cycle_leader_code")),
+                "cycle_leader_name": _text(strength_row.get("cycle_leader_name")),
+                "cycle_leader_peak_boards": _int(strength_row.get("cycle_leader_peak_boards")),
+                "leader_reg_state": _text(strength_row.get("leader_reg_state")),
+                "anchor_health": _text(strength_row.get("anchor_health")),
                 "core": _core_stocks(theme_id, rs_5d),
             })
         mainlines.sort(
@@ -1019,6 +1090,7 @@ def mainline(
                 "quadrant": _text(life_row.get("quadrant")),
                 "anomaly_headroom": _num(life_row.get("anomaly_headroom")),
                 "anomaly_state": _text(life_row.get("anomaly_state")),
+                **_identity_extra(identity),
             })
         dragons.sort(
             key=lambda item: (
@@ -1062,6 +1134,7 @@ def mainline(
                 "quadrant": _text(row["quadrant"]),
                 "anomaly_headroom": _num(row["anomaly_headroom"]),
                 "anomaly_state": _text(row["anomaly_state"]),
+                **_identity_extra(identity),
             })
         dragons.sort(
             key=lambda item: (
@@ -1134,17 +1207,17 @@ def theme_groups(
         return {"date": shown or None, "groups": []}
     id_ph = ",".join("?" for _ in theme_ids)
 
+    strength_columns = _select_columns(
+        db, "theme_strength_daily", _STRENGTH_CORE_COLUMNS, _STRENGTH_LEADER_COLUMNS
+    )
     strength = _query(
         db,
-        f"SELECT theme_id, zt_20cm, persistence FROM theme_strength_daily "
+        f"SELECT {', '.join(strength_columns)} FROM theme_strength_daily "
         f"WHERE date = ? AND theme_id IN ({id_ph})",
         (target, *theme_ids),
     )
-    strength_map = {
-        _text(row["theme_id"]): _int(row["zt_20cm"]) for _, row in strength.iterrows()
-    } if not strength.empty else {}
-    persistence_map = {
-        _text(row["theme_id"]): _int(row["persistence"]) for _, row in strength.iterrows()
+    strength_rows = {
+        _text(row["theme_id"]): row.to_dict() for _, row in strength.iterrows()
     } if not strength.empty else {}
     end_map = _end_events(db, target)
     identity_by_theme_code, identity_by_code = _identity_maps(db, target)
@@ -1273,6 +1346,7 @@ def theme_groups(
                     "is_cross": bool(identity.get("is_cross", False)),
                     "is_anomaly_ok": bool(identity.get("is_anomaly_ok", False)),
                     "leader_state": identity.get("leader_state", ""),
+                    **_identity_extra(identity),
                     "_rank": _int(row["role_rank"], 99),
                 })
                 if len(stocks) >= 20:
@@ -1281,10 +1355,11 @@ def theme_groups(
         for stock in stocks:
             stock.pop("_rank", None)
         head = {k: v for k, v in group.items() if k != "theme_id"}
-        persistence = persistence_map.get(theme_id, 0)
+        strength_row = strength_rows.get(theme_id, {})
+        persistence = _int(strength_row.get("persistence"))
         ended_info = end_map.get(theme_id, {})
         head.update({
-            "zt_20cm": strength_map.get(theme_id, 0),
+            "zt_20cm": _int(strength_row.get("zt_20cm")),
             "cycle_start_date": start,
             "theme_days": max(0, days) if days is not None else None,
             "persistence": persistence,
@@ -1294,14 +1369,28 @@ def theme_groups(
             "ended": bool(ended_info.get("ended", False)),
             "end_date": ended_info.get("end_date", ""),
             "end_reason": ended_info.get("end_reason", ""),
+            "leader_mode": _text(strength_row.get("leader_mode")),
+            "cycle_leader_code": _text(strength_row.get("cycle_leader_code")),
+            "cycle_leader_name": _text(strength_row.get("cycle_leader_name")),
+            "cycle_leader_peak_boards": _int(strength_row.get("cycle_leader_peak_boards")),
+            "leader_reg_state": _text(strength_row.get("leader_reg_state")),
+            "anchor_health": _text(strength_row.get("anchor_health")),
         })
         groups.append({**head, "stocks": stocks})
 
     groups.sort(
         key=lambda item: (
             1 if item["ended"] else 0,
-            -(float(item["persistence"] or 0)),
             -(float(item["score"] or 0.0)),
         )
     )
     return {"date": shown or None, "groups": groups}
+
+
+# ---------------------------------------------------------------------------
+# Task 6：短线知识库
+# ---------------------------------------------------------------------------
+@router.get("/playbook")
+def playbook() -> dict:
+    """短线知识库：返回版本号与全部规则分区。"""
+    return load_playbook()

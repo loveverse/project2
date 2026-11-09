@@ -1,0 +1,606 @@
+"""主线强度 Top N：计划与回测共用的唯一选股源。
+
+口径：
+- 股票池只取主线/确认/启动题材；
+- 综合分 = 题材强度 25% + 个股地位 25% + 板高 15% + 封板质量 15% + 量价 10% + 动量 10%，
+  策略候选只作为 0~5 分加分，不再硬性决定是否入选；
+- 冰点/退潮/指数不共振时仍选 Top 3，但总仓位上限 10%、单票 5%，由调用方按 weak 字段执行；
+- 买点分打板 / 竞价 / 低吸 / 不可买，触发区间与止损目标在这里统一给出。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from typing import Any
+
+import pandas as pd
+
+from qd.features.ladder import first_seal_minutes
+from qd.features.theme_view import parse_json
+from qd.predict.plan_rules import board_trigger_cap, pick_entry_mode, trigger_range
+from qd.strategies.base import StrategyContext, _flag, _num, _text, grade_of
+from qd.strategies.registry import collect
+from qd.strategies.resonance import amplitude_10d, index_ret as resonance_index_ret
+from qd.strategies.scoring import ret_over
+from qd.utils.symbols import is_st_name, limit_percent, normalize_code
+
+LEADER_ROLES = {"总龙", "题材龙", "板块龙", "情绪龙", "前排", "先于", "卡位", "情绪先锋"}
+TREND_ROLES = {"中军", "趋势龙", "补涨", "前排", "题材龙"}
+GEM_STAR_PREFIXES = ("300", "301", "688", "689")
+ROLE_SCORES = {
+    "总龙": 100.0, "题材龙": 92.0, "板块龙": 90.0, "情绪龙": 90.0,
+    "趋势龙": 88.0, "前排": 82.0, "中军": 72.0, "补涨": 62.0, "跟风": 45.0,
+}
+DEFAULT_WEIGHTS = {
+    "theme": 0.25, "role": 0.25, "board": 0.15, "seal": 0.15, "money": 0.10, "momentum": 0.10,
+}
+DEFAULT_STOPS = {
+    "limit_seal": (-0.06, 0.10, 3),
+    "auction": (-0.05, 0.10, 5),
+    "open": (-0.05, 0.08, 5),
+    "none": (0.0, 0.0, 0),
+}
+FORBIDDEN_TIERS = ("退潮", "冰点")
+
+
+def _settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    return (cfg.get("strategies", {}) or {}).get("daily_selection", {}) or {}
+
+
+def _is_gem_star(code: str) -> bool:
+    """创业板（300/301）与科创板（688/689）。"""
+    return str(code).startswith(GEM_STAR_PREFIXES)
+
+
+def _clamp(value: float, low: float = 0.0, high: float = 100.0) -> float:
+    return max(low, min(high, value))
+
+
+def _theme_maps(ctx: StrategyContext, allowed_tiers: tuple[str, ...]) -> tuple[dict, dict, dict, set]:
+    """题材名/ID → 层级、热度、主线分；返回允许的题材键集合。"""
+    tier: dict[str, str] = {}
+    heat: dict[str, float] = {}
+    score: dict[str, float] = {}
+    if ctx.mainline is not None and not ctx.mainline.empty:
+        for row in ctx.mainline.to_dict("records"):
+            value = _text(row.get("tier"))
+            item_score = _num(row, "score")
+            for key in (row.get("theme_name"), row.get("theme_id")):
+                name = _text(key)
+                if name:
+                    tier[name] = value
+                    score[name] = item_score
+    if ctx.theme_v2 is not None and not ctx.theme_v2.empty:
+        for row in ctx.theme_v2.to_dict("records"):
+            value = _num(row, "heat")
+            for key in (row.get("theme_name"), row.get("theme_id")):
+                name = _text(key)
+                if name:
+                    heat.setdefault(name, value)
+    if ctx.themes is not None and not ctx.themes.empty:
+        for row in ctx.themes.to_dict("records"):
+            name = _text(row.get("theme"))
+            if not name:
+                continue
+            heat.setdefault(name, _num(row, "heat"))
+            if name not in tier:
+                state = _text(row.get("theme_state"))
+                if state in ("大主线", "小主线", "主线"):
+                    tier[name] = "主线"
+                elif state == "首板潮":
+                    tier[name] = "启动"
+                elif state == "轮动":
+                    tier[name] = "轮动"
+    allowed = {name for name, value in tier.items() if value in allowed_tiers}
+    return tier, heat, score, allowed
+
+
+def _key_maps(ctx: StrategyContext) -> tuple[dict, dict, dict]:
+    """(code, theme_id/name) → 定位行、角色行、生命周期行。"""
+    identity: dict[tuple[str, str], dict] = {}
+    role: dict[tuple[str, str], dict] = {}
+    life: dict[tuple[str, str], dict] = {}
+
+    def put(target: dict, row: dict) -> None:
+        code = normalize_code(_text(row.get("code")))
+        if not code:
+            return
+        for key in (row.get("theme_id"), row.get("theme_name")):
+            name = _text(key)
+            if name:
+                target[(code, name)] = row
+
+    if ctx.identity is not None and not ctx.identity.empty:
+        for row in ctx.identity.to_dict("records"):
+            put(identity, row)
+    if ctx.theme_roles is not None and not ctx.theme_roles.empty:
+        for row in ctx.theme_roles.to_dict("records"):
+            put(role, row)
+    if ctx.lifecycle is not None and not ctx.lifecycle.empty:
+        for row in ctx.lifecycle.to_dict("records"):
+            put(life, row)
+    return identity, role, life
+
+
+def _labels_of(identity: dict) -> list[str]:
+    raw = identity.get("identities")
+    if isinstance(raw, (list, tuple)):
+        return [_text(item) for item in raw if _text(item)]
+    text = _text(raw)
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return [text]
+    return [_text(item) for item in parsed if _text(item)] if isinstance(parsed, list) else []
+
+
+def _role_score(labels: list[str], role: str) -> float:
+    values: list[float] = []
+    for label in labels:
+        key = label.split("·")[0]
+        if key in ROLE_SCORES:
+            values.append(ROLE_SCORES[key])
+    if role:
+        values.append(ROLE_SCORES.get(role.split("·")[0], 40.0))
+    return max(values) if values else 40.0
+
+
+def _first_seal(row: dict, metrics: dict) -> float | None:
+    minutes = first_seal_minutes(row.get("official_first_seal"))
+    if minutes is None:
+        minutes = first_seal_minutes(metrics.get("first_seal_time"))
+    return minutes
+
+
+def _entry_mode(
+    row: dict, role: str, score: float, support: float, one_word: bool,
+    strategy_entry: str, minutes: float | None,
+) -> str:
+    if one_word:
+        return "none"
+    if strategy_entry == "limit_seal":
+        return "limit_seal"
+    is_zt = _flag(row, "is_zt")
+    boards = int(_num(row, "boards"))
+    if is_zt and boards >= 2 and (role in LEADER_ROLES or score >= 60) and (
+        minutes is None or minutes <= 10 * 60 + 30
+    ):
+        return "limit_seal"
+    if is_zt:
+        # Top N 内的涨停股至少可按竞价买点执行；1 板由 setup 走 1进2 高开区间
+        return "auction"
+    if not is_zt and (role in TREND_ROLES or _flag(row, "is_broken")) and support >= 50:
+        return "open"
+    return "none"
+
+
+def _setup_of(entry: str, row: dict, strategy_setup: str) -> str:
+    if strategy_setup:
+        return strategy_setup
+    if entry == "limit_seal":
+        return "前排打板"
+    if entry == "auction" and _flag(row, "is_zt") and int(_num(row, "boards")) <= 1:
+        return "低位1进2"
+    if entry == "auction":
+        return "启动最强"
+    if entry == "open":
+        return "趋势低吸"
+    return "主线选强"
+
+
+def _score_one(
+    ctx: StrategyContext, row: dict, theme: str, tier: str, heat: float, strategy,
+    identity: dict, role_row: dict, life: dict, settings: dict,
+) -> dict[str, Any] | None:
+    code = normalize_code(_text(row.get("code")))
+    name = _text(row.get("name"))
+    if not code:
+        return None
+    is_st = _flag(row, "is_st") or is_st_name(name)
+    if is_st or _flag(row, "is_dt"):
+        return None
+    if code.startswith(("4", "8", "92", "900", "200")):
+        return None
+    if ctx.is_trade_forbidden(code, theme) or ctx.is_exit_only(theme):
+        return None
+
+    is_zt = _flag(row, "is_zt")
+    boards = int(_num(row, "boards"))
+    close = _num(row, "close")
+    if close <= 0:
+        return None
+    limit = limit_percent(code, is_st)
+    preclose = _num(row, "preclose")
+    open_ = _num(row, "open")
+    one_word = _flag(row, "is_one_word") or (
+        is_zt and preclose > 0 and open_ > 0 and open_ >= preclose * (1 + limit) * 0.999
+    )
+    metrics = parse_json((role_row or {}).get("metrics_json"))
+    minutes = _first_seal(row, metrics)
+    support = float(ctx.support_score(code, theme))
+    labels = _labels_of(identity or {})
+    primary = _text((identity or {}).get("primary_identity"))
+    role = primary or _text((role_row or {}).get("role"))
+
+    # 题材强度 + 层级加成
+    tier_bonus = {"主线": 10.0, "确认": 6.0, "启动": 4.0, "观察": 0.0}.get(tier, 0.0)
+    theme_score = _clamp(heat + tier_bonus)
+    role_score = _role_score(labels, role)
+    board_score = _clamp(min(boards, 7) / 7 * 100 if boards > 0 else 40)
+    capeak = int(_num((role_row or {}), "cycle_peak_boards"))
+    if capeak >= 5:
+        board_score = _clamp(board_score + 5)
+    if boards > 8:
+        board_score = _clamp(board_score - 10)
+
+    # 封板质量：涨停看首封/封单/炸板，非涨停看承接
+    if is_zt:
+        seal_score = 100.0 - (minutes or 600) * 0.12
+        seal = _num(row, "official_seal_amount") or _num(metrics, "seal_amount")
+        cap = _num(metrics, "float_market_cap")
+        ratio = seal / cap if seal > 0 and cap > 0 else 0.0
+        if ratio >= 0.01:
+            seal_score += 10
+        elif ratio >= 0.005:
+            seal_score += 5
+        seal_score -= _num(row, "official_broken_times") * 10
+        seal_score = _clamp(seal_score)
+    else:
+        seal_score = _clamp(support)
+
+    amount = _num(row, "amount")
+    turnover = _num(row, "turnover")
+    money_score = _clamp(min(amount / 10e8, 1.0) * 70 + min(turnover / 20.0, 1.0) * 30)
+    pct = _num(row, "pct_chg")
+    momentum_score = _clamp((pct + 5.0) / 15.0 * 100)
+
+    weights = {**DEFAULT_WEIGHTS, **(settings.get("score_weights") or {})}
+    base = (
+        theme_score * float(weights.get("theme", 0.25))
+        + role_score * float(weights.get("role", 0.25))
+        + board_score * float(weights.get("board", 0.15))
+        + seal_score * float(weights.get("seal", 0.15))
+        + money_score * float(weights.get("money", 0.10))
+        + momentum_score * float(weights.get("momentum", 0.10))
+    )
+    strategy_bonus = min(5.0, float(getattr(strategy, "score", 0.0) or 0.0) / 20.0) if strategy else 0.0
+
+    penalty = 0.0
+    headroom = ctx.anomaly_headroom(code, theme)
+    if headroom is not None and 0 < headroom < 10:
+        penalty += 8
+    quadrant = ctx.quadrant(code, theme)
+    if quadrant == "放弃":
+        penalty += 20
+    lifecycle = ctx.lifecycle_state(code, theme)
+    if lifecycle in ("分歧", "退潮", "分歧/首阴"):
+        penalty += 10
+    if _flag(row, "is_broken"):
+        penalty += 8
+    ret5 = ret_over(ctx.hist(code), 5)
+    if ret5 > 0.40:
+        penalty += 10
+    amp = amplitude_10d(ctx, code)
+    if amp > 0.09:
+        penalty += 5
+    score = _clamp(base + strategy_bonus - penalty)
+    grade = grade_of(score)
+
+    entry = _entry_mode(
+        row, role, score, support, one_word,
+        str(getattr(strategy, "entry_mode", "") or ""), minutes,
+    )
+    if score < float(settings.get("min_score", 45)) and entry != "limit_seal":
+        return None
+    setup = _setup_of(entry, row, str(getattr(strategy, "setup", "") or ""))
+    trigger_low, trigger_high = trigger_range(close, setup, limit, is_st)
+
+    if strategy is not None and float(getattr(strategy, "stop_price", 0.0) or 0.0) > 0:
+        stop_price = float(strategy.stop_price)
+        target_price = float(strategy.target_price)
+        max_hold = int(getattr(strategy, "max_hold", 5) or 5)
+    else:
+        stop_pct, target_pct, max_hold = DEFAULT_STOPS.get(entry, DEFAULT_STOPS["none"])
+        stop_price = close * (1 + stop_pct)
+        target_price = close * (1 + target_pct)
+
+    weak_hint = min(0.05, 0.02 + score / 100 * 0.03)
+    normal_hint = max(0.10, min(0.25, 0.10 + (score - 50) / 50 * 0.15))
+    position_hint = 0.0 if entry == "none" else weak_hint
+
+    reasons = [
+        f"主线题材「{theme}」强度 {heat:.0f}，层级「{tier or '未评级'}」",
+        f"个股地位：{role or '未标注'}{' / ' + ' / '.join(labels) if labels else ''}",
+        f"板高 {boards} 板；封板质量 {seal_score:.0f}；成交额 {amount / 1e8:.2f} 亿",
+    ]
+    if strategy is not None:
+        reasons.append(f"策略共振：{strategy.strategy} 评分 {strategy.score:.0f}")
+    reasons.append(
+        f"评分拆解：题材 {theme_score:.0f}×{float(weights.get('theme', 0.25)):.0%} + "
+        f"地位 {role_score:.0f}×{float(weights.get('role', 0.25)):.0%} + "
+        f"板高 {board_score:.0f}×{float(weights.get('board', 0.15)):.0%} + "
+        f"封板 {seal_score:.0f}×{float(weights.get('seal', 0.15)):.0%} + "
+        f"量价 {money_score:.0f}×{float(weights.get('money', 0.10)):.0%} + "
+        f"动量 {momentum_score:.0f}×{float(weights.get('momentum', 0.10)):.0%} + "
+        f"策略 +{strategy_bonus:.1f} - 风险 {penalty:.0f}"
+    )
+    risks: list[str] = []
+    if one_word:
+        risks.append("一字板/开盘涨停，次日大概率买不到")
+    if headroom is not None and 0 < headroom < 10:
+        risks.append(f"异动剩余空间 {headroom:.0f}pp，只减不加")
+    if ret5 > 0.40:
+        risks.append(f"近5日涨幅 {ret5 * 100:.1f}%，属于先于启动品种，不追")
+    if amp > 0.09:
+        risks.append(f"近10日平均振幅 {amp * 100:.1f}%，波动偏大")
+    if _flag(row, "is_broken"):
+        risks.append("T 日炸板，次日需确认承接")
+    if tier == "观察":
+        risks.append("题材处于观察期，尚未确认主线")
+
+    buy_condition = {
+        "limit_seal": f"T+1 触及涨停价打板；一字板放弃（参考 {trigger_low:.2f}~{trigger_high:.2f}）",
+        "auction": f"9:25 竞价达标后买入；触发区间 {trigger_low:.2f}~{trigger_high:.2f}",
+        "open": f"T+1 开盘在 {trigger_low:.2f}~{trigger_high:.2f} 低吸",
+        "none": "不可买：仅展示",
+    }.get(entry, "")
+
+    return {
+        "code": code,
+        "name": name,
+        "strategy": "mainline_strength",
+        "score": round(score, 2),
+        "grade": grade,
+        "theme": theme,
+        "theme_tier": tier,
+        "role": role,
+        "identities": labels,
+        "identity_labels": labels,
+        "primary_identity": role,
+        "setup": setup,
+        "entry_mode": entry,
+        "trigger_low": trigger_low,
+        "trigger_high": trigger_high,
+        "ref_price": close,
+        "stop_price": round(stop_price, 2),
+        "target_price": round(target_price, 2),
+        "max_hold": max_hold,
+        "position_hint": round(position_hint if entry != "none" else 0.0, 4),
+        "normal_hint": round(normal_hint if entry != "none" else 0.0, 4),
+        "weak_hint": round(weak_hint if entry != "none" else 0.0, 4),
+        "reasons": reasons,
+        "risks": risks,
+        "score_breakdown": {
+            "theme": round(theme_score, 1), "role": round(role_score, 1),
+            "board": round(board_score, 1), "seal": round(seal_score, 1),
+            "money": round(money_score, 1), "momentum": round(momentum_score, 1),
+            "strategy_bonus": round(strategy_bonus, 1), "penalty": round(penalty, 1),
+            "weights": weights, "total": round(score, 2),
+        },
+        "boards": boards,
+        "is_zt": is_zt,
+        "is_broken": _flag(row, "is_broken"),
+        "is_one_word": one_word,
+        "executable": entry != "none",
+        "buy_condition": buy_condition,
+        "anchor_relation": _text(row.get("anchor_relation")) or "none",
+        "meta": {
+            "boards": boards,
+            "executable": entry != "none",
+            "theme_tier": tier,
+            "support": round(support, 1),
+            "quadrant": quadrant,
+            "lifecycle_state": lifecycle,
+            "role": role,
+            "theme_id": _text((role_row or {}).get("theme_id")),
+            "identities": labels,
+            "theme_confidence": _text(
+                (ctx._theme_hit(ctx.mainline, theme) if ctx.mainline is not None else {}).get("confidence")
+            ),
+        },
+        "amount": amount,
+    }
+
+
+def _legacy_view(
+    ctx: StrategyContext, date: str, stage: str, index_ret: float, threshold: float,
+    weak_market: bool, position_cap: float, single_cap: float, limit_top: int,
+    strategy_cands: list, include_gem_star: bool = False,
+) -> dict[str, Any]:
+    """旧库没有主线层级时退化为策略候选，保持与旧版计划一致。"""
+    candidates: list[dict[str, Any]] = []
+    for cand in strategy_cands:
+        row = ctx.row(cand.code)
+        if row is None:
+            row = {}
+        is_st = _flag(row, "is_st")
+        limit = limit_percent(str(cand.code), is_st)
+        trigger_low, trigger_high = trigger_range(cand.ref_price, str(cand.setup or ""), limit, is_st)
+        mode = str(cand.entry_mode or "") or pick_entry_mode(cand.grade, cand.score, True)
+        item = cand.to_dict()
+        item.update({
+            "entry_mode": mode,
+            "trigger_low": trigger_low,
+            "trigger_high": trigger_high,
+            "theme_tier": "",
+            "score_breakdown": {},
+            "position_cap": position_cap,
+            "single_cap": single_cap,
+            "weak_market": weak_market,
+            "executable": mode != "none",
+            "is_one_word": _flag(row, "is_one_word"),
+            "boards": int(_num(row, "boards")),
+            "amount": _num(row, "amount"),
+            "ref_price": cand.ref_price,
+            "meta": {
+                **(cand.meta or {}),
+                "boards": int(_num(row, "boards")),
+                "executable": mode != "none",
+            },
+        })
+        candidates.append(item)
+    candidates.sort(key=lambda item: (int(item.get("priority") or 99), -float(item.get("score") or 0)))
+    buyable = [item for item in candidates if item.get("entry_mode") != "none"]
+    top = buyable[:limit_top]
+    for index, item in enumerate(top, start=1):
+        item["priority"] = index
+    return {
+        "date": str(date)[:10],
+        "stage": stage,
+        "index_ret": round(index_ret, 4),
+        "resonance_threshold": threshold,
+        "weak_market": weak_market,
+        "position_cap": position_cap,
+        "single_cap": single_cap,
+        "top_n": limit_top,
+        "include_gem_star": include_gem_star,
+        "candidates": candidates,
+        "summary": {"count": len(candidates), "buyable": len(top), "unbuyable": len(candidates) - len(top),
+                    "weak_market": weak_market, "position_cap": position_cap, "top_n": limit_top},
+        "block_reason": "" if candidates else "旧库没有主线层级且策略候选为空",
+    }
+
+
+def select_daily_top(
+    db, cfg: dict[str, Any], date: str, top_n: int | None = None, weak: bool | None = None,
+    ctx: StrategyContext | None = None, include_gem_star: bool | None = None,
+) -> dict[str, Any]:
+    """返回某交易日收盘后的主线强度 Top N 与弱市仓位约束。"""
+    settings = _settings(cfg)
+    include_gem = bool(settings.get("include_gem_star", False)) if include_gem_star is None else bool(include_gem_star)
+    ctx = ctx or StrategyContext.load(db, cfg, date, lookback=45)
+    stage = str(ctx.stage or "混沌")
+    index_ret = float(resonance_index_ret(ctx))
+    resonance = (cfg.get("strategies", {}) or {}).get("resonance", {}) or {}
+    threshold = float(resonance.get("index_ret_min", 0.8))
+    stage_threshold = (resonance.get("stage_index_ret_min") or {}).get(stage)
+    if stage_threshold is not None:
+        threshold = float(stage_threshold)
+    weak_market = bool(
+        stage in FORBIDDEN_TIERS or index_ret < threshold
+        if weak is None else weak
+    )
+    allowed_tiers = tuple(settings.get("allowed_tiers") or ("主线", "确认", "启动"))
+    tier_map, heat_map, score_map, allowed = _theme_maps(ctx, allowed_tiers)
+    risk_cfg = cfg.get("risk", {}) or {}
+    stage_caps = risk_cfg.get("stage_position_cap", {}) or {}
+    if weak_market:
+        position_cap = float(settings.get("weak_position_cap", 0.10))
+        single_cap = float(settings.get("weak_single_cap", 0.05))
+        limit_top = int(settings.get("weak_top_n", 3))
+    else:
+        position_cap = float(stage_caps.get(stage, settings.get("position_cap", 0.20)))
+        single_cap = float(risk_cfg.get("max_single_position", 0.30))
+        limit_top = int(settings.get("top_n", 10))
+    if top_n is not None:
+        limit_top = int(top_n)
+
+    identity_map, role_map, life_map = _key_maps(ctx)
+    try:
+        strategy_cands = collect(ctx, cfg)
+    except Exception:  # noqa: BLE001 - 策略异常不影响主线选强
+        strategy_cands = []
+    strategy_by_code: dict[str, Any] = {}
+    for cand in strategy_cands:
+        prev = strategy_by_code.get(cand.code)
+        if prev is None or float(cand.score) > float(prev.score):
+            strategy_by_code[cand.code] = cand
+
+    if not allowed:
+        # 旧库/测试没有主线层级：退化为策略候选，避免计划与回测直接空仓
+        if not include_gem:
+            strategy_cands = [cand for cand in strategy_cands if not _is_gem_star(cand.code)]
+        return _legacy_view(
+            ctx, date, stage, index_ret, threshold, weak_market,
+            position_cap, single_cap, limit_top, strategy_cands, include_gem,
+        )
+
+    features = ctx.features
+    if features is None or features.empty:
+        return {
+            "date": str(date)[:10], "stage": stage, "index_ret": round(index_ret, 4),
+            "resonance_threshold": threshold, "weak_market": weak_market,
+            "position_cap": position_cap, "single_cap": single_cap, "top_n": limit_top,
+            "include_gem_star": include_gem,
+            "candidates": [], "summary": {"count": 0, "buyable": 0, "unbuyable": 0},
+            "block_reason": "今日没有个股特征数据",
+        }
+    frame = features.copy()
+    theme_series = frame["theme"] if "theme" in frame.columns else pd.Series("", index=frame.index)
+    frame["_theme"] = theme_series.fillna("").astype(str)
+    if "theme_primary" in frame.columns:
+        frame["_theme"] = frame["_theme"].where(
+            frame["_theme"] != "", frame["theme_primary"].fillna("").astype(str)
+        )
+    frame = frame[frame["_theme"].isin(allowed)]
+    if not include_gem:
+        frame = frame[~frame["code"].astype(str).str.startswith(GEM_STAR_PREFIXES)]
+    if frame.empty:
+        return {
+            "date": str(date)[:10], "stage": stage, "index_ret": round(index_ret, 4),
+            "resonance_threshold": threshold, "weak_market": weak_market,
+            "position_cap": position_cap, "single_cap": single_cap, "top_n": limit_top,
+            "include_gem_star": include_gem,
+            "candidates": [], "summary": {"count": 0, "buyable": 0, "unbuyable": 0},
+            "block_reason": "今日无主线/确认/启动题材",
+        }
+
+    scored: list[dict[str, Any]] = []
+    for row in frame.to_dict("records"):
+        theme = _text(row.get("_theme"))
+        tier = tier_map.get(theme, "")
+        heat = float(score_map.get(theme) or heat_map.get(theme) or 0.0)
+        cand = _score_one(
+            ctx, row, theme, tier, heat,
+            strategy_by_code.get(normalize_code(_text(row.get("code")))),
+            identity_map.get((normalize_code(_text(row.get("code"))), theme), {}),
+            role_map.get((normalize_code(_text(row.get("code"))), theme), {}),
+            life_map.get((normalize_code(_text(row.get("code"))), theme), {}),
+            settings,
+        )
+        if cand is not None:
+            scored.append(cand)
+
+    scored.sort(key=lambda item: (-float(item["score"]), -int(item.get("boards") or 0), -float(item.get("amount") or 0), item["code"]))
+    buyable = [item for item in scored if item.get("entry_mode") != "none"]
+    top = buyable[:limit_top]
+    unbuyable = [item for item in scored if item.get("entry_mode") == "none"][:3]
+    for index, item in enumerate(top, start=1):
+        item["priority"] = index
+        item["position_hint"] = item["weak_hint"] if weak_market else item["normal_hint"]
+        item["position_cap"] = position_cap
+        item["single_cap"] = single_cap
+        item["weak_market"] = weak_market
+        if weak_market:
+            item["reasons"].append("弱市降仓试错：总仓≤10%、单票≤5%")
+            item["risks"].append("弱市试错，次日不达预期即离场")
+    for index, item in enumerate(unbuyable, start=len(top) + 1):
+        item["priority"] = index
+        item["position_hint"] = 0.0
+        item["position_cap"] = position_cap
+        item["single_cap"] = single_cap
+        item["weak_market"] = weak_market
+    candidates = top + unbuyable
+    block_reason = ""
+    if not candidates:
+        block_reason = "主线题材内无可执行个股（监管/题材终结/ST/跌停或评分不足）"
+    return {
+        "date": str(date)[:10],
+        "stage": stage,
+        "index_ret": round(index_ret, 4),
+        "resonance_threshold": threshold,
+        "weak_market": weak_market,
+        "position_cap": position_cap,
+        "single_cap": single_cap,
+        "top_n": limit_top,
+        "include_gem_star": include_gem,
+        "candidates": candidates,
+        "summary": {
+            "count": len(candidates), "buyable": len(top), "unbuyable": len(unbuyable),
+            "weak_market": weak_market, "position_cap": position_cap, "top_n": limit_top,
+        },
+        "block_reason": block_reason,
+    }

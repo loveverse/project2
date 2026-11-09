@@ -99,15 +99,15 @@ def test_st_board_threshold():
 
 
 def test_same_dir_count_triggers_severe():
-    # 5 个连续 7% 偏离，10 日窗口内有 3 个 3 日累计 21 的窗口；
-    # 末日 dev3 回到 0、dev10 仅 35，但窗口次数达到 3 → 严重异常
-    pcts = [0.0] * 5 + [7.0] * 5 + [0.0] * 5
+    # 6 个连续 7% 偏离，10 日窗口内有 4 个区间累计 21 的窗口；
+    # 末日 dev3 回到 0、dev10 仅 42，但窗口次数达到主板 4 次 → 严重异常
+    pcts = [0.0] * 5 + [7.0] * 6 + [0.0] * 4
     bars, index = _frames(pcts)
     out = compute_anomaly(bars, index, load_rules(), "600000", "甲")
     last = out.iloc[-1]
     assert abs(last["dev3"]) < 1e-9
-    assert abs(last["dev10"] - 35.0) < 1e-9
-    assert int(last["same_dir_count_10d"]) == 3
+    assert abs(last["dev10"] - 42.0) < 1e-9
+    assert int(last["same_dir_count_10d"]) == 4
     assert last["state"] == "严重异常"
 
 

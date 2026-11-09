@@ -1,6 +1,7 @@
 export type AdjustMode = 'none' | 'qfq' | 'hfq'
 export type ChartMode = 'daily' | 'timeshare' | 'm5' | 'm15' | 'm30' | 'm60'
 export type TradeSide = 'buy' | 'sell'
+export type WorkspaceTab = 'terminal' | 'cockpit' | 'backtest' | 'learn' | 'knowledge'
 
 export interface ChanFractal {
   type: 'top' | 'bottom'
@@ -121,6 +122,22 @@ export interface ThemeGroupStock {
   is_cross?: boolean
   is_anomaly_ok?: boolean
   leader_state?: string
+  reg_state?: string
+  is_black_room?: boolean
+  black_room_until?: string
+  trade_forbidden?: boolean
+  cycle_peak_boards?: number
+  cycle_zt_count?: number
+  cycle_dt_count?: number
+  cycle_dt_pre_reg?: number
+  is_arbitrage?: boolean
+  appear_date?: string
+  appear_phase?: string
+  is_supplement?: boolean
+  is_launch_leader?: boolean
+  anchor_health?: string
+  next_zt_severe?: boolean
+  next_zt_reason?: string
 }
 
 export interface ThemeGroup {
@@ -137,5 +154,11 @@ export interface ThemeGroup {
   ended?: boolean
   end_date?: string
   end_reason?: string
+  leader_mode?: string
+  cycle_leader_code?: string
+  cycle_leader_name?: string
+  cycle_leader_peak_boards?: number
+  leader_reg_state?: string
+  anchor_health?: string
   stocks: ThemeGroupStock[]
 }

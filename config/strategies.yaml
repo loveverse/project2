@@ -16,6 +16,18 @@ strategies:
                        require_mainline: true, require_front: true, min_front_boards: 3,
                        latest_seal: "10:00", min_amount: 100000000, min_amount_20d: 50000000,
                        max_boards: 0}
+  # 主线强度 Top N：计划与回测共用的唯一选股源；策略候选只做加分
+  daily_selection:
+    enabled: true
+    allowed_tiers: ["主线", "确认", "启动", "观察"]
+    include_gem_star: false     # 是否纳入创业板/科创板；默认只做主板
+    top_n: 10
+    weak_top_n: 3
+    min_score: 45
+    allow_weak_trade: true
+    weak_position_cap: 0.10
+    weak_single_cap: 0.05
+    score_weights: {theme: 0.25, role: 0.25, board: 0.15, seal: 0.15, money: 0.10, momentum: 0.10}
   # T 日收盘后共振闸门（短线复盘：指数共振 + 题材抱团，次日证伪小止损）
   resonance:
     enabled: true

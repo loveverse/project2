@@ -15,6 +15,18 @@ export interface IntradayDeps {
   getRows: () => any[]
 }
 
+function limitPercentOf(stock: any): number {
+  if (!stock) return 0
+  if (stock.is_st) return 0.05
+  const board = String(stock.board || '')
+  if (board === 'cy' || board === 'kc') return 0.20
+  if (board === 'bj') return 0.30
+  const code = String(stock.code || '')
+  if (/^(300|301|688|689)/.test(code)) return 0.20
+  if (/^(8|4|92)/.test(code)) return 0.30
+  return 0.10
+}
+
 export function useIntraday(deps: IntradayDeps) {
   const { profile, selected, chartMode } = deps
   const intradayBars = ref<any[]>([])
@@ -108,7 +120,8 @@ export function useIntraday(deps: IntradayDeps) {
   }
 
   const intradayBarOption = computed(() => buildIntradayBarOption(intradayBars.value))
-  const timeshareOption = computed(() => timeshareChartOption(timeshareData.value))
+  const limitPct = computed(() => limitPercentOf(profile.value || selected.value))
+  const timeshareOption = computed(() => timeshareChartOption(timeshareData.value, limitPct.value))
   const timeshareHasBars = computed(() => (timeshareData.value?.bars || []).length > 0)
   const timeshareHasAuction = computed(() =>
     Boolean((timeshareData.value?.auction?.open?.points || []).length) ||
@@ -157,7 +170,7 @@ export function useIntraday(deps: IntradayDeps) {
     if (close && !close.available && close.reason) list.push(`尾盘撮合：${close.reason}`)
     return list
   })
-  const dialogOption = computed(() => timeshareChartOption(intradayDialog.value.data))
+  const dialogOption = computed(() => timeshareChartOption(intradayDialog.value.data, limitPct.value))
 
   async function loadIntradayDialog() {
     const { code, date } = intradayDialog.value
@@ -195,10 +208,19 @@ export function useIntraday(deps: IntradayDeps) {
   }
 
   function onChartClick(params: any) {
-    if (params?.seriesType !== 'candlestick' || chartMode.value !== 'daily') return
-    const row = deps.getRows()[params.dataIndex]
-    const day = String(row?.date || '')
-    if (!day) return
+    if (chartMode.value !== 'daily') return
+    const rows = deps.getRows()
+    let day = ''
+    if (params?.componentType === 'markPoint') {
+      // 研判标记（pin）的 dataIndex 是标记自身索引，需从坐标取真实日期
+      const coord = params?.data?.coord
+      if (Array.isArray(coord) && coord.length) day = String(coord[0] ?? '')
+    } else if (params?.seriesType === 'candlestick') {
+      const row = rows[Number(params?.dataIndex)]
+      day = String(row?.date || params?.name || '')
+    }
+    day = day.slice(0, 10)
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return
     void openIntradayDialog(day)
   }
 

@@ -20,6 +20,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from qd.features.regulation import HEALTH_NEGATIVE
 from qd.features.theme_roles import (
     _date_text,
     _empty,
@@ -52,7 +53,10 @@ _FEATURE_COLS = [
     "date", "code", "name", "open", "high", "low", "close", "preclose", "pct_chg", "amount", "boards",
     "is_zt", "is_dt", "is_broken",
 ]
-_STRENGTH_COLS = ["date", "theme_id", "theme_name", "zt_count", "zt_1", "max_board", "leader_code"]
+_STRENGTH_COLS = [
+    "date", "theme_id", "theme_name", "zt_count", "zt_1", "max_board", "leader_code",
+    "anchor_health",
+]
 _REASON_COLS = ["date", "code", "seal_amount", "float_market_cap", "open_count"]
 _ROLE_COLS = ["date", "theme_id", "code", "name", "role", "metrics_json"]
 _DRAGON_COLS = ["date", "theme_id", "theme_name", "dragon_type", "code", "name"]
@@ -98,7 +102,7 @@ def _normalize_strength(strength: pd.DataFrame | None) -> pd.DataFrame:
     df = strength.copy()
     for col, default in (
         ("theme_name", ""), ("zt_count", 0.0), ("zt_1", 0.0), ("max_board", 0.0),
-        ("leader_code", ""),
+        ("leader_code", ""), ("anchor_health", ""),
     ):
         if col not in df.columns:
             df[col] = default
@@ -106,6 +110,7 @@ def _normalize_strength(strength: pd.DataFrame | None) -> pd.DataFrame:
     df["theme_id"] = df["theme_id"].map(_text)
     df["theme_name"] = df["theme_name"].map(_text)
     df["leader_code"] = df["leader_code"].map(_norm_code)
+    df["anchor_health"] = df["anchor_health"].map(_text)
     for col in ("zt_count", "zt_1", "max_board"):
         df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
     df = df[df["date"].ne("") & df["theme_id"].ne("")]
@@ -212,8 +217,13 @@ def detect_theme_ends(
     dragons: pd.DataFrame | None,
     calendar,
     prior_ends: pd.DataFrame | None = None,
+    anchor_health: dict[str, str] | None = None,
 ) -> pd.DataFrame:
-    """逐题材逐日判定终结；三项严格同时成立才输出一行。"""
+    """逐题材逐日判定终结；三项严格同时成立才输出一行。
+
+    ``anchor_health`` 可选映射（theme_id/theme_name → 健康/监管观察/强负反馈）：
+    健康或监管观察时即使三项满足也记为“分歧延续”，不写终结；缺失时保持旧行为。
+    """
     feat = _normalize_features(features)
     strength_df = _normalize_strength(strength)
     role_df = _normalize_roles(roles)
@@ -223,6 +233,9 @@ def detect_theme_ends(
     reason_df = _normalize_reasons(reasons)
     dragon_df = _normalize_dragons(dragons)
     prior_df = _normalize_prior(prior_ends)
+    health_map = {
+        str(key): _text(value) for key, value in (anchor_health or {}).items() if _text(value)
+    }
 
     dates = _calendar_list(calendar, [feat, strength_df, role_df, dragon_df])
     if not dates:
@@ -236,6 +249,13 @@ def detect_theme_ends(
     strength_by_key = {
         (row["date"], row["theme_id"]): row for row in strength_df.to_dict("records")
     }
+
+    def _health_for(theme_id: str, theme_name: str, date: str) -> str:
+        """锚定健康度：显式映射优先，其次取当日强度表；都缺失返回空串（旧行为）。"""
+        explicit = health_map.get(theme_id) or health_map.get(theme_name)
+        if explicit:
+            return explicit
+        return _text(strength_by_key.get((date, theme_id), {}).get("anchor_health"))
     role_by_date_theme: dict[tuple[str, str], list[dict]] = {}
     theme_dates: dict[str, set[str]] = {}
     for row in role_df.to_dict("records"):
@@ -411,6 +431,17 @@ def detect_theme_ends(
 
             if not end_date:
                 continue
+            theme_name = _text(end_strength.get("theme_name")) or _text(
+                strength_by_key.get((end_date, theme_id), {}).get("theme_name")
+            ) or theme_id
+            health = _health_for(theme_id, theme_name, end_date)
+            # 监管锚定健康度闸门：健康/监管观察视为分歧延续，不放行终结
+            if health and health != HEALTH_NEGATIVE:
+                log.info(
+                    "%s ~ %s 三项满足但 anchor_health=%s，记为分歧延续（不终结）",
+                    theme_id, end_date, health,
+                )
+                continue
             confirm_pos = position.get(end_date, day_pos)
             if theme_id in last_end_pos and 0 <= confirm_pos - last_end_pos[theme_id] <= EXIT_DAYS:
                 continue
@@ -423,9 +454,6 @@ def detect_theme_ends(
             else:
                 end_reason = END_REASON_NO_REPAIR
             exit_only_until = dates[min(confirm_pos + EXIT_DAYS, len(dates) - 1)]
-            theme_name = _text(end_strength.get("theme_name")) or _text(
-                strength_by_key.get((date, theme_id), {}).get("theme_name")
-            ) or theme_id
             evidence = {
                 "leader_code": leader_code,
                 "dt_dates": dt_dates,
@@ -434,6 +462,7 @@ def detect_theme_ends(
                 "amount_shrink": bool(shrink_used),
                 "zt_count": int(end_zt),
                 "zt_1": int(end_zt1),
+                "anchor_health": health,
             }
             rows.append(
                 {
@@ -514,10 +543,18 @@ def rebuild_theme_end(
     )
     strength = _query(
         db,
-        "SELECT date, theme_id, theme_name, zt_count, zt_1, max_board, leader_code "
-        "FROM theme_strength_daily WHERE date BETWEEN ? AND ?",
+        "SELECT date, theme_id, theme_name, zt_count, zt_1, max_board, leader_code, "
+        "anchor_health FROM theme_strength_daily WHERE date BETWEEN ? AND ?",
         (load_start, end_iso),
     )
+    if strength.empty:
+        # 旧库缺 anchor_health 列时退回基础字段；缺失健康度保持旧行为
+        strength = _query(
+            db,
+            "SELECT date, theme_id, theme_name, zt_count, zt_1, max_board, leader_code "
+            "FROM theme_strength_daily WHERE date BETWEEN ? AND ?",
+            (load_start, end_iso),
+        )
     reasons = _query(
         db,
         "SELECT date, code, seal_amount, float_market_cap, open_count "
@@ -554,7 +591,20 @@ def rebuild_theme_end(
         return {"rows": 0, "dates": 0}
 
     calendar_list = [] if calendar.empty else [str(value)[:10] for value in calendar["date"].tolist()]
-    out = detect_theme_ends(features, strength, reasons, roles, dragons, calendar_list, prior)
+    health_map: dict[str, str] = {}
+    if not strength.empty and "anchor_health" in strength.columns:
+        ordered = strength.sort_values("date", kind="stable")
+        for _, row in ordered.iterrows():
+            health = _text(row.get("anchor_health"))
+            if not health:
+                continue
+            for key in (row.get("theme_id"), row.get("theme_name")):
+                name = _text(key)
+                if name:
+                    health_map[name] = health
+    out = detect_theme_ends(
+        features, strength, reasons, roles, dragons, calendar_list, prior, health_map
+    )
     out = _crop(out, start_iso, end_iso)
     if out.empty:
         log.info("%s ~ %s 题材终结重建：无终结事件", start_iso, end_iso)

@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { RouterLink } from 'vue-router'
 import { money, num, pct, pctNum, trendClass } from '../../../format'
-import { ADJUST_OPTIONS, CHART_MODE_OPTIONS } from '../constants'
+import { ADJUST_OPTIONS, CHART_MODE_OPTIONS, WORKSPACE_TABS } from '../constants'
 import { boardLabel } from '../chart/utils'
-import type { AdjustMode, ChartMode } from '../types'
+import type { AdjustMode, ChartMode, WorkspaceTab } from '../types'
 import StockSearch from './StockSearch.vue'
 
 withDefaults(
   defineProps<{
+    workspaceTab?: WorkspaceTab
     themeGroupsOpen?: boolean
     positionOpen?: boolean
     picksOpen?: boolean
@@ -33,6 +33,7 @@ withDefaults(
     barsLoading?: boolean
   }>(),
   {
+    workspaceTab: 'terminal',
     themeGroupsOpen: false,
     positionOpen: false,
     picksOpen: false,
@@ -59,6 +60,7 @@ withDefaults(
 )
 
 const emit = defineEmits<{
+  (e: 'select-workspace-tab', tab: WorkspaceTab): void
   (e: 'toggle-groups'): void
   (e: 'update:chartMode', mode: ChartMode): void
   (e: 'update:adjust', mode: AdjustMode): void
@@ -93,21 +95,29 @@ defineExpose({ closeSearch })
 
 <template>
   <div class="terminal-bar">
-    <div class="terminal-quicknav">
-      <RouterLink to="/cockpit" class="btn btn-sm terminal-back">驾驶舱</RouterLink>
-      <RouterLink to="/backtest" class="btn btn-sm">回测</RouterLink>
-      <RouterLink to="/learn" class="btn btn-sm">学习</RouterLink>
+    <div class="workspace-tabs">
+      <button
+        v-for="tab in WORKSPACE_TABS"
+        :key="tab.key"
+        class="workspace-tab"
+        :class="{ active: workspaceTab === tab.key }"
+        @click="emit('select-workspace-tab', tab.key)"
+      >
+        {{ tab.label }}
+      </button>
     </div>
-    <button
-      class="btn btn-sm terminal-groups-toggle"
-      :class="{ active: themeGroupsOpen }"
-      :title="themeGroupsOpen ? '收起主线分组' : '展开主线分组'"
-      @click="emit('toggle-groups')"
-    >
-      主线分组
-    </button>
 
-    <StockSearch
+    <template v-if="workspaceTab === 'terminal'">
+      <button
+        class="btn btn-sm terminal-groups-toggle"
+        :class="{ active: themeGroupsOpen }"
+        :title="themeGroupsOpen ? '收起主线分组' : '展开主线分组'"
+        @click="emit('toggle-groups')"
+      >
+        主线分组
+      </button>
+
+      <StockSearch
       ref="searchRef"
       :query="query"
       :include-delisted="includeDelisted"
@@ -199,7 +209,8 @@ defineExpose({ closeSearch })
         叠加
       </button>
       <button class="btn btn-sm" @click="emit('open-status')">数据状态</button>
-    </div>
+      </div>
+    </template>
   </div>
 </template>
 
@@ -215,7 +226,20 @@ defineExpose({ closeSearch })
   .btn-sm { padding: 5px 9px; }
   .tabs { flex-wrap: nowrap; }
 }
-.terminal-back { flex: none; white-space: nowrap; }
+.workspace-tabs { flex: none; display: flex; align-items: center; gap: 4px; }
+.workspace-tab {
+  flex: none; padding: 5px 11px; font-size: 11px; line-height: 1.2;
+  font-family: inherit; border-radius: 8px; cursor: pointer;
+  border: 1px solid var(--border); background: rgba(15, 23, 42, 0.6);
+  color: var(--muted); transition: all 0.15s ease;
+}
+.workspace-tab:hover { color: var(--text); border-color: rgba(56, 189, 248, 0.4); }
+.workspace-tab:focus { outline: none; }
+.workspace-tab:focus-visible { outline: 2px solid rgba(56, 189, 248, 0.45); outline-offset: 1px; }
+.workspace-tab.active {
+  color: #e0f2fe; border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.14);
+}
 
 .terminal-quote {
   display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; min-width: 0;
@@ -243,9 +267,6 @@ defineExpose({ closeSearch })
   }
 }
 
-.terminal-quicknav {
-  flex: none; display: flex; align-items: center; gap: 6px;
-}
 .terminal-groups-toggle.active,
 .terminal-compare-toggle.active,
 .terminal-actions .btn.active,

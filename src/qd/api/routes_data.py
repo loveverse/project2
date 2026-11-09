@@ -28,6 +28,7 @@ COUNT_TABLES = [
     "positions", "portfolio_daily", "backtest_runs", "backtest_trades", "regime_daily",
     "model_params", "calibration_log", "shadow_runs", "risk_events",
     "intraday_snapshots", "intraday_quotes", "intraday_market", "intraday_theme",
+    "stock_minute_bars", "stock_auction_bars",
 ]
 
 
@@ -569,8 +570,29 @@ def sync(payload: DataSyncRequest) -> dict:
         from qd.predict.planner import make_plan
 
         target = str(payload.date or "")[:10] or None
-        plan = make_plan(db, cfg, target, write=True)
-        result.update({"date": plan["date"], "stage": plan["stage"], "summary": plan["summary"]})
+        plan = make_plan(db, cfg, target, write=True, include_gem_star=payload.include_gem_star)
+        result.update({
+            "date": plan["date"], "stage": plan["stage"], "summary": plan["summary"],
+            "include_gem_star": bool(plan.get("include_gem_star")),
+        })
+    elif scope == "minute_archive":
+        from qd.sync.minute_archive import archive_minute_day
+
+        target = str(payload.date or "")[:10] or None
+        job_id = f"data_minute_archive_{uuid.uuid4().hex[:8]}"
+        progress_key = f"job_sync:{job_id}"
+        callback = _job_progress_callback(db, job_id, progress_key)
+        interval = (cfg.get("schedule", {}) or {}).get("minute_archive_interval", 0.2)
+
+        def _run() -> dict:
+            return {
+                "scope": "minute_archive",
+                "result": archive_minute_day(
+                    db, cfg, target, limit=payload.limit, interval=interval, progress=callback,
+                ),
+            }
+
+        return _start_data_job(db, "minute_archive", _run, job_id)
     else:
         raise HTTPException(status_code=400, detail=f"未知同步范围: {scope}")
     if not notes:

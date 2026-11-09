@@ -1,5 +1,6 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Ref } from 'vue'
+import { ElMessageBox } from 'element-plus'
 import { api } from '../../../api'
 import { num } from '../../../format'
 import { todayIso } from '../chart/utils'
@@ -164,7 +165,7 @@ export function useTrading(deps: TradingDeps) {
     return Math.floor(cash / price / 100) * 100
   })
 
-  function openTrade(code: string, name: string, side: TradeSide, price?: number) {
+  function openTrade(code: string, name: string, side: TradeSide, price?: number, shares = 0) {
     if (!code) return
     const pos = positionOf(code)
     const profileMatches = String(profile.value?.code || '') === String(code)
@@ -174,13 +175,14 @@ export function useTrading(deps: TradingDeps) {
       else if (profileMatches && Number(profile.value?.last_close) > 0) value = Number(profile.value?.last_close)
       else value = Number(pos?.last_price) || 0
     }
+    const plannedShares = Math.max(0, Math.floor(Number(shares) || 0))
     tradeDialog.value = {
       open: true,
       code: String(code),
       name: String(name || pos?.name || ''),
       side,
       price: value > 0 ? Number(value.toFixed(2)) : 0,
-      shares: '',
+      shares: plannedShares > 0 ? String(plannedShares) : '',
       busy: false,
       error: ''
     }
@@ -252,7 +254,15 @@ export function useTrading(deps: TradingDeps) {
 
   async function deleteTradeRow(row: any) {
     if (!row?.trade_id) return
-    if (!window.confirm('撤销这笔成交？')) return
+    try {
+      await ElMessageBox.confirm('撤销这笔成交？', '提示', {
+        type: 'warning',
+        confirmButtonText: '撤销',
+        cancelButtonText: '取消'
+      })
+    } catch {
+      return
+    }
     positionError.value = ''
     try {
       const result = await api.del(`/api/trading/trades/${encodeURIComponent(String(row.trade_id))}`)

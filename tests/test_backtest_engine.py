@@ -10,6 +10,7 @@ from qd.backtest.book import Book, Position
 from qd.backtest.broker import can_buy, limit_prices_of
 from qd.backtest.data import MarketData
 from qd.config import load_config
+from qd.predict import daily_selection
 
 DATES = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-08"]
 
@@ -64,6 +65,7 @@ def _candidate(date_stage: str = "启动") -> dict:
         "anchor_relation": "none", "buy_condition": "", "ref_price": 10.0,
         "stop_price": 9.5, "target_price": 10.8, "max_hold": 5,
         "priority": 1, "reasons": [], "risks": [], "position_hint": 0.2, "meta": {},
+        "entry_mode": "open",
     }
 
 
@@ -79,7 +81,7 @@ def _run(db, monkeypatch, first_only: bool = True, **kw):
 
         return [Candidate(**cand)]
 
-    monkeypatch.setattr(engine, "collect", fake_collect)
+    monkeypatch.setattr(daily_selection, "collect", fake_collect)
     return engine.run_backtest(db, load_config(), start=DATES[0], end=DATES[-1], write=False, **kw)
 
 
@@ -134,6 +136,25 @@ def test_forbidden_stage_blocks_new_positions(tmp_db, monkeypatch):
     result = _run(tmp_db, monkeypatch)
 
     assert result["trades"] == []
+    assert result["equity"]["equity"].iloc[-1] == pytest.approx(100000.0, abs=0.01)
+
+
+def test_regulated_candidate_skipped_on_buy_date(tmp_db, monkeypatch):
+    _seed(tmp_db, closes=[10.0] * 5)
+    tmp_db.upsert(
+        "stock_regulation_daily",
+        pd.DataFrame(
+            [{"date": DATES[1], "code": "600000", "reg_state": "重点监控",
+              "is_black_room": True, "trade_forbidden": True}]
+        ),
+        ["date", "code", "reg_state", "is_black_room", "trade_forbidden"],
+    )
+
+    result = _run(tmp_db, monkeypatch)
+
+    # 买入日处于监管期：候选被跳过，不产生持仓/成交
+    assert result["trades"] == []
+    assert result["metrics"]["regulated_buy_count"] == 0
     assert result["equity"]["equity"].iloc[-1] == pytest.approx(100000.0, abs=0.01)
 
 

@@ -105,6 +105,22 @@ export function gradeClass(grade?: string) {
   return 'badge muted'
 }
 
+export const STRATEGY_LABELS: Record<string, string> = {
+  dragon_capture: '擒龙',
+  second_wave: '龙头二波',
+  anomaly_second_wave: '绕异动二波',
+  first_board_to_second: '首板进二',
+  high_low_switch: '高低切',
+  catch_up: '补涨',
+  mainline_swing: '主线波段',
+  front_row_limit_up: '前排打板',
+  mainline_strength: '主线选强'
+}
+
+export function strategyLabel(name?: string) {
+  return STRATEGY_LABELS[name || ''] || name || '-'
+}
+
 export function actionClass(action?: string) {
   if (action === 'direct_buy') return 'badge danger'
   if (action === 'wait') return 'badge warn'

@@ -22,8 +22,8 @@ const emit = defineEmits<{
   (e: 'open-stock', code?: string): void
 }>()
 
-function onThemeChange(event: Event) {
-  emit('select-core-theme', (event.target as HTMLSelectElement).value)
+function onThemeChange(value: string) {
+  emit('select-core-theme', value)
 }
 
 function persistenceLabel(row: any) {
@@ -40,6 +40,19 @@ function persistenceClass(row: any) {
   if (days >= 5) return 'warn'
   return 'muted'
 }
+
+function anchorClass(value?: string) {
+  if (value === '健康') return 'success'
+  if (value === '监管观察') return 'warn'
+  if (value === '强负反馈') return 'danger'
+  return 'muted'
+}
+
+function leaderLabel(row: any) {
+  if (!row?.cycle_leader_name) return ''
+  const boards = row.cycle_leader_peak_boards ? ` ${row.cycle_leader_peak_boards}板` : ''
+  return `周期龙头 ${row.cycle_leader_name}${boards}`
+}
 </script>
 
 <template>
@@ -53,6 +66,7 @@ function persistenceClass(row: any) {
         <tr>
           <th>题材</th>
           <th>阶段</th>
+          <th>结构与锚定</th>
           <th class="num">持续天数</th>
           <th class="num">主线分</th>
           <th class="num">家数</th>
@@ -67,7 +81,7 @@ function persistenceClass(row: any) {
         <tr
           v-for="m in mainlines"
           :key="m.theme_name"
-          :class="{ active: coreTheme === m.theme_name, 'mainline-ended': m.ended }"
+          :class="{ active: coreTheme === m.theme_name, 'mainline-ended': m.ended, 'mainline-negative': m.anchor_health === '强负反馈' }"
           @click="emit('select-core-theme', m.theme_name)"
         >
           <td class="nowrap strong">
@@ -79,6 +93,14 @@ function persistenceClass(row: any) {
           </td>
           <td>
             <span class="badge" :class="m.tier === '主线' ? 'danger' : 'info'">{{ m.tier || '-' }}</span>
+          </td>
+          <td class="tiny">
+            <span class="badge info" v-if="m.leader_mode">{{ m.leader_mode }}</span>
+            <span class="mainline-leader" v-if="leaderLabel(m)">{{ leaderLabel(m) }}</span>
+            <span class="badge" :class="anchorClass(m.anchor_health)" v-if="m.anchor_health">
+              锚定 {{ m.anchor_health }}
+            </span>
+            <div class="mainline-sell-only" v-if="m.anchor_health === '强负反馈'">只卖不买</div>
           </td>
           <td class="num">
             {{ hasValue(m.persistence) ? `${num(m.persistence)}天` : '-' }}
@@ -102,10 +124,17 @@ function persistenceClass(row: any) {
   <div class="mainline-section-head" style="margin-top:14px">
     <span>核心股强度</span>
     <div class="field">
-      <select class="select core-theme" :value="coreTheme" @change="onThemeChange">
-        <option v-if="!themes.length" value="">暂无主线</option>
-        <option v-for="theme in themes" :key="theme" :value="theme">{{ theme }}</option>
-      </select>
+      <el-select
+        :model-value="coreTheme"
+        size="small"
+        class="core-theme"
+        style="width: 160px"
+        placeholder="暂无主线"
+        @update:model-value="onThemeChange"
+      >
+        <el-option v-if="!themes.length" label="暂无主线" value="" />
+        <el-option v-for="theme in themes" :key="theme" :value="theme" :label="theme" />
+      </el-select>
     </div>
   </div>
   <div class="scroll-x">
@@ -167,7 +196,7 @@ function persistenceClass(row: any) {
   letter-spacing: 0.5px;
 }
 .mainline-table {
-  min-width: 760px;
+  min-width: 900px;
 
   tbody {
     tr { cursor: pointer; }
@@ -178,8 +207,16 @@ function persistenceClass(row: any) {
       opacity: 0.55;
       filter: grayscale(0.7);
     }
+
+    tr.mainline-negative {
+      opacity: 0.62;
+      filter: grayscale(0.55);
+      background: rgba(239, 68, 68, 0.06);
+    }
   }
 }
+.mainline-leader { margin: 0 4px; color: #fed7aa; white-space: nowrap; }
+.mainline-sell-only { margin-top: 2px; color: #fecaca; font-weight: 700; }
 .core-table {
   min-width: 860px;
 

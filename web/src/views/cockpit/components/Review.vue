@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { api, qs } from '../../../api'
 import EChart from '../../../components/EChart.vue'
 import MetricCard from '../../../components/MetricCard.vue'
 import StageBadge from '../../../components/StageBadge.vue'
 import { daysAgoIso, formatMonthDay, money, num, pct, pctNum, stageColor, trendClass } from '../../../format'
 
-const date = ref('')
+const props = withDefaults(defineProps<{ date?: string; refreshToken?: number }>(), {
+  date: '',
+  refreshToken: 0
+})
+
 const code = ref('')
 const loading = ref(false)
 const error = ref('')
@@ -27,7 +31,7 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    cycle.value = await api.get(`/api/market/cycle${qs({ date: date.value })}`)
+    cycle.value = await api.get(`/api/market/cycle${qs({ date: props.date })}`)
     const day = cycle.value.date || ''
     if (!day) {
       history.value = []
@@ -44,7 +48,6 @@ async function load() {
     themes.value = themeData.themes || []
     dataStatus.value = statusData
     forecast.value = forecastData
-    if (!date.value) date.value = day
   } catch (e: any) {
     error.value = e?.message || '加载失败'
   } finally {
@@ -57,7 +60,7 @@ async function loadStock() {
   stockLoading.value = true
   error.value = ''
   try {
-    stock.value = await api.get(`/api/stocks/${code.value}${qs({ date: date.value })}`)
+    stock.value = await api.get(`/api/stocks/${code.value}${qs({ date: cycle.value.date || props.date })}`)
   } catch (e: any) {
     error.value = e?.message || '个股查询失败'
   } finally {
@@ -122,23 +125,23 @@ const countRows = computed(() => {
 })
 
 onMounted(load)
+
+watch(
+  () => props.refreshToken,
+  (value) => {
+    if (value > 0) void load()
+  }
+)
 </script>
 
 <template>
   <div>
     <div class="error-box" v-if="error">{{ error }}</div>
 
-    <div class="page-head">
+    <div class="review-head">
       <div>
-        <h1>复盘与数据质检</h1>
+        <h2>复盘与数据质检</h2>
         <div class="desc">复盘情绪与题材、查个股历史、核对数据缺口；不做事后合理化，只沉淀规则。</div>
-      </div>
-      <div class="toolbar">
-        <div class="field">
-          <label>复盘日期</label>
-          <input class="input" type="date" v-model="date" @change="load" />
-        </div>
-        <button class="btn btn-primary" @click="load" :disabled="loading">{{ loading ? '加载中…' : '刷新' }}</button>
       </div>
     </div>
 
@@ -257,8 +260,8 @@ onMounted(load)
         <div class="panel-head">
           <div class="panel-title">个股复盘查询</div>
           <div class="toolbar">
-            <input class="input" v-model="code" placeholder="输入代码，如 600519" style="width:160px" />
-            <button class="btn btn-sm" @click="loadStock" :disabled="stockLoading">{{ stockLoading ? '查询中…' : '查询' }}</button>
+            <el-input v-model="code" size="small" placeholder="输入代码，如 600519" style="width:160px" />
+            <el-button size="small" :loading="stockLoading" @click="loadStock">{{ stockLoading ? '查询中…' : '查询' }}</el-button>
           </div>
         </div>
         <div class="panel-body">
@@ -309,3 +312,13 @@ onMounted(load)
     </div>
   </div>
 </template>
+
+<style scoped lang="less">
+.review-head {
+  display: flex; align-items: flex-end; justify-content: space-between; gap: 16px;
+  margin: 28px 0 14px; padding-top: 18px; border-top: 1px solid var(--border);
+
+  h2 { margin: 0; font-size: 20px; letter-spacing: 0.5px; }
+  .desc { color: var(--muted); font-size: 12px; margin-top: 4px; }
+}
+</style>

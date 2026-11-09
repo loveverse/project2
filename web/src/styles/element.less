@@ -1,0 +1,350 @@
+// ============================================
+// Element Plus 主题桥接：把组件变量映射到现有深色主题
+// 仅在 html.dark 下生效（应用固定暗色）
+// ============================================
+
+html.dark {
+  // 主色与语义色
+  --el-color-primary: var(--accent);
+  --el-color-primary-light-3: #5ecbfa;
+  --el-color-primary-light-5: #7fd7fb;
+  --el-color-primary-light-7: #a5e3fd;
+  --el-color-primary-light-8: #b9e9fd;
+  --el-color-primary-light-9: rgba(56, 189, 248, 0.16);
+  --el-color-primary-dark-2: #0ea5e9;
+  --el-color-success: var(--success);
+  --el-color-warning: var(--warn);
+  --el-color-danger: var(--danger);
+  --el-color-error: var(--danger);
+  --el-color-info: var(--muted);
+
+  // 背景与填充
+  --el-bg-color: var(--panel);
+  --el-bg-color-page: var(--bg);
+  --el-bg-color-overlay: #0c1526;
+  --el-fill-color: rgba(23, 36, 64, 0.6);
+  --el-fill-color-light: rgba(56, 189, 248, 0.08);
+  --el-fill-color-lighter: rgba(148, 163, 184, 0.06);
+  --el-fill-color-extra-light: rgba(148, 163, 184, 0.04);
+  --el-fill-color-dark: rgba(8, 15, 28, 0.85);
+  --el-fill-color-darker: rgba(8, 15, 28, 0.95);
+  --el-fill-color-blank: rgba(8, 15, 28, 0.85);
+
+  // 文本
+  --el-text-color-primary: var(--text);
+  --el-text-color-regular: #cbd5e1;
+  --el-text-color-secondary: var(--muted);
+  --el-text-color-placeholder: #64748b;
+  --el-text-color-disabled: #64748b;
+
+  // 边框
+  --el-border-color: var(--border);
+  --el-border-color-light: rgba(148, 163, 184, 0.16);
+  --el-border-color-lighter: rgba(148, 163, 184, 0.12);
+  --el-border-color-extra-light: rgba(148, 163, 184, 0.08);
+  --el-border-color-dark: rgba(148, 163, 184, 0.28);
+  --el-border-color-darker: rgba(148, 163, 184, 0.36);
+
+  // 遮罩、阴影、圆角
+  --el-mask-color: rgba(2, 8, 23, 0.68);
+  --el-mask-color-extra-light: rgba(2, 8, 23, 0.4);
+  --el-box-shadow: var(--shadow);
+  --el-box-shadow-light: var(--shadow);
+  --el-box-shadow-lighter: 0 8px 24px rgba(2, 8, 23, 0.35);
+  --el-box-shadow-dark: 0 24px 64px rgba(2, 8, 23, 0.72);
+  --el-border-radius-base: 9px;
+  --el-border-radius-small: 7px;
+  --el-disabled-bg-color: rgba(148, 163, 184, 0.08);
+  --el-disabled-text-color: #64748b;
+  --el-disabled-border-color: rgba(148, 163, 184, 0.12);
+  --el-font-size-base: 13px;
+  --el-font-family: inherit;
+}
+
+// --------------------------------------------
+// 按钮：沿用现有 .btn 的观感
+// --------------------------------------------
+.el-button {
+  --el-button-bg-color: rgba(23, 36, 64, 0.85);
+  --el-button-border-color: var(--border);
+  --el-button-text-color: var(--text);
+  --el-button-hover-bg-color: rgba(56, 189, 248, 0.10);
+  --el-button-hover-border-color: rgba(56, 189, 248, 0.5);
+  --el-button-hover-text-color: var(--text);
+  --el-button-active-bg-color: rgba(56, 189, 248, 0.14);
+  --el-button-active-border-color: rgba(56, 189, 248, 0.6);
+  --el-button-disabled-bg-color: rgba(23, 36, 64, 0.5);
+  --el-button-disabled-border-color: var(--border);
+  --el-button-disabled-text-color: var(--muted);
+  border-radius: 9px;
+  font-family: inherit;
+}
+.el-button--small {
+  border-radius: 7px;
+}
+.el-button--primary {
+  --el-button-bg-color: #0284c7;
+  --el-button-border-color: transparent;
+  --el-button-hover-bg-color: #0ea5e9;
+  --el-button-hover-border-color: transparent;
+  --el-button-active-bg-color: #0369a1;
+  --el-button-active-border-color: transparent;
+  background: linear-gradient(135deg, #0284c7, #7c3aed);
+  border-color: transparent;
+  font-weight: 700;
+}
+.el-button--primary:hover,
+.el-button--primary:focus {
+  background: linear-gradient(135deg, #0284c7, #7c3aed);
+  filter: brightness(1.12);
+}
+.el-button--danger {
+  --el-button-bg-color: rgba(239, 68, 68, 0.10);
+  --el-button-border-color: rgba(239, 68, 68, 0.55);
+  --el-button-text-color: #fecaca;
+  --el-button-hover-bg-color: rgba(239, 68, 68, 0.16);
+  --el-button-hover-border-color: rgba(239, 68, 68, 0.65);
+  --el-button-hover-text-color: #fecaca;
+  --el-button-active-bg-color: rgba(239, 68, 68, 0.22);
+}
+.el-button.is-link,
+.el-button.is-text {
+  --el-button-text-color: var(--accent);
+  --el-button-hover-text-color: #7fd7fb;
+}
+
+// --------------------------------------------
+// 输入框 / 选择器 / 数字框
+// --------------------------------------------
+.el-input__wrapper,
+.el-select__wrapper,
+.el-textarea__inner {
+  background-color: rgba(8, 15, 28, 0.85);
+  box-shadow: 0 0 0 1px var(--border) inset;
+  border-radius: 9px;
+}
+.el-input__wrapper.is-focus,
+.el-select__wrapper.is-focused,
+.el-textarea__inner:focus {
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.6) inset;
+}
+.el-input__inner,
+.el-select__placeholder,
+.el-textarea__inner {
+  color: var(--text);
+}
+.el-textarea__inner {
+  font-family: inherit;
+}
+.el-input-number {
+  --el-input-number-width: 100%;
+}
+.el-input-number .el-input__wrapper {
+  padding-left: 8px;
+  padding-right: 8px;
+}
+.el-input-number__decrease,
+.el-input-number__increase {
+  background: rgba(23, 36, 64, 0.85);
+  color: var(--muted);
+  border-color: var(--border);
+}
+.el-input-number__decrease:hover,
+.el-input-number__increase:hover {
+  color: var(--accent);
+}
+
+// --------------------------------------------
+// 弹层：下拉、日期、提示
+// --------------------------------------------
+.el-popper.is-light {
+  background: #0e1930;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  box-shadow: 0 18px 44px rgba(2, 8, 23, 0.62);
+  color: var(--text);
+}
+.el-popper.is-light .el-popper__arrow::before {
+  background: #0e1930;
+  border-color: rgba(148, 163, 184, 0.28);
+}
+.el-select-dropdown__item {
+  color: var(--text);
+  font-size: 12px;
+}
+.el-select-dropdown__item.is-hovering {
+  background: rgba(56, 189, 248, 0.08);
+}
+.el-select-dropdown__item.is-selected {
+  color: var(--accent);
+  font-weight: 700;
+}
+.el-select__tags-text {
+  color: var(--text);
+}
+.el-select-dropdown__empty {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+// 日期选择面板
+.el-picker-panel {
+  background: #0e1930;
+  color: var(--text);
+}
+.el-picker-panel__icon-btn,
+.el-date-picker__header-label,
+.el-date-table th {
+  color: var(--muted);
+}
+.el-date-table td.available:hover {
+  color: var(--accent);
+}
+.el-date-table td.current:not(.disabled) .el-date-table-cell__text {
+  background: var(--accent);
+  color: #04121f;
+}
+.el-date-table td.today .el-date-table-cell__text {
+  color: var(--accent);
+}
+.el-date-picker__header-label:hover,
+.el-picker-panel__icon-btn:hover {
+  color: var(--accent);
+}
+
+// --------------------------------------------
+// 表单
+// --------------------------------------------
+.el-form-item__label {
+  color: var(--muted);
+  font-size: 11px;
+  letter-spacing: 0.4px;
+  padding-bottom: 2px;
+}
+.el-form-item {
+  margin-bottom: 12px;
+}
+
+// --------------------------------------------
+// 复选框
+// --------------------------------------------
+.el-checkbox {
+  --el-checkbox-text-color: var(--text);
+  --el-checkbox-checked-text-color: var(--text);
+  --el-checkbox-input-border-color-hover: var(--accent);
+  margin-right: 12px;
+  font-weight: 400;
+}
+.el-checkbox__inner {
+  background-color: rgba(8, 15, 28, 0.85);
+  border-color: rgba(148, 163, 184, 0.35);
+}
+.el-checkbox__input.is-checked .el-checkbox__inner {
+  background-color: var(--accent);
+  border-color: var(--accent);
+}
+.el-checkbox__input.is-checked + .el-checkbox__label {
+  color: var(--text);
+}
+
+// --------------------------------------------
+// 弹窗 / 抽屉 / 消息框
+// --------------------------------------------
+.el-overlay {
+  background-color: rgba(2, 8, 23, 0.68);
+}
+.el-dialog {
+  background: #0c1526;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 12px;
+  box-shadow: 0 24px 64px rgba(2, 8, 23, 0.72);
+  padding: 0;
+  overflow: hidden;
+}
+.el-dialog__header {
+  margin-right: 0;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.95);
+}
+.el-dialog__title {
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+}
+.el-dialog__headerbtn {
+  top: 10px;
+  right: 8px;
+  width: 36px;
+  height: 36px;
+}
+.el-dialog__headerbtn .el-dialog__close {
+  color: var(--muted);
+}
+.el-dialog__headerbtn:hover .el-dialog__close {
+  color: var(--accent);
+}
+.el-dialog__body {
+  padding: 14px 16px;
+  color: var(--text);
+}
+.el-dialog__footer {
+  padding: 0 16px 14px;
+}
+.el-drawer {
+  background: #0c1526;
+  border-left: 1px solid var(--border);
+}
+.el-drawer.rtl {
+  box-shadow: -18px 0 48px rgba(2, 8, 23, 0.62);
+}
+.el-drawer__header {
+  margin-bottom: 0;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+  font-weight: 700;
+}
+.el-drawer__close-btn {
+  color: var(--muted);
+}
+.el-drawer__close-btn:hover {
+  color: var(--accent);
+}
+.el-drawer__body {
+  padding: 14px 16px 32px;
+  overflow-y: auto;
+}
+.el-message-box {
+  background: #0c1526;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 12px;
+  box-shadow: 0 24px 64px rgba(2, 8, 23, 0.72);
+}
+.el-message-box__title,
+.el-message-box__content {
+  color: var(--text);
+}
+.el-message {
+  border-color: var(--border);
+  background: rgba(15, 23, 42, 0.96);
+  color: var(--text);
+}
+.el-alert {
+  border-radius: 8px;
+}
+.el-progress-bar__outer {
+  background-color: rgba(148, 163, 184, 0.18);
+}
+.el-progress-bar__inner {
+  background: linear-gradient(90deg, #22d3ee, #f59e0b, #ef4444);
+}
+
+// 下拉/日期在终端全屏内的层级与宽度
+.el-select {
+  --el-select-width: 100%;
+}
+.el-date-editor.el-input,
+.el-date-editor.el-input__wrapper {
+  width: 100%;
+}

@@ -36,6 +36,12 @@ AXIS_COLS = [
 ROLE_WRITE_COLS = [
     "date", "theme_id", "code", "name", "role", "role_rank", "proxy", "metrics_json",
     "cycle_id", "cycle_start_date", "role_event",
+    # 回写时保留 Task 2 周期与出现时间字段，避免 INSERT OR REPLACE 置空
+    "theme_launch_date", "appear_date", "appear_lag", "appear_phase",
+    "leader_divergence_date", "is_launch_leader", "is_supplement",
+    "height_exceeds_incumbent", "cycle_peak_boards", "cycle_zt_count",
+    "cycle_dt_count", "cycle_dt_pre_reg", "cycle_first_zt_date",
+    "cycle_max_drawdown", "is_arbitrage", "incumbent_code", "incumbent_peak_boards",
 ]
 
 # 资金认可分权重（合计 1.0）
@@ -830,7 +836,11 @@ def rebuild_dual_axis(db, start: str, end: str) -> dict[str, Any]:
     roles = _query(
         db,
         "SELECT date, theme_id, code, name, role, role_rank, proxy, metrics_json, "
-        "cycle_id, cycle_start_date, role_event "
+        "cycle_id, cycle_start_date, role_event, theme_launch_date, appear_date, "
+        "appear_lag, appear_phase, leader_divergence_date, is_launch_leader, "
+        "is_supplement, height_exceeds_incumbent, cycle_peak_boards, cycle_zt_count, "
+        "cycle_dt_count, cycle_dt_pre_reg, cycle_first_zt_date, cycle_max_drawdown, "
+        "is_arbitrage, incumbent_code, incumbent_peak_boards "
         "FROM theme_role_daily WHERE date BETWEEN ? AND ?",
         (start_iso, end_iso),
     )

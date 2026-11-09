@@ -165,10 +165,18 @@ onMounted(loadAll)
       <div class="toolbar">
         <div class="field">
           <label>持仓日期</label>
-          <input class="input" type="date" v-model="date" @change="loadAll" />
+          <el-date-picker
+            v-model="date"
+            type="date"
+            value-format="YYYY-MM-DD"
+            format="YYYY-MM-DD"
+            size="small"
+            class="portfolio-date"
+            @change="loadAll"
+          />
         </div>
-        <button class="btn" @click="loadAll" :disabled="busy">刷新</button>
-        <button class="btn" @click="reconcile" :disabled="busy || !positions.available">对账</button>
+        <el-button :disabled="busy" @click="loadAll">刷新</el-button>
+        <el-button :disabled="busy || !positions.available" @click="reconcile">对账</el-button>
       </div>
     </div>
 
@@ -182,26 +190,27 @@ onMounted(loadAll)
           </div>
         </div>
         <div class="panel-body">
-          <textarea class="input" v-model="text"
-            placeholder="示例：&#10;平安银行 000001 1000股 成本 10.50&#10;东方财富 300059 500股 成本 15.20 止损 14.00&#10;可用资金 5000"></textarea>
+          <el-input
+            v-model="text"
+            type="textarea"
+            :rows="6"
+            placeholder="示例：&#10;平安银行 000001 1000股 成本 10.50&#10;东方财富 300059 500股 成本 15.20 止损 14.00&#10;可用资金 5000"
+          />
           <div class="grid grid-3" style="margin-top:10px">
-            <div class="field">
-              <label>可用资金</label>
-              <input class="input" v-model="cash" placeholder="如 5000" />
-            </div>
-            <div class="field">
-              <label>总资产（可选）</label>
-              <input class="input" v-model="totalEquity" placeholder="如 21000" />
-            </div>
-            <div class="field">
-              <label>来源标记</label>
-              <input class="input" v-model="source" />
-            </div>
+            <el-form-item label="可用资金" class="portfolio-field">
+              <el-input v-model="cash" placeholder="如 5000" />
+            </el-form-item>
+            <el-form-item label="总资产（可选）" class="portfolio-field">
+              <el-input v-model="totalEquity" placeholder="如 21000" />
+            </el-form-item>
+            <el-form-item label="来源标记" class="portfolio-field">
+              <el-input v-model="source" />
+            </el-form-item>
           </div>
           <div class="toolbar" style="margin-top:12px">
-            <button class="btn" @click="parsePreview" :disabled="busy || !text">解析预览</button>
-            <button class="btn btn-primary" @click="saveSnapshot(false)" :disabled="busy || !text">保存入库</button>
-            <button class="btn btn-danger" v-if="needsConfirm" @click="saveSnapshot(true)" :disabled="busy">强制确认入库</button>
+            <el-button :disabled="busy || !text" @click="parsePreview">解析预览</el-button>
+            <el-button type="primary" :disabled="busy || !text" @click="saveSnapshot(false)">保存入库</el-button>
+            <el-button v-if="needsConfirm" type="danger" :disabled="busy" @click="saveSnapshot(true)">强制确认入库</el-button>
           </div>
           <div class="note" style="margin-top:8px">
             支持“代码 名称 股数 成本 止损”等常见格式；识别不全时系统会要求人工确认，避免错误基准污染仓位计算。
@@ -390,3 +399,8 @@ onMounted(loadAll)
     </div>
   </div>
 </template>
+
+<style scoped lang="less">
+.portfolio-date { width: 150px; }
+.portfolio-field { margin-bottom: 0; }
+</style>

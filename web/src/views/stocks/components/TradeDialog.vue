@@ -1,4 +1,4 @@
-<script setup lang="ts">
+﻿<script setup lang="ts">
 import { num } from '../../../format'
 
 withDefaults(
@@ -29,12 +29,33 @@ const emit = defineEmits<{
   (e: 'fraction', ratio: number): void
   (e: 'submit'): void
 }>()
+
+function onPrice(value: number | null | undefined) {
+  emit('update:price', Number(value) || 0)
+}
+
+function onShares(value: number | null | undefined) {
+  emit('update:shares', value == null ? '' : String(value))
+}
+
+function onVisible(value: boolean) {
+  if (!value) emit('close')
+}
 </script>
 
 <template>
-  <div class="trade-dialog-backdrop" v-if="open" @click="emit('close')"></div>
-  <div class="trade-dialog" v-if="open" role="dialog" aria-modal="true">
-    <div class="trade-dialog-head">
+  <el-dialog
+    :model-value="open"
+    width="430px"
+    align-center
+    append-to-body
+    :close-on-click-modal="false"
+    :close-on-press-escape="!trade.busy"
+    :show-close="!trade.busy"
+    class="trade-dialog-el"
+    @update:model-value="onVisible"
+  >
+    <template #header>
       <div class="trade-dialog-title">
         <span class="trade-side-label" :class="trade.side === 'buy' ? 'up' : 'down'">
           {{ trade.side === 'buy' ? '买入' : '卖出' }}
@@ -42,39 +63,41 @@ const emit = defineEmits<{
         <span class="mono tiny muted">{{ trade.code }}</span>
         <span class="strong">{{ trade.name }}</span>
       </div>
-      <button class="btn btn-sm" :disabled="trade.busy" @click="emit('close')">关闭</button>
-    </div>
+    </template>
+
     <div class="trade-dialog-body">
-      <div class="trade-fields">
-        <div class="field">
-          <label>价格</label>
-          <input
-            class="input"
-            type="number"
-            step="0.01"
-            min="0.01"
-            :value="trade.price"
-            @input="emit('update:price', Number(($event.target as HTMLInputElement).value))"
-          />
+      <el-form label-position="top" class="trade-form" @submit.prevent>
+        <div class="trade-fields">
+          <el-form-item label="价格">
+            <el-input-number
+              :model-value="trade.price"
+              :min="0.01"
+              :step="0.01"
+              :precision="2"
+              controls-position="right"
+              @update:model-value="onPrice"
+            />
+          </el-form-item>
+          <el-form-item label="股数">
+            <el-input-number
+              :model-value="trade.shares === '' ? undefined : Number(trade.shares)"
+              :min="trade.side === 'buy' ? 100 : 1"
+              :step="trade.side === 'buy' ? 100 : 1"
+              :precision="0"
+              controls-position="right"
+              @update:model-value="onShares"
+            />
+          </el-form-item>
         </div>
-        <div class="field">
-          <label>股数</label>
-          <input
-            class="input"
-            type="number"
-            min="1"
-            :step="trade.side === 'buy' ? 100 : 1"
-            :value="trade.shares"
-            @input="emit('update:shares', ($event.target as HTMLInputElement).value)"
-          />
-        </div>
-      </div>
+      </el-form>
+
       <div class="trade-quick">
-        <button class="btn btn-sm" @click="emit('fraction', 0.25)">1/4</button>
-        <button class="btn btn-sm" @click="emit('fraction', 1 / 3)">1/3</button>
-        <button class="btn btn-sm" @click="emit('fraction', 0.5)">1/2</button>
-        <button class="btn btn-sm" @click="emit('fraction', 1)">全部</button>
+        <el-button size="small" @click="emit('fraction', 0.25)">1/4</el-button>
+        <el-button size="small" @click="emit('fraction', 1 / 3)">1/3</el-button>
+        <el-button size="small" @click="emit('fraction', 0.5)">1/2</el-button>
+        <el-button size="small" @click="emit('fraction', 1)">全部</el-button>
       </div>
+
       <div class="trade-info">
         <span>可用现金 <b>{{ num(account.cash, 2) }}</b></span>
         <span>可卖股数 <b>{{ num(availableShares) }}</b></span>
@@ -93,38 +116,44 @@ const emit = defineEmits<{
         <span>成交后现金 <b>{{ num(cashAfter, 2) }}</b></span>
       </div>
       <div class="trade-hint tiny muted">买入股数需为 100 的整数倍；卖出不超过可用股数。</div>
-      <div class="trade-error" v-if="trade.error">{{ trade.error }}</div>
-      <div class="trade-actions">
-        <button class="btn" :disabled="trade.busy" @click="emit('close')">取消</button>
-        <button class="btn btn-primary" :disabled="trade.busy" @click="emit('submit')">
-          {{ trade.busy ? '提交中…' : trade.side === 'buy' ? '确认买入' : '确认卖出' }}
-        </button>
-      </div>
+
+      <el-alert
+        v-if="trade.error"
+        :title="trade.error"
+        type="error"
+        :closable="false"
+        show-icon
+        class="trade-error"
+      />
     </div>
-  </div>
+
+    <template #footer>
+      <div class="trade-actions">
+        <el-button :disabled="trade.busy" @click="emit('close')">取消</el-button>
+        <el-button type="primary" :loading="trade.busy" @click="emit('submit')">
+          {{ trade.busy ? '提交中…' : trade.side === 'buy' ? '确认买入' : '确认卖出' }}
+        </el-button>
+      </div>
+    </template>
+  </el-dialog>
 </template>
 
 <style scoped lang="less">
-.trade-dialog-backdrop {
-  position: fixed; inset: 0; z-index: 150; background: rgba(2, 8, 23, 0.68);
-}
-.trade-dialog {
-  position: fixed; z-index: 151; left: 50%; top: 50%; transform: translate(-50%, -50%);
-  width: min(430px, 94vw); max-height: 92vh; overflow-y: auto;
-  border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 12px;
-  background: #0c1526; box-shadow: 0 24px 64px rgba(2, 8, 23, 0.72);
-}
-.trade-dialog-head {
-  position: sticky; top: 0; z-index: 2; .flex-between(); gap: 10px;
-  padding: 10px 14px; border-bottom: 1px solid var(--border); background: rgba(15, 23, 42, 0.95);
-}
 .trade-dialog-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.trade-dialog-body { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px 16px; }
+.trade-dialog-body { display: flex; flex-direction: column; gap: 10px; }
 .trade-side-label { font-size: 14px; font-weight: 800; letter-spacing: 0.5px; }
 .trade-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+
+.trade-form :deep(.el-form-item) {
+  margin-bottom: 0;
+}
+.trade-form :deep(.el-input-number) {
+  width: 100%;
+}
+
 .trade-quick {
   display: flex; gap: 6px;
-  .btn { flex: 1 1 0; }
+  :deep(.el-button) { flex: 1 1 0; margin-left: 0; }
 }
 .trade-info {
   display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
@@ -132,9 +161,6 @@ const emit = defineEmits<{
   b { color: var(--text); .tabular-nums(); }
 }
 .trade-hint { line-height: 1.5; }
-.trade-error {
-  padding: 6px 9px; border: 1px solid rgba(239, 68, 68, 0.45); border-radius: 6px;
-  background: rgba(239, 68, 68, 0.10); color: #fecaca; font-size: 11px;
-}
+.trade-error { margin-top: 2px; }
 .trade-actions { display: flex; justify-content: flex-end; gap: 8px; }
 </style>

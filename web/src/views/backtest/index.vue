@@ -3,21 +3,26 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api, qs } from '../../api'
 import EChart from '../../components/EChart.vue'
 import MetricCard from '../../components/MetricCard.vue'
-import { daysAgoIso, formatDate, formatDateTime, formatMonthDay, gradeClass, num, pct, pctNum, signed, trendClass } from '../../format'
+import { daysAgoIso, formatDate, formatDateTime, formatMonthDay, gradeClass, num, pct, pctNum, signed, strategyLabel, trendClass } from '../../format'
 
 const start = ref('')
 const end = ref('')
-const capital = ref('100000')
+const capital = ref<number | undefined>(100000)
 const adaptive = ref(false)
 const auctionMode = ref('archive_first')
-const maxPositions = ref('4')
-const maxPerTheme = ref('2')
-const slippageBps = ref('10')
+const maxPositions = ref<number | undefined>(4)
+const maxPerTheme = ref<number | undefined>(2)
+const slippageBps = ref<number | undefined>(10)
+const allowWeak = ref(true)
+const includeGemStar = ref(false)
 const strategyFlags = ref<Record<string, boolean>>({
   dragon_capture: true,
   second_wave: true,
+  anomaly_second_wave: true,
+  first_board_to_second: true,
   high_low_switch: true,
   catch_up: true,
+  mainline_swing: true,
   front_row_limit_up: true
 })
 
@@ -60,8 +65,8 @@ async function initDates() {
   }
 }
 
-function toNumber(value: string): number | null {
-  if (!value) return null
+function toNumber(value: string | number | null | undefined): number | null {
+  if (value == null || value === '') return null
   const n = Number(value)
   return Number.isNaN(n) ? null : n
 }
@@ -122,6 +127,8 @@ async function createRun() {
       max_positions: toNumber(maxPositions.value),
       max_per_theme: toNumber(maxPerTheme.value),
       slippage_bps: toNumber(slippageBps.value),
+      allow_weak_trade: allowWeak.value,
+      include_gem_star: includeGemStar.value,
       strategies: strategyFlags.value
     })
     note.value = `已提交回测 ${result.run_id}（${result.start} ~ ${result.end}），后台执行中…`
@@ -224,8 +231,8 @@ onBeforeUnmount(() => {
         <div class="desc">自研轻量事件回测：T+1、涨跌停不可成交、竞价质量 real/proxy/none 区分；报告附预测方向命中率。</div>
       </div>
       <div class="toolbar">
-        <button class="btn" @click="loadRuns" :disabled="busy">刷新列表</button>
-        <button class="btn btn-danger" v-if="run.status === 'running'" @click="cancelRun">取消回测</button>
+        <el-button :disabled="busy" @click="loadRuns">刷新列表</el-button>
+        <el-button v-if="run.status === 'running'" type="danger" @click="cancelRun">取消回测</el-button>
       </div>
     </div>
 
@@ -235,37 +242,51 @@ onBeforeUnmount(() => {
         <span class="tiny muted">不指定日期时读取配置中的 start/end</span>
       </div>
       <div class="panel-body">
-        <div class="grid grid-4">
-          <div class="field"><label>开始日期</label><input class="input" type="date" v-model="start" /></div>
-          <div class="field"><label>结束日期</label><input class="input" type="date" v-model="end" /></div>
-          <div class="field"><label>初始资金</label><input class="input" v-model="capital" /></div>
-          <div class="field">
-            <label>竞价模式</label>
-            <select class="select" v-model="auctionMode">
-              <option value="archive_first">优先真实归档，缺失用开盘价代理</option>
-              <option value="proxy">只用开盘价代理</option>
-              <option value="none">关闭竞价过滤</option>
-            </select>
+        <el-form class="backtest-form" label-position="top">
+          <div class="grid grid-4">
+            <el-form-item label="开始日期">
+              <el-date-picker v-model="start" type="date" value-format="YYYY-MM-DD" format="YYYY-MM-DD" placeholder="开始日期" />
+            </el-form-item>
+            <el-form-item label="结束日期">
+              <el-date-picker v-model="end" type="date" value-format="YYYY-MM-DD" format="YYYY-MM-DD" placeholder="结束日期" />
+            </el-form-item>
+            <el-form-item label="初始资金">
+              <el-input-number v-model="capital" :min="0" :step="10000" controls-position="right" />
+            </el-form-item>
+            <el-form-item label="竞价模式">
+              <el-select v-model="auctionMode">
+                <el-option value="archive_first" label="优先真实归档，缺失用开盘价代理" />
+                <el-option value="proxy" label="只用开盘价代理" />
+                <el-option value="none" label="关闭竞价过滤" />
+              </el-select>
+            </el-form-item>
+            <el-form-item label="最大持仓数">
+              <el-input-number v-model="maxPositions" :min="1" :max="20" controls-position="right" />
+            </el-form-item>
+            <el-form-item label="单题材上限">
+              <el-input-number v-model="maxPerTheme" :min="1" :max="20" controls-position="right" />
+            </el-form-item>
+            <el-form-item label="滑点（bps）">
+              <el-input-number v-model="slippageBps" :min="0" :max="200" controls-position="right" />
+            </el-form-item>
+            <el-form-item label="自适应参数">
+              <el-radio-group v-model="adaptive">
+                <el-radio-button :value="false">关闭</el-radio-button>
+                <el-radio-button :value="true">开启</el-radio-button>
+              </el-radio-group>
+            </el-form-item>
           </div>
-          <div class="field"><label>最大持仓数</label><input class="input" v-model="maxPositions" /></div>
-          <div class="field"><label>单题材上限</label><input class="input" v-model="maxPerTheme" /></div>
-          <div class="field"><label>滑点（bps）</label><input class="input" v-model="slippageBps" /></div>
-          <div class="field">
-            <label>自适应参数</label>
-            <select class="select" v-model="adaptive">
-              <option :value="false">关闭（用当前生效参数）</option>
-              <option :value="true">开启（按阶段画像动态权重）</option>
-            </select>
-          </div>
-        </div>
-        <div class="tiny muted" style="margin-top:8px">默认最近一年；更早区间虽可运行，但参考意义有限。</div>
-        <div class="chips" style="margin-top:12px">
-          <label class="chip" v-for="(enabled, name) in strategyFlags" :key="name" style="cursor:pointer">
-            <input type="checkbox" v-model="strategyFlags[name]" style="margin-right:5px" />{{ name }}
-          </label>
+        </el-form>
+        <div class="tiny muted" style="margin-top:4px">选股与一键选强同源：主线强度 Top N；策略开关只影响加分项。</div>
+        <div class="strategy-flags" style="margin-top:12px">
+          <el-checkbox v-for="(enabled, name) in strategyFlags" :key="name" v-model="strategyFlags[name]" class="strategy-flag">
+            {{ strategyLabel(name) }}
+          </el-checkbox>
+          <el-checkbox v-model="allowWeak" class="strategy-flag">弱市试错（Top3 · 总仓≤10%）</el-checkbox>
+          <el-checkbox v-model="includeGemStar" class="strategy-flag">含创业板/科创板</el-checkbox>
         </div>
         <div class="toolbar" style="margin-top:12px">
-          <button class="btn btn-primary" @click="createRun" :disabled="busy">提交回测</button>
+          <el-button type="primary" :loading="busy" @click="createRun">提交回测</el-button>
           <span class="tiny muted">回测在后台线程执行，可关闭页面后回来查看</span>
         </div>
       </div>
@@ -341,7 +362,7 @@ onBeforeUnmount(() => {
               <thead><tr><th>策略</th><th class="num">笔数</th><th class="num">胜率</th><th class="num">期望</th></tr></thead>
               <tbody>
                 <tr v-for="g in report.by_strategy" :key="g.key">
-                  <td class="nowrap">{{ g.key }}</td><td class="num">{{ g.trades }}</td>
+                  <td class="nowrap">{{ strategyLabel(g.key) }}</td><td class="num">{{ g.trades }}</td>
                   <td class="num">{{ pct(g.win_rate) }}</td><td class="num" :class="trendClass(g.expectancy)">{{ pct(g.expectancy, 2) }}</td>
                 </tr>
               </tbody>
@@ -421,7 +442,7 @@ onBeforeUnmount(() => {
                   <td class="num muted">{{ t.seq }}</td>
                   <td class="mono nowrap">{{ t.code }}</td>
                   <td class="nowrap">{{ t.name }}</td>
-                  <td class="tiny">{{ t.strategy }}</td>
+                  <td class="tiny">{{ strategyLabel(t.strategy) }}</td>
                   <td class="tiny">{{ t.stage }}</td>
                   <td class="tiny nowrap">{{ t.buy_date }}</td>
                   <td class="tiny nowrap">{{ t.sell_date }}</td>
@@ -444,3 +465,24 @@ onBeforeUnmount(() => {
     </template>
   </div>
 </template>
+
+<style scoped lang="less">
+.backtest-form :deep(.el-form-item) { margin-bottom: 0; }
+.backtest-form :deep(.el-date-editor),
+.backtest-form :deep(.el-input-number),
+.backtest-form :deep(.el-select) { width: 100%; }
+.backtest-form :deep(.el-radio-group) { display: flex; width: 100%; }
+.backtest-form :deep(.el-radio-button) { flex: 1 1 0; }
+.backtest-form :deep(.el-radio-button__inner) { width: 100%; }
+
+.strategy-flags { display: flex; flex-wrap: wrap; gap: 6px; }
+.strategy-flag {
+  --el-checkbox-height: 24px;
+  margin-right: 0;
+  padding: 3px 10px;
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  border-radius: 6px;
+  background: rgba(56, 189, 248, 0.10);
+}
+.strategy-flag :deep(.el-checkbox__label) { font-size: 11px; color: #bae6fd; }
+</style>

@@ -39,6 +39,14 @@ def _apply_overrides(cfg: dict, payload: BacktestRequest) -> dict:
         bt["slippage_bps"] = float(payload.slippage_bps)
     for name, enabled in (payload.strategies or {}).items():
         out.setdefault("strategies", {}).setdefault(name, {})["enabled"] = bool(enabled)
+    if payload.allow_weak_trade is not None:
+        out.setdefault("strategies", {}).setdefault("daily_selection", {})[
+            "allow_weak_trade"
+        ] = bool(payload.allow_weak_trade)
+    if payload.include_gem_star is not None:
+        out.setdefault("strategies", {}).setdefault("daily_selection", {})[
+            "include_gem_star"
+        ] = bool(payload.include_gem_star)
     for key, value in (payload.overrides or {}).items():
         if isinstance(value, dict) and isinstance(bt.get(key), dict):
             bt[key].update(value)
