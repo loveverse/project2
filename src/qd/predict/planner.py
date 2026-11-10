@@ -375,6 +375,10 @@ def _decorate_candidate(
 
     low_pct = 2 if setup == "低位1进2" else 1
     high_pct = 7 if setup == "低位1进2" else int(round(cap * 100))
+    if ref_price > 0:
+        # 文案与触发区间保持一致：分歧低吸为 -2%~+5%，1进2 为 +2%~+7%
+        low_pct = int(round(abs(trigger_low / ref_price - 1) * 100))
+        high_pct = int(round((trigger_high / ref_price - 1) * 100))
     invalidation = [
         f"低开超过 {low_pct}%（开盘价低于 {trigger_low:.2f} 元）",
         f"开盘/竞价涨幅超过 {high_pct}%（高于 {trigger_high:.2f} 元）",

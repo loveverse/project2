@@ -181,6 +181,8 @@ def test_closed_trade_carries_identity_columns():
 
 def test_run_exits_staged_reduction(tmp_db):
     cfg = load_config()
+    # 本用例验证「爆量减半 → 断板再减半」的分批路径；清仓路径见 test_risk
+    cfg["risk"]["exits"]["volume_climax_clear"] = False
     _seed(
         tmp_db,
         closes=[10.0, 10.0, 10.2, 10.3, 10.0],

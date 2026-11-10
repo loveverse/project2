@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 from qd.strategies.base import Candidate, Strategy, StrategyContext, _flag, _num
+from qd.strategies.divergence import detect_divergence_second_wave
 from qd.strategies.scoring import describe_reasons, stage_weights, weighted
 
 WEIGHTS = {
@@ -26,7 +27,29 @@ class SecondWave(Strategy):
         out: list[Candidate] = []
         if ctx.features.empty:
             return out
-        # 只有今日涨停或涨幅≥5%的股票才可能触发二波，先缩小候选集
+        # 买在分歧：回调期（非涨停、低板）且题材仍有批量涨停的股票进入分歧二波扫描
+        theme_strength: dict[str, dict] = {}
+        if ctx.themes is not None and not ctx.themes.empty and "theme" in ctx.themes.columns:
+            for item in ctx.themes.to_dict("records"):
+                theme_strength[str(item.get("theme") or "")] = item
+        pullback = ctx.features[
+            (~ctx.features["is_zt"].astype(bool))
+            & (pd.to_numeric(ctx.features["boards"], errors="coerce").fillna(0) <= 1)
+            & (pd.to_numeric(ctx.features["pct_chg"], errors="coerce").fillna(0) >= -6.0)
+        ]
+        for _, row in pullback.iterrows():
+            theme = str(row.get("theme") or "")
+            strength = theme_strength.get(theme) or {}
+            if _num(strength, "zt_count") < 5 or _num(strength, "max_board") < 2:
+                continue
+            if ctx.is_exit_only(theme):
+                continue
+            setup = detect_divergence_second_wave(ctx, row, str(row["code"]), theme)
+            if setup is None:
+                continue
+            out.append(self._score(ctx, row, setup))
+
+        # 原有口径：今日涨停/大涨并且放量确认二波启动
         live = ctx.features[
             ctx.features["is_zt"].astype(bool) | (ctx.features["pct_chg"].astype(float) >= 5.0)
         ]
@@ -244,7 +267,9 @@ class SecondWave(Strategy):
                 f"形态「{setup.get('mode', '二波')}」：首波最高 {setup['peak_board']} 板，"
                 f"回调 {setup['pullback_days']} 日，回撤 {setup['drawdown'] * 100:.0f}%",
                 f"回调量能缩至峰值的 {setup['shrink'] * 100:.0f}%",
-                "今日涨停确认二波启动" if setup["trigger_zt"] else "今日涨幅≥5%且放量 1.3 倍，二波启动迹象",
+                "今日涨停确认二波启动" if setup["trigger_zt"]
+                else "分歧日缩量回调，次日低吸" if setup.get("mode") == "分歧低吸"
+                else "今日涨幅≥5%且放量 1.3 倍，二波启动迹象",
             ],
         )
         risks = []
@@ -264,21 +289,23 @@ class SecondWave(Strategy):
             risks.append("锚定风险偏高，情绪转弱时二波易失败")
 
         headroom = ctx.anomaly_headroom(code, theme) or 0.0
-        setup_name = "波段二波"
+        is_divergence = setup.get("mode") == "分歧低吸"
+        setup_name = "分歧低吸" if is_divergence else "波段二波"
         if (
             int(setup.get("peak_board") or 0) in (5, 6, 7)
             and headroom >= 10
             and self._holds_ma10(ctx, code)
         ):
-            setup_name = "绕异动二波"
+            setup_name = "绕异动二波·分歧低吸" if is_divergence else "绕异动二波"
             reasons.append(
-                f"选强镜头「绕异动二波」：{int(setup['peak_board'])} 板后回调，"
+                f"选强镜头「{setup_name}」：{int(setup['peak_board'])} 板后回调，"
                 f"异动剩余 {headroom:.1f}pp"
             )
         support = ctx.support_score(code, theme)
         take_profit_mode = (
             "trailing"
-            if setup_name in ("绕异动二波", "先于", "启动最强") and support >= 60
+            if setup_name in ("绕异动二波", "绕异动二波·分歧低吸", "先于", "启动最强", "分歧低吸")
+            and support >= 60
             else ""
         )
         if take_profit_mode:

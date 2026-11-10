@@ -14,6 +14,7 @@ import pandas as pd
 
 from qd.features.theme_view import parse_json
 from qd.strategies.base import Candidate, Strategy, StrategyContext, _flag, _num
+from qd.strategies.divergence import detect_divergence_second_wave
 
 _PEAK_BOARDS = (5, 6, 7)
 _MIN_HEADROOM = 10.0
@@ -31,6 +32,40 @@ class AnomalySecondWave(Strategy):
         out: list[Candidate] = []
         if ctx.features is None or ctx.features.empty:
             return out
+        # 买在分歧：5/6/7 板首波后回调 2–6 日的分歧日，次日低吸
+        theme_strength: dict[str, dict] = {}
+        if ctx.themes is not None and not ctx.themes.empty and "theme" in ctx.themes.columns:
+            for item in ctx.themes.to_dict("records"):
+                theme_strength[str(item.get("theme") or "")] = item
+        pullback = ctx.features[
+            (~ctx.features["is_zt"].astype(bool))
+            & (pd.to_numeric(ctx.features["boards"], errors="coerce").fillna(0) <= 1)
+            & (pd.to_numeric(ctx.features["pct_chg"], errors="coerce").fillna(0) >= -6.0)
+        ]
+        for _, row in pullback.iterrows():
+            code = str(row["code"])
+            theme = str(row.get("theme") or "")
+            tier = ctx.theme_tier(theme)
+            if tier == "退潮" or ctx.is_exit_only(theme):
+                continue
+            strength = theme_strength.get(theme) or {}
+            if _num(strength, "zt_count") < 5 or _num(strength, "max_board") < 2:
+                continue
+            setup = detect_divergence_second_wave(
+                ctx, row, code, theme,
+                min_peak_boards=min(_PEAK_BOARDS),
+                max_drawdown=_MAX_DRAWDOWN,
+                max_shrink=_MAX_SHRINK,
+                min_support=60.0,
+            )
+            if setup is None or int(setup.get("peak_board") or 0) not in _PEAK_BOARDS:
+                continue
+            headroom = ctx.anomaly_headroom(code, theme)
+            if headroom is None or headroom < _MIN_HEADROOM:
+                continue
+            support = ctx.support_score(code, theme)
+            out.append(self._score(ctx, row, setup, headroom, support, tier))
+
         live = ctx.features[
             ctx.features["is_zt"].astype(bool) | (ctx.features["pct_chg"].astype(float) >= 5.0)
         ]
@@ -136,6 +171,8 @@ class AnomalySecondWave(Strategy):
     ) -> Candidate:
         theme = str(row.get("theme") or "")
         code = str(row["code"])
+        is_divergence = setup.get("mode") == "分歧低吸"
+        setup_name = "绕异动二波·分歧低吸" if is_divergence else "绕异动二波"
         # 承接 30 + 异动空间 25 + 板高 20 + 缩量 15 + 题材强度 10
         support_part = min(100.0, max(0.0, support)) / 100.0 * 30.0
         headroom_part = min(1.0, max(0.0, headroom) / 20.0) * 25.0
@@ -143,14 +180,19 @@ class AnomalySecondWave(Strategy):
         shrink_part = max(0.0, min(1.0, (_MAX_SHRINK - setup["shrink"]) / _MAX_SHRINK)) * 15.0
         theme_part = _TIER_WEIGHT.get(tier, 4.0)
         score = round(support_part + headroom_part + board_part + shrink_part + theme_part, 2)
+        if is_divergence:
+            score = round(min(100.0, score + 5.0), 2)
 
         reasons = [
             f"绕异动二波：{setup['peak_board']} 板后断板调整 {setup['pullback_days']} 日，"
             f"回撤 {setup['drawdown'] * 100:.0f}%，量能缩至峰值 {setup['shrink'] * 100:.0f}%",
             f"异动剩余空间 {headroom:.1f}pp（≥10），日线承接分 {support:.0f}（≥60）",
             f"题材层级「{tier or '未评级'}」，今日"
-            + ("涨停" if setup["trigger_zt"] else "涨幅≥5% 且放量 1.3 倍"),
+            + ("分歧日缩量回调，次日低吸" if is_divergence
+               else "涨停" if setup["trigger_zt"] else "涨幅≥5% 且放量 1.3 倍"),
         ]
+        if is_divergence:
+            reasons.insert(0, "买在分歧：分歧日收盘选入，T+1 低吸，不在涨停一致日追买")
         risks = [
             "绕异动二波失败多因异动受限或封板不硬，涨停打开即按止损处理",
             "强势票不设固定止盈，爆量/断板分批减仓",
@@ -170,11 +212,12 @@ class AnomalySecondWave(Strategy):
             max_hold=int(self.params.get("max_hold", 10)),
             position_hint=0.20,
             extra_stop=setup["pullback_low"] * 0.99,
-            setup="绕异动二波",
+            setup=setup_name,
             take_profit_mode="trailing",
             identity_labels=labels,
             meta={
                 **setup,
+                "setup": setup_name,
                 "anomaly_headroom": round(headroom, 2),
                 "support_score": round(support, 2),
                 "theme_tier": tier,

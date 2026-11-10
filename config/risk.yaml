@@ -36,3 +36,7 @@ risk:
     take_profit_1: 0.06
     take_profit_1_ratio: 0.50
     take_profit_2: 0.10
+    # 卖在一致：龙头加速减半；市场情绪高潮/爆天量清仓
+    consensus_accel_min_gain: 0.03
+    consensus_climax_clear: true
+    volume_climax_clear: true

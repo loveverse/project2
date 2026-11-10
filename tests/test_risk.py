@@ -120,8 +120,20 @@ def test_trailing_mode_tracks_peak_earlier():
     assert pos.stop_price >= 10.45 - 1e-9
 
 
-def test_volume_spike_halves_position():
+def test_volume_spike_clears_position():
     cfg = load_config()
+    bar = {
+        "open": 10.0, "high": 10.5, "low": 9.9, "close": 10.4,
+        "amount": 2.8e8, "avg_amount_5": 1e8, "max_amount_20": 2e8, "turnover": 22.0,
+    }
+    d = evaluate_exit(_pos(), bar, 1, cfg)
+    assert d.close_all and d.shares == 1000
+    assert d.stage == "一致爆量清仓" and "爆天量" in d.reason
+
+
+def test_volume_spike_halves_when_clear_disabled():
+    cfg = load_config()
+    cfg["risk"]["exits"]["volume_climax_clear"] = False
     bar = {
         "open": 10.0, "high": 10.5, "low": 9.9, "close": 10.4,
         "amount": 2.8e8, "avg_amount_5": 1e8, "max_amount_20": 2e8, "turnover": 22.0,
@@ -129,6 +141,23 @@ def test_volume_spike_halves_position():
     d = evaluate_exit(_pos(), bar, 1, cfg)
     assert d.shares == 500 and d.mark_volume_half and not d.close_all
     assert d.stage == "爆天量减半" and "爆天量" in d.reason
+
+
+def test_accel_lifecycle_halves_once():
+    cfg = load_config()
+    bar = {"open": 10.0, "high": 10.5, "low": 9.9, "close": 10.4, "lifecycle_state": "加速"}
+    d = evaluate_exit(_pos(), bar, 1, cfg)
+    assert d.shares == 500 and d.mark_accel_half and d.stage == "一致加速减半"
+
+    d = evaluate_exit(_pos(accel_half_done=True), bar, 2, cfg)
+    assert d.shares == 0
+
+
+def test_market_climax_clears_position():
+    cfg = load_config()
+    bar = {"open": 10.0, "high": 10.8, "low": 9.9, "close": 10.6, "market_stage": "高潮"}
+    d = evaluate_exit(_pos(), bar, 1, cfg)
+    assert d.close_all and d.shares == 1000 and d.stage == "一致高潮清仓"
 
 
 def test_broken_board_after_volume_half_halves_again():

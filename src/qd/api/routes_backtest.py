@@ -117,12 +117,18 @@ def create_run(payload: BacktestRequest) -> dict:
 
 
 @router.get("/runs")
-def list_runs(limit: int = Query(default=20, le=200)) -> dict:
+def list_runs(
+    limit: int = Query(default=20, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict:
     db = get_database()
+    total_rows = records(db.query("SELECT COUNT(*) AS total FROM backtest_runs"))
+    total = int(total_rows[0].get("total") or 0) if total_rows else 0
     rows = db.query(
         "SELECT run_id, created_at, start_date, end_date, capital, adaptive, status, "
-        "metrics_json, param_versions_json FROM backtest_runs ORDER BY created_at DESC LIMIT ?",
-        (int(limit),),
+        "metrics_json, param_versions_json FROM backtest_runs "
+        "ORDER BY created_at DESC LIMIT ? OFFSET ?",
+        (int(limit), int(offset)),
     )
     out = []
     for row in records(rows):
@@ -134,7 +140,7 @@ def list_runs(limit: int = Query(default=20, le=200)) -> dict:
                 "job": _job_status(row.get("run_id")),
             }
         )
-    return {"runs": out}
+    return {"runs": out, "total": total}
 
 
 def _job_status(run_id: str | None) -> dict:

@@ -62,6 +62,10 @@ schedule:
 trading:
   initial_cash: 100000
 
+# 买点执行：分歧低吸允许次日小幅低开（计划触发区间为 -2%~+5%）
+auction:
+  open_pct_min: -0.02
+
 # 同花顺涨停原因（免费接口仅覆盖近 12 个月）
 limit_reason:
   enabled: true

@@ -36,6 +36,10 @@ def trigger_range(
     if setup == "低位1进2":
         low = round(ref * 1.02, 2)
         high = round(min(ref * 1.07, limit_up * 0.99), 2)
+    elif setup == "分歧低吸":
+        # 分歧日次日低吸：允许小幅低开，但不追高
+        low = round(ref * 0.98, 2)
+        high = round(min(ref * 1.05, limit_up * 0.99), 2)
     else:
         cap = board_trigger_cap(limit, is_st)
         low = round(ref * 0.99, 2)

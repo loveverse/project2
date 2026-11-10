@@ -100,6 +100,22 @@ def _enrich_exit_bar(md: MarketData, date: str, pos: Position, raw: dict | None)
         headroom = _frame_cell(md.lifecycle_by_date.get(date), pos.code, "anomaly_headroom")
     bar["headroom"] = headroom
     bar["theme_ended"] = md.theme_ended(pos.theme, date)
+    # 卖在一致：取当日市场阶段、龙头生命周期与题材状态
+    bar["market_stage"] = str((md.market.get(date) or {}).get("stage") or "")
+    life = md.lifecycle_by_date.get(date)
+    if life is not None and not life.empty and "code" in life.columns:
+        hit = life[life["code"].astype(str) == str(pos.code)]
+        if not hit.empty and pos.theme and "theme_name" in hit.columns:
+            matched = hit[hit["theme_name"].astype(str) == str(pos.theme)]
+            if not matched.empty:
+                hit = matched
+        if not hit.empty:
+            bar["lifecycle_state"] = str(hit.iloc[0].get("state") or "")
+    themes = md.themes_by_date.get(date)
+    if themes is not None and not themes.empty and "theme" in themes.columns:
+        hit = themes[themes["theme"].astype(str) == str(pos.theme)]
+        if not hit.empty:
+            bar["theme_state"] = str(hit.iloc[0].get("theme_state") or "")
     return bar
 
 
@@ -124,6 +140,8 @@ def _run_exits(book: Book, md: MarketData, bars: dict[str, dict], date: str, idx
                 pos.stop_price = max(pos.stop_price, low)
         if decision.mark_broken_half:
             pos.broken_half_done = True
+        if decision.mark_accel_half:
+            pos.accel_half_done = True
 
 
 def _entry_mode_of(cand: dict) -> str:

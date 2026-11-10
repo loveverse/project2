@@ -28,6 +28,9 @@ const strategyFlags = ref<Record<string, boolean>>({
 
 const runs = ref<any[]>([])
 const selected = ref('')
+const page = ref(1)
+const pageSize = 10
+const total = ref(0)
 const run = ref<any>({})
 const report = ref<any>({})
 const equityRows = ref<any[]>([])
@@ -80,8 +83,11 @@ function statusClass(status?: string) {
 
 async function loadRuns() {
   try {
-    const data = await api.get(`/api/backtest/runs${qs({ limit: 30 })}`)
+    const data = await api.get(
+      `/api/backtest/runs${qs({ limit: pageSize, offset: (page.value - 1) * pageSize })}`
+    )
     runs.value = data.runs || []
+    total.value = Number(data.total ?? runs.value.length)
     if (!selected.value && runs.value.length) {
       await selectRun(runs.value[0].run_id)
     } else if (running.value) {
@@ -93,6 +99,11 @@ async function loadRuns() {
   } catch (e: any) {
     error.value = e?.message || '回测列表加载失败'
   }
+}
+
+async function changePage(next: number) {
+  page.value = next
+  await loadRuns()
 }
 
 async function selectRun(runId: string) {
@@ -133,6 +144,7 @@ async function createRun() {
     })
     note.value = `已提交回测 ${result.run_id}（${result.start} ~ ${result.end}），后台执行中…`
     selected.value = result.run_id
+    page.value = 1
     await loadRuns()
   } catch (e: any) {
     error.value = e?.message || '提交失败'
@@ -320,6 +332,15 @@ onBeforeUnmount(() => {
           </table>
           <div class="empty" v-else>暂无回测记录，配置参数后提交</div>
         </div>
+        <div class="pager" v-if="total > pageSize">
+          <el-pagination
+            layout="total, prev, pager, next"
+            :total="total"
+            :page-size="pageSize"
+            :current-page="page"
+            @current-change="changePage"
+          />
+        </div>
       </div>
     </div>
 
@@ -485,4 +506,6 @@ onBeforeUnmount(() => {
   background: rgba(56, 189, 248, 0.10);
 }
 .strategy-flag :deep(.el-checkbox__label) { font-size: 11px; color: #bae6fd; }
+
+.pager { display: flex; justify-content: flex-end; margin-top: 12px; }
 </style>

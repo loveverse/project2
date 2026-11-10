@@ -20,6 +20,7 @@ from qd.features.ladder import first_seal_minutes
 from qd.features.theme_view import parse_json
 from qd.predict.plan_rules import board_trigger_cap, pick_entry_mode, trigger_range
 from qd.strategies.base import StrategyContext, _flag, _num, _text, grade_of
+from qd.strategies.divergence import detect_divergence_second_wave
 from qd.strategies.registry import collect
 from qd.strategies.resonance import amplitude_10d, index_ret as resonance_index_ret
 from qd.strategies.scoring import ret_over
@@ -51,6 +52,30 @@ def _settings(cfg: dict[str, Any]) -> dict[str, Any]:
 def _is_gem_star(code: str) -> bool:
     """创业板（300/301）与科创板（688/689）。"""
     return str(code).startswith(GEM_STAR_PREFIXES)
+
+
+def _theme_size_flags(ctx: StrategyContext, theme: str) -> tuple[bool, bool]:
+    """(是否小主线, 是否大主线)：优先使用旧表的主题状态，否则按强度口径判定。"""
+    row = ctx.theme_row(theme)
+    if not row:
+        return False, False
+    state = _text(row.get("theme_state"))
+    if state in ("小主线", "大主线"):
+        return state == "小主线", state == "大主线"
+    zt_count = _num(row, "zt_count")
+    prev_zt = _num(row, "prev_zt_count")
+    max_board = _num(row, "max_board")
+    ladder = _num(row, "zt_2") + _num(row, "zt_3") + _num(row, "zt_4plus")
+    persistence = _num(row, "persistence")
+    big = zt_count >= 8 and max_board >= 4 and persistence >= 3
+    small = (
+        not big
+        and zt_count >= 5
+        and prev_zt >= 5
+        and max_board >= 2
+        and ladder >= 1
+    )
+    return small, big
 
 
 def _clamp(value: float, low: float = 0.0, high: float = 100.0) -> float:
@@ -225,6 +250,15 @@ def _score_one(
     primary = _text((identity or {}).get("primary_identity"))
     role = primary or _text((role_row or {}).get("role"))
 
+    # 买在分歧：T 日必须是二波回调中的分歧日；涨停/一致日不追买
+    strict_divergence = bool(settings.get("buy_on_divergence", True))
+    divergence = detect_divergence_second_wave(ctx, row, code, theme) if strict_divergence else None
+    if strict_divergence and divergence is None:
+        return None
+    small_theme, big_theme = _theme_size_flags(ctx, theme)
+    if settings.get("small_mainline_only", False) and not small_theme:
+        return None
+
     # 题材强度 + 层级加成
     tier_bonus = {"主线": 10.0, "确认": 6.0, "启动": 4.0, "观察": 0.0}.get(tier, 0.0)
     theme_score = _clamp(heat + tier_bonus)
@@ -269,6 +303,7 @@ def _score_one(
     strategy_bonus = min(5.0, float(getattr(strategy, "score", 0.0) or 0.0) / 20.0) if strategy else 0.0
 
     penalty = 0.0
+    bonus = 0.0
     headroom = ctx.anomaly_headroom(code, theme)
     if headroom is not None and 0 < headroom < 10:
         penalty += 8
@@ -276,8 +311,19 @@ def _score_one(
     if quadrant == "放弃":
         penalty += 20
     lifecycle = ctx.lifecycle_state(code, theme)
-    if lifecycle in ("分歧", "退潮", "分歧/首阴"):
-        penalty += 10
+    if lifecycle in ("退潮", "降级", "结束"):
+        penalty += 15
+    elif lifecycle == "二波启动":
+        bonus += 8
+    elif lifecycle in ("分歧/首阴", "分歧", "分歧延续"):
+        # 买在分歧：有承接的分歧日加分，承接弱才扣分
+        if support >= 50:
+            bonus += 6
+        else:
+            penalty += 5
+    elif lifecycle == "加速":
+        # 一致/加速阶段不追买
+        penalty += float(settings.get("consensus_penalty", 15))
     if _flag(row, "is_broken"):
         penalty += 8
     ret5 = ret_over(ctx.hist(code), 5)
@@ -286,19 +332,38 @@ def _score_one(
     amp = amplitude_10d(ctx, code)
     if amp > 0.09:
         penalty += 5
-    score = _clamp(base + strategy_bonus - penalty)
+    # 主要做小主线二波：小主线加权，大主线降权
+    if small_theme:
+        bonus += float(settings.get("small_mainline_bonus", 10))
+    elif big_theme:
+        penalty += float(settings.get("big_mainline_penalty", 6))
+    if divergence is not None:
+        bonus += float(settings.get("divergence_bonus", 8))
+    score = _clamp(base + strategy_bonus + bonus - penalty)
     grade = grade_of(score)
 
-    entry = _entry_mode(
-        row, role, score, support, one_word,
-        str(getattr(strategy, "entry_mode", "") or ""), minutes,
-    )
-    if score < float(settings.get("min_score", 45)) and entry != "limit_seal":
-        return None
-    setup = _setup_of(entry, row, str(getattr(strategy, "setup", "") or ""))
-    trigger_low, trigger_high = trigger_range(close, setup, limit, is_st)
+    if divergence is not None:
+        # 分歧日只做次日低吸，不参与打板
+        entry = "open"
+        setup = "分歧低吸"
+        trigger_low, trigger_high = trigger_range(close, setup, limit, is_st)
+    else:
+        entry = _entry_mode(
+            row, role, score, support, one_word,
+            str(getattr(strategy, "entry_mode", "") or ""), minutes,
+        )
+        if score < float(settings.get("min_score", 45)) and entry != "limit_seal":
+            return None
+        setup = _setup_of(entry, row, str(getattr(strategy, "setup", "") or ""))
+        trigger_low, trigger_high = trigger_range(close, setup, limit, is_st)
 
-    if strategy is not None and float(getattr(strategy, "stop_price", 0.0) or 0.0) > 0:
+    if divergence is not None:
+        stop_pct, target_pct, max_hold = DEFAULT_STOPS["open"]
+        stop_price = close * (1 + stop_pct)
+        if float(divergence.get("pullback_low") or 0) > 0:
+            stop_price = max(stop_price, float(divergence["pullback_low"]) * 0.99)
+        target_price = close * (1 + target_pct)
+    elif strategy is not None and float(getattr(strategy, "stop_price", 0.0) or 0.0) > 0:
         stop_price = float(strategy.stop_price)
         target_price = float(strategy.target_price)
         max_hold = int(getattr(strategy, "max_hold", 5) or 5)
@@ -310,12 +375,24 @@ def _score_one(
     weak_hint = min(0.05, 0.02 + score / 100 * 0.03)
     normal_hint = max(0.10, min(0.25, 0.10 + (score - 50) / 50 * 0.15))
     position_hint = 0.0 if entry == "none" else weak_hint
+    take_profit_mode = "trailing" if divergence is not None and support >= 60 else ""
 
     reasons = [
         f"主线题材「{theme}」强度 {heat:.0f}，层级「{tier or '未评级'}」",
         f"个股地位：{role or '未标注'}{' / ' + ' / '.join(labels) if labels else ''}",
         f"板高 {boards} 板；封板质量 {seal_score:.0f}；成交额 {amount / 1e8:.2f} 亿",
     ]
+    if divergence is not None:
+        reasons.insert(
+            0,
+            f"买在分歧：{divergence['peak_board']} 板首波后回调 {divergence['pullback_days']} 日，"
+            f"回撤 {divergence['drawdown'] * 100:.0f}%，量能缩至峰值 {divergence['shrink'] * 100:.0f}%",
+        )
+        reasons.append("分歧日收盘选入，T+1 低吸；不在涨停一致日追买")
+        if small_theme:
+            reasons.append("题材符合小主线口径（涨停≥5家连续2日 + 2板以上梯队）")
+        if take_profit_mode:
+            reasons.append("二波承接分≥60，使用移动止盈不设固定目标")
     if strategy is not None:
         reasons.append(f"策略共振：{strategy.strategy} 评分 {strategy.score:.0f}")
     reasons.append(
@@ -340,6 +417,10 @@ def _score_one(
         risks.append("T 日炸板，次日需确认承接")
     if tier == "观察":
         risks.append("题材处于观察期，尚未确认主线")
+    if divergence is not None:
+        risks.append("分歧低吸失败多因二波不启动，跌破回调低点即止损")
+    if big_theme:
+        risks.append("大主线题材，分歧转一致速度快，按一致信号及时离场")
 
     buy_condition = {
         "limit_seal": f"T+1 触及涨停价打板；一字板放弃（参考 {trigger_low:.2f}~{trigger_high:.2f}）",
@@ -362,6 +443,7 @@ def _score_one(
         "primary_identity": role,
         "setup": setup,
         "entry_mode": entry,
+        "take_profit_mode": take_profit_mode,
         "trigger_low": trigger_low,
         "trigger_high": trigger_high,
         "ref_price": close,
@@ -397,6 +479,11 @@ def _score_one(
             "role": role,
             "theme_id": _text((role_row or {}).get("theme_id")),
             "identities": labels,
+            "small_mainline": small_theme,
+            "big_mainline": big_theme,
+            "divergence": bool(divergence),
+            "divergence_setup": divergence or {},
+            "take_profit_mode": take_profit_mode,
             "theme_confidence": _text(
                 (ctx._theme_hit(ctx.mainline, theme) if ctx.mainline is not None else {}).get("confidence")
             ),

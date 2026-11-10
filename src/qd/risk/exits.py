@@ -16,6 +16,7 @@ class ExitDecision:
     stage: str = ""            # 爆天量减半 / 断板再减半 / 异动受限清仓 / 破位清仓 / 跌停清仓
     mark_volume_half: bool = False
     mark_broken_half: bool = False
+    mark_accel_half: bool = False
 
 
 def _num(value, default: float = 0.0) -> float:
@@ -57,6 +58,15 @@ def _half(shares: int) -> int:
     return math.floor(int(shares) / 2 / 100) * 100
 
 
+def _exits_cfg(cfg: dict) -> dict:
+    """兼容两种传参：完整配置（risk.exits）与仅 risk 子配置。"""
+    exits = cfg.get("exits")
+    if isinstance(exits, dict) and exits:
+        return exits
+    risk = cfg.get("risk") or {}
+    return risk.get("exits", {}) or {}
+
+
 def evaluate_exit(pos, bar: dict, hold_days: int, cfg: dict) -> ExitDecision:
     """按当日 K 线判断卖出；同日冲突先止损（保守），再按题材/跌停/爆量/断板/破位顺序。"""
     if pos.shares <= 0:
@@ -90,7 +100,30 @@ def evaluate_exit(pos, bar: dict, hold_days: int, cfg: dict) -> ExitDecision:
             pos.shares, close, "题材已终结/异动空间耗尽", close_all=True, stage="异动受限清仓"
         )
 
-    # 3. 跌停无承接：封单/流通 ≥0.5%
+    exits_cfg = _exits_cfg(cfg)
+    lifecycle_state = str(bar.get("lifecycle_state") or "")
+    market_stage = str(bar.get("market_stage") or "")
+    gain = close / pos.cost_price - 1 if getattr(pos, "cost_price", 0) else 0.0
+
+    # 3. 卖在一致：龙头进入加速先减半；市场情绪高潮直接清仓
+    if (
+        lifecycle_state == "加速"
+        and gain >= float(exits_cfg.get("consensus_accel_min_gain", 0.03))
+        and not bool(getattr(pos, "accel_half_done", False))
+    ):
+        partial = _half(pos.shares)
+        if partial >= 100:
+            return ExitDecision(
+                partial, close, "一致加速减半", stage="一致加速减半", mark_accel_half=True
+            )
+    if (
+        bool(exits_cfg.get("consensus_climax_clear", True))
+        and market_stage == "高潮"
+        and gain > 0
+    ):
+        return ExitDecision(pos.shares, close, "情绪高潮一致，清仓", close_all=True, stage="一致高潮清仓")
+
+    # 4. 跌停无承接：封单/流通 ≥0.5%
     seal_amount = _num(bar.get("official_seal_amount"))
     float_cap = _num(bar.get("float_market_cap"))
     if is_dt and float_cap > 0 and seal_amount / float_cap >= 0.005:
@@ -103,12 +136,14 @@ def evaluate_exit(pos, bar: dict, hold_days: int, cfg: dict) -> ExitDecision:
     max_amount_20 = _num(bar.get("max_amount_20"))
     turnover = _num(bar.get("turnover"))
 
-    # 4. 爆天量减半：成交额 ≥ 前 5 日均额 ×2.5，且换手 ≥20% 或成交额创 20 日新高
+    # 5. 爆天量：一致高潮信号，默认清仓；关闭时退回减半
     volume_half_done = bool(getattr(pos, "volume_half_done", False))
     broken_half_done = bool(getattr(pos, "broken_half_done", False))
     if not volume_half_done and avg_amount_5 > 0 and amount >= avg_amount_5 * 2.5:
         hot = turnover >= 20 or (max_amount_20 > 0 and amount >= max_amount_20)
         if hot:
+            if bool(exits_cfg.get("volume_climax_clear", True)):
+                return ExitDecision(pos.shares, close, "爆天量一致，清仓", close_all=True, stage="一致爆量清仓")
             partial = _half(pos.shares)
             if partial >= 100:
                 return ExitDecision(
@@ -158,7 +193,7 @@ def update_trailing(pos, close: float, cfg: dict) -> None:
     """
     if close <= 0:
         return
-    exits = cfg.get("exits", {}) or {}
+    exits = _exits_cfg(cfg)
     pos.peak_close = max(float(getattr(pos, "peak_close", 0) or 0), close)
     gain = close / pos.cost_price - 1 if pos.cost_price > 0 else 0.0
     if gain >= float(exits.get("trail_cost_at", 0.05)):

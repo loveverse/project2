@@ -42,6 +42,7 @@ class Position:
     take_profit_mode: str = ""
     volume_half_done: bool = False
     broken_half_done: bool = False
+    accel_half_done: bool = False
     ma10_break_days: int = 0
     theme_ended: bool = False
     dt_exit_pending: bool = False

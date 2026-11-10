@@ -85,7 +85,10 @@ def _cand(code: str, entry_mode: str = "", score: float = 80.0, grade: str = "�
 def _run(db, monkeypatch, cands: list[Candidate], include_gem_star: bool | None = None, **seed_kw):
     _seed(db, **seed_kw)
     monkeypatch.setattr(daily_selection, "collect", lambda ctx, cfg=None: cands)
-    return select_daily_top(db, load_config(), DATE, include_gem_star=include_gem_star)
+    cfg = load_config()
+    # 买在分歧的结构过滤由 tests/test_divergence.py 覆盖；这里单独验证选强机制
+    cfg["strategies"]["daily_selection"]["buy_on_divergence"] = False
+    return select_daily_top(db, cfg, DATE, include_gem_star=include_gem_star)
 
 
 def test_weak_market_keeps_top3_with_caps(tmp_db, monkeypatch):
