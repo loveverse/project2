@@ -1,6 +1,31 @@
 strategies:
   dragon_capture: {enabled: true, score_min: 60, top_n: 5, stop: -0.05, target: 0.10, max_hold: 5, min_amount_20d: 50000000, exclude_one_word: true}
   second_wave:    {enabled: true, score_min: 65, top_n: 4, stop: -0.06, target: 0.12, max_hold: 8}
+  # 龙头二波 · 分歧回流：主线启动后原龙头让位/分化，抗跌核心承接二波
+  dragon_reflux:
+    enabled: true
+    dragon_reflux_only: true
+    allow_low_high_switch: false
+    min_launch_zt: 4
+    min_persistence: 2
+    min_peak_boards: 2
+    min_first_wave_ratio: 0.45
+    min_pullback_days: 1
+    max_pullback_days: 14
+    min_drawdown: 0.02
+    max_drawdown: 0.35
+    max_shrink: 1.10
+    max_dt_in_window: 1
+    ma10_tolerance: 0.97
+    min_support: 25
+    min_today_pct: -7.0
+    min_close_position: 0.25
+    min_theme_health: 38
+    min_theme_zt: 2
+    peer_tolerance: 0.12
+    incumbent_tolerance: 0.10
+    member_drawdown_window: null
+    quality_size_mult: {S: 1.0, A: 0.85, B: 0.65, C: 0.4}
   # 绕异动二波：承接强时 trailing 不止盈；异动空间不足的候选由策略内过滤
   anomaly_second_wave: {enabled: true, score_min: 60, top_n: 3, stop: -0.06, target: 0.12, max_hold: 10}
   # 低位 1 进 2：1 进 2 失败率高，只取评分最高的 2 只，避免同质化低位首板批量开仓
@@ -48,3 +73,33 @@ strategies:
     max_ret5: 0.40              # 近 5 日涨幅上限，防先于启动品种
     amplitude_10d_max: 0.09     # 近 10 日平均振幅阈值
     amplitude_size_mult: 0.5    # 超过阈值时的仓位系数
+
+# 策略注册表：回测顶层 strategy_profile 按此选择子策略与选股条件
+strategy_profiles:
+  short_term_limitup:
+    label: 短线连板
+    enabled_strategies:
+      - dragon_capture
+      - second_wave
+      - anomaly_second_wave
+      - first_board_to_second
+      - high_low_switch
+      - catch_up
+      - mainline_swing
+      - front_row_limit_up
+    selection:
+      allowed_tiers: [主线, 确认, 启动]
+      include_gem_star: false
+      top_n: 10
+      weak_top_n: 3
+      min_score: 45
+      allow_weak_trade: true
+      buy_on_divergence: true
+      small_mainline_only: false
+    calibration:
+      enabled: true
+      max_param_change: 0.10
+      height_break_aggression: 1.10
+      promotion_break_extra: 1.05
+      anomaly_break_extra: 1.10
+      weak_contraction: 0.90

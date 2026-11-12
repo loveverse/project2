@@ -49,6 +49,18 @@ QUOTE_COLS = [
     "is_zt", "is_broken", "is_dt", "boards", "theme_code",
 ]
 
+# 盘中涨停帧输出列：对齐日线涨停特征表，便于后续题材聚类直接复用
+ZT_FRAME_COLS = [
+    "code", "name", "industry", "boards", "pct_chg", "amount", "zt_5d", "zt_10d",
+    "seal_quality", "is_broken", "is_one_word", "is_zt", "reason_raw", "primary_theme",
+    "reason_confidence", "float_market_cap", "first_seal_time", "seal_amount",
+    "ths_boards", "theme",
+]
+
+# 盘中指数：上证 / 深证 / 创业板 / 科创50
+INDEX_SYMBOLS = ["sh000001", "sz399001", "sz399006", "sh000688"]
+INDEX_COLS = ["date", "ts", "code", "name", "open", "preclose", "close", "pct_chg"]
+
 DEFAULT_FULL_TIMES = ["10:00", "11:00", "13:30", "14:30"]
 ACTIVE_PCT = 5.0
 TOP_AMOUNT = 200
@@ -453,12 +465,48 @@ def _number(value) -> float:
 def _intraday_reason_map(
     db: Database, date: str, membership: pd.DataFrame | None = None
 ) -> tuple[dict[str, dict], str]:
-    """盘中唯一主因：优先同花顺当日涨停原因，失败/为空退回概念主题材。
+    """盘中唯一主因：优先读当日已落库涨停原因，缺失时再拉同花顺/退回概念主题材。
 
     返回 ``(code -> {theme, theme_code, [seal_amount, float_market_cap, first_seal_time]}, confidence)``；
-    THS 成功时 ``confidence='exact'``，回退 ``_primary_theme_map`` 时为 ``'snapshot'``。
+    命中库内主因或 THS 成功时 ``confidence='exact'``，回退 ``_primary_theme_map`` 时为 ``'snapshot'``。
     """
     from qd.features.theme_taxonomy import load_taxonomy, select_primary
+
+    # 优先复用盘中 tick 已幂等落库的当日涨停原因，避免每个 tick 重复拉网络
+    try:
+        stored = db.query(
+            "SELECT code, reason_raw, primary_theme_id, primary_theme_name, "
+            "seal_amount, float_market_cap, first_seal_time, confidence "
+            "FROM stock_limit_reason WHERE date = ?",
+            (date,),
+        )
+    except Exception as exc:  # noqa: BLE001 - 缺表/旧库时退回网络拉取
+        log.warning("读取当日涨停原因失败 %s: %s", date, exc)
+        stored = pd.DataFrame()
+    if stored is not None and not stored.empty:
+        stored = stored.copy()
+        for col in ("primary_theme_id", "primary_theme_name", "first_seal_time"):
+            if col not in stored.columns:
+                stored[col] = ""
+            stored[col] = stored[col].fillna("").astype(str).str.strip()
+        if stored["primary_theme_name"].ne("").any():
+            stored_result: dict[str, dict] = {}
+            for _, row in stored.iterrows():
+                code = _code_text(row["code"])
+                if not code:
+                    continue
+                theme = str(row["primary_theme_name"])
+                entry = {
+                    "theme": theme or UNCLASSIFIED_THEME,
+                    "theme_code": str(row["primary_theme_id"] or "")
+                    if theme and theme != UNCLASSIFIED_THEME else "",
+                    "seal_amount": _number(row["seal_amount"]),
+                    "float_market_cap": _number(row["float_market_cap"]),
+                    "first_seal_time": str(row["first_seal_time"] or ""),
+                }
+                stored_result[code] = entry
+            if stored_result:
+                return stored_result, "exact"
 
     industries = _industry_map(db, membership)
     try:
@@ -698,6 +746,48 @@ def _delete_tick(db: Database, date: str, ts: str) -> None:
     db.execute("DELETE FROM intraday_theme WHERE date = ? AND ts = ?", (date, ts))
 
 
+def sync_intraday_indices(db: Database, ts: str) -> int:
+    """抓取四大指数实时报价写入 intraday_index；网络/解析失败只记日志返回 0。"""
+    ts = str(ts)
+    date = ts[:10]
+    try:
+        quotes = sina_snapshot.index_quote(INDEX_SYMBOLS)
+    except Exception as exc:  # noqa: BLE001 - 指数失败不影响股票快照
+        log.warning("盘中指数抓取失败 %s: %s", ts, exc)
+        return 0
+    if quotes is None or quotes.empty or "code" not in quotes.columns:
+        log.warning("盘中指数无有效数据 %s", ts)
+        return 0
+
+    frame = quotes.copy()
+    frame["code"] = frame["code"].fillna("").astype(str).str.strip()
+    frame = frame[frame["code"].isin(INDEX_SYMBOLS)].copy()
+    if frame.empty:
+        return 0
+    for col in ("open", "preclose", "close"):
+        if col not in frame.columns:
+            frame[col] = np.nan
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+    if "name" not in frame.columns:
+        frame["name"] = ""
+    frame = frame[(frame["close"] > 0) & (frame["preclose"] > 0)].copy()
+    if frame.empty:
+        return 0
+
+    # 开盘前 open 可能为 0/空，用昨收兜底
+    frame["open"] = frame["open"].where(frame["open"] > 0, frame["preclose"])
+    frame["pct_chg"] = ((frame["close"] / frame["preclose"] - 1) * 100).round(4)
+    frame["name"] = frame["name"].fillna("").astype(str)
+    frame["date"] = date
+    frame["ts"] = ts
+    frame = frame.drop_duplicates(["date", "ts", "code"], keep="last")
+    try:
+        return db.upsert("intraday_index", frame, INDEX_COLS)
+    except Exception as exc:  # noqa: BLE001 - 缺表等写入异常不影响主流程
+        log.warning("盘中指数写入失败 %s: %s", ts, exc)
+        return 0
+
+
 def sync_intraday_snapshot(
     db: Database,
     cfg: dict,
@@ -723,6 +813,13 @@ def sync_intraday_snapshot(
         return {"error": "快照无有效数据", "date": date, "ts": ts}
 
     membership = _membership(db)
+    # 盘中先行幂等落库当日同花顺涨停原因（含唯一主因），失败仅记录日志、不阻断 tick
+    try:
+        from qd.sync.reason_sync import sync_limit_reason
+
+        sync_limit_reason(db, cfg, date=date, force=True, source="ths_intraday")
+    except Exception as exc:  # noqa: BLE001 - 原因落库失败不影响盘中快照
+        log.warning("盘中涨停原因落库失败 %s: %s", ts, exc)
     reason_map, confidence = _intraday_reason_map(db, date, membership)
     metrics["theme"] = metrics["code"].map(lambda code: reason_map.get(code, {}).get("theme", ""))
     metrics["theme_code"] = metrics["code"].map(
@@ -769,6 +866,12 @@ def sync_intraday_snapshot(
     snapshots_written = db.upsert("intraday_snapshots", snapshots, SNAPSHOT_COLS)
     quotes_written = db.upsert("intraday_quotes", quotes, QUOTE_COLS)
 
+    try:
+        index_written = sync_intraday_indices(db, ts)
+    except Exception as exc:  # noqa: BLE001 - 指数失败不影响股票快照结果
+        log.warning("盘中指数同步失败 %s: %s", ts, exc)
+        index_written = 0
+
     # 轻量 tick 表按日保留：默认 20 个交易日，可配置；重复 tick 已由 _delete_tick 幂等覆盖
     retention = int(schedule.get("intraday_retention_days", 20) or 0)
     if retention > 0:
@@ -797,8 +900,11 @@ def sync_intraday_snapshot(
         "quotes_written": quotes_written,
         "market_written": market_written,
         "theme_written": theme_written,
+        "index_written": index_written,
         "top_themes": top_themes,
         "full": save_all,
+        # 涨停原因来源：exact 表示命中同花顺当日口径（含库内复用），snapshot 表示概念主题材回退
+        "reason_source": "ths_intraday" if confidence == "exact" else "snapshot",
     }
     log.info(
         "盘中同步 %s 来源 %s 涨停 %s 跌停 %s 炸板 %s 快照 %s 全市场 %s 板块 %s",
@@ -1017,6 +1123,73 @@ def latest_intraday_stocks(db: Database, date: str | None = None, limit: int = 2
         )
     except Exception:  # noqa: BLE001
         return pd.DataFrame()
+
+
+def intraday_zt_frame(db: Database, date: str) -> pd.DataFrame:
+    """从当日最新盘中快照还原涨停股清单，供盘中题材聚类使用；纯查询不写库。
+
+    取 ``intraday_snapshots`` 当日最新 ts 的 ``is_zt`` 行，关联行业与当日已落库涨停原因。
+    缺表、无数据或查询失败均返回带固定列名的空 DataFrame，不抛异常。
+    """
+    empty = pd.DataFrame(columns=ZT_FRAME_COLS)
+    date = str(date)[:10]
+    try:
+        latest = db.query(
+            "SELECT MAX(ts) AS ts FROM intraday_snapshots WHERE date = ?", (date,)
+        )
+        if latest.empty or not latest.iloc[0]["ts"]:
+            return empty
+        ts = str(latest.iloc[0]["ts"])
+        rows = db.query(
+            """
+            SELECT s.code, s.name, s.boards, s.pct_chg, s.amount, s.is_broken,
+                   s.is_zt, s.open, s.price, s.high, s.theme,
+                   b.industry,
+                   r.reason_raw, r.primary_theme_name, r.confidence,
+                   r.float_market_cap, r.first_seal_time, r.seal_amount,
+                   COALESCE(r.boards, s.boards) AS ths_boards
+            FROM intraday_snapshots s
+            LEFT JOIN stock_basic b ON b.code = s.code
+            LEFT JOIN stock_limit_reason r ON r.date = s.date AND r.code = s.code
+            WHERE s.date = ? AND s.ts = ? AND s.is_zt = TRUE
+            ORDER BY s.amount DESC
+            """,
+            (date, ts),
+        )
+    except Exception as exc:  # noqa: BLE001 - 缺表/查询失败一律按空帧处理
+        log.warning("盘中涨停帧查询失败 %s: %s", date, exc)
+        return empty
+    if rows is None or rows.empty:
+        return empty
+
+    frame = rows.copy()
+    frame["code"] = frame["code"].map(_code_text)
+    for col in ("name", "theme", "industry", "reason_raw", "first_seal_time"):
+        frame[col] = frame[col].fillna("").astype(str)
+    # 主因优先取涨停原因表，缺失时用快照主题兜底
+    primary = frame["primary_theme_name"].fillna("").astype(str).str.strip()
+    frame["primary_theme"] = primary.where(primary.ne(""), frame["theme"])
+    frame["reason_confidence"] = frame["confidence"].fillna("").astype(str)
+    for col in ("boards", "float_market_cap", "seal_amount", "ths_boards"):
+        frame[col] = pd.to_numeric(frame[col], errors="coerce").fillna(0)
+    frame["boards"] = frame["boards"].astype(int)
+    frame["ths_boards"] = frame["ths_boards"].astype(int)
+    for col in ("pct_chg", "amount"):
+        frame[col] = pd.to_numeric(frame[col], errors="coerce").fillna(0.0)
+    frame["is_broken"] = frame["is_broken"].fillna(False).astype(bool)
+    frame["is_zt"] = True
+    # 一字板：开盘价、最新价、最高价三者相等
+    open_ = pd.to_numeric(frame["open"], errors="coerce")
+    price = pd.to_numeric(frame["price"], errors="coerce")
+    high = pd.to_numeric(frame["high"], errors="coerce")
+    frame["is_one_word"] = (
+        open_.notna() & price.notna() & high.notna()
+        & (open_ == price) & (price == high)
+    )
+    frame["zt_5d"] = 0
+    frame["zt_10d"] = 0
+    frame["seal_quality"] = 0
+    return frame[ZT_FRAME_COLS].reset_index(drop=True)
 
 
 BARS_COLS = ["ts", "open", "high", "low", "close", "volume", "amount", "is_zt"]

@@ -10,10 +10,7 @@ const healthError = ref('')
 let timer: number | undefined
 
 const nav = [
-  { to: '/stocks', label: '股票库', sub: '行情 · 选股 · 持仓' },
-  { to: '/cockpit', label: '驾驶舱', sub: '当天驾驶舱 · 当天复盘' },
-  { to: '/backtest', label: '回测', sub: '绩效 · 分策略' },
-  { to: '/learn', label: '学习', sub: '校准 · 影子 · 画像' }
+  { to: '/stocks', label: '工作台', sub: '主线分组 · 行情终端 · 驾驶舱 · 回测 · 知识库' }
 ]
 
 const title = computed(() => (route.meta.title as string) || '短线情绪周期')

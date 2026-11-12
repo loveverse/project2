@@ -111,6 +111,34 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "amplitude_size_mult": 0.5,
         },
     },
+    # 策略注册表：无 strategies.yaml 时仍可使用默认短线连板策略
+    "strategy_profiles": {
+        "short_term_limitup": {
+            "label": "短线连板",
+            "enabled_strategies": [
+                "dragon_capture", "second_wave", "anomaly_second_wave", "first_board_to_second",
+                "high_low_switch", "catch_up", "mainline_swing", "front_row_limit_up",
+            ],
+            "selection": {
+                "allowed_tiers": ["主线", "确认", "启动"],
+                "include_gem_star": False,
+                "top_n": 10,
+                "weak_top_n": 3,
+                "min_score": 45,
+                "allow_weak_trade": True,
+                "buy_on_divergence": True,
+                "small_mainline_only": False,
+            },
+            "calibration": {
+                "enabled": True,
+                "max_param_change": 0.10,
+                "height_break_aggression": 1.10,
+                "promotion_break_extra": 1.05,
+                "anomaly_break_extra": 1.10,
+                "weak_contraction": 0.90,
+            },
+        },
+    },
     "auction": {
         "capture_times": ["09:20", "09:23", "09:25", "09:26"],
         "max_candidates": 30,

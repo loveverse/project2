@@ -19,7 +19,7 @@ export function useTrading(deps: TradingDeps) {
   // ---------------------------------------------------------------- 右侧持仓
   const account = ref<any>({})
   const tradeRows = ref<any[]>([])
-  const positionOpen = ref(typeof window !== 'undefined' ? window.innerWidth >= 1400 : true)
+  const positionOpen = ref(false)
   const positionLoading = ref(false)
   const positionError = ref('')
   const tradesLoading = ref(false)

@@ -132,6 +132,8 @@ _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
         "identities": "VARCHAR",
         "dragon_state": "VARCHAR",
         "exit_hint": "VARCHAR",
+        "fills_json": "VARCHAR",
+        "buy_reason": "VARCHAR",
     },
     "theme_daily": {
         "zt_1_ratio": "DOUBLE",
@@ -187,6 +189,10 @@ _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
     "intraday_theme": {
         "intraday_estimate": "BOOLEAN",
         "confidence": "VARCHAR",
+    },
+    "backtest_runs": {
+        "strategy_profile": "VARCHAR",
+        "strategy_version": "VARCHAR",
     },
 }
 

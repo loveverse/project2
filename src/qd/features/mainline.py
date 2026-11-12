@@ -134,6 +134,8 @@ def _normalize_strength(strength: pd.DataFrame | None) -> pd.DataFrame:
     if "theme_level" in df.columns:
         level = df["theme_level"].fillna("").astype(str).str.upper()
         df = df[~level.isin(["L1", "STYLE", "INDUSTRY"])]
+    # 行业兜底题材（IND_ 前缀）没有唯一主因，不属于炒作题材，禁止进入主线排名
+    df = df[~df["theme_id"].astype(str).str.upper().str.startswith("IND_")]
     return df.drop_duplicates(["date", "theme_id"], keep="last").reset_index(drop=True)
 
 

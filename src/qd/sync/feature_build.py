@@ -355,6 +355,29 @@ def build_features(
         "market_daily": _write_table(db, "market_daily", market, MARKET_COLS, start, end),
     }
     log.info("特征写入完成: %s", counts)
+    # 每日情绪校准快照：依赖已落库的 market_daily/个股特征，单日失败只跳过该日
+    try:
+        from qd.learn.sentiment_calibration import build_snapshot, persist_snapshot
+
+        start_iso = to_date(start).isoformat()
+        snapshot_count = 0
+        if "date" in market.columns:
+            snapshot_dates = sorted(
+                {
+                    str(value)[:10]
+                    for value in market["date"].tolist()
+                    if start_iso <= str(value)[:10] <= end_iso
+                }
+            )
+            for day in snapshot_dates:
+                try:
+                    persist_snapshot(db, build_snapshot(db, cfg, day))
+                    snapshot_count += 1
+                except Exception as exc:  # noqa: BLE001 - 单日快照失败不阻塞主流程
+                    log.warning("情绪校准快照失败 %s: %s", day, exc)
+        log.info("情绪校准快照写入 %d 天", snapshot_count)
+    except Exception as exc:  # noqa: BLE001 - 快照模块不可用时保留原特征结果
+        log.warning("情绪校准快照生成失败: %s", exc)
     if theme_v2:
         # v2 题材重建只读写新表，失败不阻塞旧 theme_daily 流程
         try:

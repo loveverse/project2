@@ -105,8 +105,8 @@ def _theme_v2_chain(db: Database, cfg: dict, target: str) -> dict:
     from qd.sync.reason_sync import sync_limit_reason
 
     steps: list[tuple[str, Callable[[], Any]]] = [
-        # 先落涨停原因，v2 强度依赖唯一主因；缺失时才退回行业兜底
-        ("limit_reason", lambda: sync_limit_reason(db, cfg, date=target)),
+        # 先落涨停原因，v2 强度依赖唯一主因；force 覆盖盘中 ths_intraday 行为最终收盘口径
+        ("limit_reason", lambda: sync_limit_reason(db, cfg, date=target, force=True)),
         ("theme_v2", lambda: rebuild_theme_v2(db, cfg, target, target)),
         ("regulation", lambda: rebuild_stock_regulation(db, target, target)),
         ("mainline", lambda: rebuild_mainline(db, target, target)),
@@ -345,7 +345,7 @@ def build_scheduler(cfg: dict | None = None) -> BackgroundScheduler:
         _guard("daily_report", _daily_report),
         CronTrigger(day_of_week="mon-fri", hour=hour, minute=minute, timezone=tz),
         id="daily_report",
-        name="学习日报",
+        name="回测日报",
     )
 
     hour, minute = _at(schedule.get("weekly_calibrate", "17:30"), (17, 30))

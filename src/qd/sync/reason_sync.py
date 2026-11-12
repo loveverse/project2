@@ -79,7 +79,7 @@ def _has_rows(db, date: str) -> bool:
     return False if df.empty else int(df.iloc[0]["n"] or 0) > 0
 
 
-def _build_frame(df: pd.DataFrame, date: str) -> pd.DataFrame:
+def _build_frame(df: pd.DataFrame, date: str, source: str = "ths") -> pd.DataFrame:
     out = df.copy()
     out["date"] = date
     out["code"] = out["code"].astype(str).str.zfill(6)
@@ -90,7 +90,7 @@ def _build_frame(df: pd.DataFrame, date: str) -> pd.DataFrame:
     )
     out["primary_theme_id"] = ""
     out["primary_theme_name"] = ""
-    out["source"] = "ths"
+    out["source"] = source
     out["confidence"] = "exact"
     out["seal_amount"] = out.get("seal_amount", 0.0)
     out["first_seal_time"] = out.get("first_seal_time", "").fillna("").astype(str)
@@ -114,8 +114,12 @@ def sync_limit_reason(
     start: str | None = None,
     end: str | None = None,
     force: bool = False,
+    source: str = "ths",
 ) -> dict:
-    """同步涨停原因到 stock_limit_reason；单日失败不阻塞区间内其它日期。"""
+    """同步涨停原因到 stock_limit_reason；单日失败不阻塞区间内其它日期。
+
+    ``source`` 默认 ``ths``（收盘口径）；盘中 tick 传 ``ths_intraday`` 便于区分数据来源。
+    """
     result: dict[str, Any] = {"dates": [], "written": 0, "missing_reason": 0, "errors": []}
     if not _reason_cfg(cfg).get("enabled", True):
         log.info("limit_reason 未启用，跳过")
@@ -140,7 +144,7 @@ def sync_limit_reason(
             result["errors"].append({"date": day, "error": "empty"})
             continue
 
-        frame = _build_frame(df, day)
+        frame = _build_frame(df, day, source=source)
         missing = int(frame["reason_raw"].eq("").sum())
         db.execute("DELETE FROM stock_limit_reason WHERE date = ?", (day,))
         result["written"] += db.upsert("stock_limit_reason", frame, REASON_COLS)

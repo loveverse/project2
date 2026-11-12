@@ -191,3 +191,35 @@ def test_anomaly_second_wave_rejects_retreat_theme_and_exit_only():
         ],
     )
     assert _run(ended) == []
+
+
+def test_anomaly_second_wave_pullback_uses_dragon_reflux(monkeypatch):
+    import qd.strategies.anomaly_second_wave as module
+
+    fixed = {
+        "mode": "龙头二波·分歧回流",
+        "peak_board": 6,
+        "pullback_days": 4,
+        "drawdown": 0.2,
+        "shrink": 0.4,
+        "pullback_low": 15.0,
+        "trigger_zt": False,
+        "support": 70,
+    }
+    calls: list[dict] = []
+
+    def fake(ctx, row, code=None, theme=None, params=None):
+        calls.append(dict(params or {}))
+        return dict(fixed)
+
+    monkeypatch.setattr(module, "detect_dragon_reflux", fake)
+
+    today = _row(DATE, 15.5, 5e7, 0, False)
+    today["pct_chg"] = -2.0
+    cands = _run(_ctx(today))
+
+    assert calls and calls[0]["min_peak_boards"] == 5
+    assert calls[0]["min_support"] == 60.0
+    assert len(cands) == 1
+    assert cands[0].setup == "龙头二波·分歧回流"
+    assert cands[0].take_profit_mode == "trailing"

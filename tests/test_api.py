@@ -63,7 +63,7 @@ def test_health_and_empty_state(client):
     assert cycle.json()["available"] is False
 
     for path in ("/api/plan", "/api/forecast", "/api/themes", "/api/portfolio/analysis",
-                 "/api/data/status", "/api/learn/status", "/api/backtest/runs"):
+                 "/api/data/status", "/api/backtest/strategy/status", "/api/backtest/runs"):
         resp = client.get(path)
         assert resp.status_code == 200, (path, resp.text[:200])
 
@@ -117,7 +117,7 @@ def test_auction_capture_empty_codes(client):
 
 def test_concurrent_reads_do_not_conflict(client):
     _seed_market_row()
-    paths = ["/api/market/cycle", "/api/plan", "/api/learn/status", "/api/data/status", "/api/themes"]
+    paths = ["/api/market/cycle", "/api/plan", "/api/backtest/strategy/status", "/api/data/status", "/api/themes"]
 
     def hit(path: str) -> int:
         return client.get(path).status_code

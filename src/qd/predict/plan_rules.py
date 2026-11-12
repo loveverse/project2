@@ -40,6 +40,10 @@ def trigger_range(
         # 分歧日次日低吸：允许小幅低开，但不追高
         low = round(ref * 0.98, 2)
         high = round(min(ref * 1.05, limit_up * 0.99), 2)
+    elif any(token in setup for token in ("分歧", "回流", "二波")):
+        # 龙头二波/回流镜头：次日低吸，-2%~+3%，不追分歧后的高开一致
+        low = round(ref * 0.98, 2)
+        high = round(min(ref * 1.03, limit_up * 0.99), 2)
     else:
         cap = board_trigger_cap(limit, is_st)
         low = round(ref * 0.99, 2)

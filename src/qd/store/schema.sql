@@ -186,13 +186,29 @@ CREATE TABLE IF NOT EXISTS shadow_runs (
   shadow_id VARCHAR PRIMARY KEY, version VARCHAR, start_date VARCHAR, end_date VARCHAR,
   trades_json VARCHAR, metrics_json VARCHAR, passed BOOLEAN
 );
+-- 策略版本：策略 + 参数 + 绩效快照，支持启用、锁定、回滚
+CREATE TABLE IF NOT EXISTS strategy_versions (
+  version VARCHAR PRIMARY KEY, profile VARCHAR, label VARCHAR,
+  params_json VARCHAR, metrics_json VARCHAR, source VARCHAR,
+  status VARCHAR, pinned BOOLEAN, note VARCHAR, created_at VARCHAR
+);
 CREATE TABLE IF NOT EXISTS risk_events (
   event_id VARCHAR PRIMARY KEY, date VARCHAR, kind VARCHAR, value DOUBLE, action VARCHAR, detail VARCHAR
 );
 CREATE TABLE IF NOT EXISTS backtest_runs (
   run_id VARCHAR PRIMARY KEY, created_at VARCHAR, start_date VARCHAR, end_date VARCHAR,
   capital DOUBLE, adaptive BOOLEAN, params_json VARCHAR, status VARCHAR,
-  metrics_json VARCHAR, param_versions_json VARCHAR
+  metrics_json VARCHAR, param_versions_json VARCHAR, strategy_profile VARCHAR,
+  strategy_version VARCHAR
+);
+-- 每日情绪校准快照：高度突破、晋级率、微盘情绪、绕异动与大盘情绪
+CREATE TABLE IF NOT EXISTS strategy_sentiment_daily (
+  date VARCHAR PRIMARY KEY,
+  max_board INTEGER, height_ceiling_20 INTEGER, height_break BOOLEAN,
+  promotion_rate DOUBLE, promotion_median_5 DOUBLE, promotion_break BOOLEAN,
+  micro_score DOUBLE, small_cap_ratio DOUBLE, first_ratio DOUBLE, style VARCHAR, micro_weak BOOLEAN,
+  anomaly_10d_count INTEGER, anomaly_30d_count INTEGER, anomaly_30d_break BOOLEAN,
+  market_stage VARCHAR, index_ret DOUBLE, evidence_json VARCHAR
 );
 CREATE TABLE IF NOT EXISTS backtest_trades (
   run_id VARCHAR, seq INTEGER, code VARCHAR, name VARCHAR, strategy VARCHAR, stage VARCHAR,
@@ -200,7 +216,7 @@ CREATE TABLE IF NOT EXISTS backtest_trades (
   ret DOUBLE, hold_days INTEGER, auction_quality VARCHAR, param_version VARCHAR,
   risk_amount DOUBLE, reason VARCHAR, theme_tier VARCHAR, role VARCHAR,
   theme_confidence VARCHAR, setup VARCHAR, identities VARCHAR,
-  dragon_state VARCHAR, exit_hint VARCHAR, PRIMARY KEY (run_id, seq)
+  dragon_state VARCHAR, exit_hint VARCHAR, buy_reason VARCHAR, PRIMARY KEY (run_id, seq)
 );
 CREATE TABLE IF NOT EXISTS backtest_equity (
   run_id VARCHAR, date VARCHAR, equity DOUBLE, cash DOUBLE, market_value DOUBLE,
@@ -234,6 +250,12 @@ CREATE TABLE IF NOT EXISTS intraday_theme (
   leader_pct DOUBLE, strength DOUBLE, momentum INTEGER, theme_state VARCHAR,
   intraday_estimate BOOLEAN, confidence VARCHAR,
   PRIMARY KEY (date, ts, theme_code)
+);
+-- 盘中指数实时报价：收盘后仍由 index_bars 官方日线覆盖，此处只保留当日观察值
+CREATE TABLE IF NOT EXISTS intraday_index (
+  date VARCHAR, ts VARCHAR, code VARCHAR, name VARCHAR,
+  open DOUBLE, preclose DOUBLE, close DOUBLE, pct_chg DOUBLE,
+  PRIMARY KEY (date, ts, code)
 );
 -- v2 数据模型：涨停原因、题材分类、题材强度、归属、角色、主线与龙头生命周期
 CREATE TABLE IF NOT EXISTS stock_limit_reason (

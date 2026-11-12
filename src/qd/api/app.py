@@ -15,13 +15,13 @@ from qd.api.routes_auction import router as auction_router
 from qd.api.routes_backtest import router as backtest_router
 from qd.api.routes_data import router as data_router
 from qd.api.routes_intraday import router as intraday_router
-from qd.api.routes_learn import router as learn_router
 from qd.api.routes_market import router as market_router
 from qd.api.routes_plan import router as plan_router
 from qd.api.routes_portfolio import router as portfolio_router
 from qd.api.routes_research import router as research_router
 from qd.api.routes_stocks import router as stocks_router
 from qd.api.routes_trading import router as trading_router
+from qd.api.routes_workbench import router as workbench_router
 from qd.logging import get_logger
 
 log = get_logger("api")
@@ -62,7 +62,8 @@ def create_app() -> FastAPI:
     # 会按声明顺序吞掉 /api/stocks/search。
     for router in (
         stocks_router, market_router, intraday_router, plan_router, auction_router,
-        portfolio_router, trading_router, learn_router, data_router, backtest_router, research_router,
+        portfolio_router, trading_router, data_router, backtest_router,
+        research_router, workbench_router,
     ):
         app.include_router(router)
 

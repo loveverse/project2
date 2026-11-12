@@ -149,6 +149,29 @@ def _entry_mode_of(cand: dict) -> str:
     return str(cand.get("entry_mode") or "open")
 
 
+def _buy_reason_of(cand: dict) -> str:
+    """拼装入场原因：评分/等级、候选入选依据与买点说明，供成交明细展示。"""
+    parts: list[str] = []
+    score = cand.get("score")
+    grade = str(cand.get("grade") or "").strip()
+    if score is not None:
+        try:
+            parts.append(f"评分 {float(score):.0f}" + (f"（{grade}）" if grade else ""))
+        except (TypeError, ValueError):
+            pass
+    reasons = cand.get("reasons")
+    if isinstance(reasons, (list, tuple)):
+        parts.extend(str(item).strip() for item in reasons if str(item).strip())
+    elif reasons:
+        text = str(reasons).strip()
+        if text:
+            parts.append(text)
+    condition = str(cand.get("buy_condition") or "").strip()
+    if condition:
+        parts.append(f"买点：{condition}")
+    return "；".join(parts)
+
+
 _META_FIELDS = ("theme_tier", "quadrant", "lifecycle_state", "role", "theme_id", "theme_confidence")
 
 
@@ -433,6 +456,7 @@ def _execute_buys(
             identities = json.dumps(list(cand.get("identity_labels") or []), ensure_ascii=False)
         dragon_state = str(meta.get("dragon_state") or "").strip()
         exit_hint = str(meta.get("exit_hint") or "")
+        buy_reason = _buy_reason_of(cand)
         pos = Position(
             code=code,
             name=str(cand.get("name") or ""),
@@ -464,6 +488,7 @@ def _execute_buys(
             identities=identities,
             dragon_state=dragon_state,
             exit_hint=exit_hint,
+            buy_reason=buy_reason,
         )
         if not book.buy(pos, price, cfg):
             book.positions.pop(code, None)
@@ -504,13 +529,22 @@ def run_backtest(
     adaptive: bool | None = None,
     calibrate_fn=None,
     md: MarketData | None = None,
+    strategy_profile: str | None = None,
+    strategy_version: str | None = None,
 ) -> dict[str, Any]:
     """执行回测；adaptive=True 时按周五收盘滚动校准（walk-forward）。
 
     calibrate_fn 仅供测试注入，签名与 qd.learn.calibrate.calibrate 一致；
     md 可由调用方预加载复用（影子回测的旧/新参数共用同一份数据）。
+    strategy_profile 为空时沿用 cfg 中已应用的策略，不改变既有调用行为。
+    strategy_version 指定策略版本时，以该版本参数为基线运行。
     """
     bt_cfg = cfg.get("backtest", {}) or {}
+    # 策略档案：先按注册表应用子策略与选股条件，再进行回测专用风险覆盖
+    if strategy_profile:
+        from qd.strategies.profiles import apply_strategy_profile
+
+        cfg = apply_strategy_profile(cfg, strategy_profile)
     # 回测专用风险覆盖：验收窗口用更小单笔风险，不改动实盘风险参数
     risk_override = bt_cfg.get("risk_override") or {}
     if risk_override:
@@ -528,6 +562,17 @@ def run_backtest(
     cfg_current = apply_params(cfg, params) if adaptive_mode else cfg
     param_version = "default"
     param_versions: dict[str, str] = {"default": "配置基线"}
+    strategy_version = str(strategy_version or "").strip()
+    if strategy_version:
+        from qd.learn.versions import load_version_params
+
+        version_params = load_version_params(db, strategy_version)
+        if version_params:
+            # 指定版本：完整参数作为基线，自适应校准也基于该参数
+            params = version_params
+            cfg_current = apply_params(cfg, params)
+            param_version = strategy_version
+            param_versions = {strategy_version: "指定策略版本"}
     param_changes: list[dict[str, Any]] = []
     last_calib_trades = 0
 
@@ -682,6 +727,10 @@ def run_backtest(
         "param_versions": param_versions,
         "param_changes": param_changes,
         "adaptive": adaptive_mode,
+        "strategy_profile": str(cfg.get("strategy_profile") or ""),
+        "strategy_label": str(cfg.get("strategy_profile_label") or ""),
+        "strategy_version": strategy_version,
+        "final_params": params,
     }
     if write:
         from qd.backtest.report import persist_run

@@ -83,6 +83,16 @@ class LockRequest(BaseModel):
     locked: bool = True
 
 
+class SaveVersionRequest(BaseModel):
+    run_id: str | None = None
+    version: str | None = None
+    note: str = ""
+
+
+class PinVersionRequest(BaseModel):
+    pinned: bool = True
+
+
 class DataSyncRequest(BaseModel):
     scope: str = "daily"
     date: str | None = None
@@ -109,4 +119,7 @@ class BacktestRequest(BaseModel):
     allow_weak_trade: bool | None = None
     include_gem_star: bool | None = None
     strategies: dict[str, bool] | None = None
+    # 顶层策略：默认短线连板，由策略注册表解析
+    strategy_profile: str | None = None
+    strategy_version: str | None = None
     overrides: dict[str, Any] = Field(default_factory=dict)

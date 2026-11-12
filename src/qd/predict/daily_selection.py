@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Any
 
 import pandas as pd
@@ -20,7 +21,7 @@ from qd.features.ladder import first_seal_minutes
 from qd.features.theme_view import parse_json
 from qd.predict.plan_rules import board_trigger_cap, pick_entry_mode, trigger_range
 from qd.strategies.base import StrategyContext, _flag, _num, _text, grade_of
-from qd.strategies.divergence import detect_divergence_second_wave
+from qd.strategies.dragon_reflux import detect_dragon_reflux
 from qd.strategies.registry import collect
 from qd.strategies.resonance import amplitude_10d, index_ret as resonance_index_ret
 from qd.strategies.scoring import ret_over
@@ -43,6 +44,15 @@ DEFAULT_STOPS = {
     "none": (0.0, 0.0, 0),
 }
 FORBIDDEN_TIERS = ("退潮", "冰点")
+# 行业兜底题材：IND_ 前缀，或证监会行业代码命名的板块（如 C38电气机械和器材制造业）
+_INDUSTRY_THEME_RE = re.compile(r"^[A-Z]\d{2}")
+
+
+def _is_industry_theme(theme_id: Any, theme_name: Any) -> bool:
+    """行业兜底题材不是炒作主线，不参与选强与主线层级映射。"""
+    if _text(theme_id).upper().startswith("IND_"):
+        return True
+    return bool(_INDUSTRY_THEME_RE.match(_text(theme_name)))
 
 
 def _settings(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -89,6 +99,8 @@ def _theme_maps(ctx: StrategyContext, allowed_tiers: tuple[str, ...]) -> tuple[d
     score: dict[str, float] = {}
     if ctx.mainline is not None and not ctx.mainline.empty:
         for row in ctx.mainline.to_dict("records"):
+            if _is_industry_theme(row.get("theme_id"), row.get("theme_name")):
+                continue
             value = _text(row.get("tier"))
             item_score = _num(row, "score")
             for key in (row.get("theme_name"), row.get("theme_id")):
@@ -98,6 +110,8 @@ def _theme_maps(ctx: StrategyContext, allowed_tiers: tuple[str, ...]) -> tuple[d
                     score[name] = item_score
     if ctx.theme_v2 is not None and not ctx.theme_v2.empty:
         for row in ctx.theme_v2.to_dict("records"):
+            if _is_industry_theme(row.get("theme_id"), row.get("theme_name")):
+                continue
             value = _num(row, "heat")
             for key in (row.get("theme_name"), row.get("theme_id")):
                 name = _text(key)
@@ -106,7 +120,7 @@ def _theme_maps(ctx: StrategyContext, allowed_tiers: tuple[str, ...]) -> tuple[d
     if ctx.themes is not None and not ctx.themes.empty:
         for row in ctx.themes.to_dict("records"):
             name = _text(row.get("theme"))
-            if not name:
+            if not name or _is_industry_theme(row.get("theme_code"), name):
                 continue
             heat.setdefault(name, _num(row, "heat"))
             if name not in tier:
@@ -250,9 +264,9 @@ def _score_one(
     primary = _text((identity or {}).get("primary_identity"))
     role = primary or _text((role_row or {}).get("role"))
 
-    # 买在分歧：T 日必须是二波回调中的分歧日；涨停/一致日不追买
+    # 买在分歧：T 日必须是龙头二波的分歧回流日；普通回调票不再直接入选
     strict_divergence = bool(settings.get("buy_on_divergence", True))
-    divergence = detect_divergence_second_wave(ctx, row, code, theme) if strict_divergence else None
+    divergence = detect_dragon_reflux(ctx, row, code, theme) if strict_divergence else None
     if strict_divergence and divergence is None:
         return None
     small_theme, big_theme = _theme_size_flags(ctx, theme)
@@ -339,13 +353,26 @@ def _score_one(
         penalty += float(settings.get("big_mainline_penalty", 6))
     if divergence is not None:
         bonus += float(settings.get("divergence_bonus", 8))
+        # 龙头二波质量与结构加分，高低切降权
+        quality = str(divergence.get("quality") or "")
+        bonus += {"S": 10.0, "A": 6.0, "B": 2.0, "C": -12.0}.get(quality, 0.0)
+        if _flag(divergence, "is_relay"):
+            bonus += 10.0
+        if _flag(divergence, "height_exceeds_incumbent"):
+            bonus += 10.0
+        if float(divergence.get("resilience") or 0.0) > 0 and not _flag(divergence, "peer_degraded"):
+            bonus += 6.0
+        if float((divergence.get("theme_health") or {}).get("score") or 0.0) >= 60:
+            bonus += 4.0
+        if _flag(divergence, "is_low_high_switch"):
+            penalty += 12.0
     score = _clamp(base + strategy_bonus + bonus - penalty)
     grade = grade_of(score)
 
     if divergence is not None:
-        # 分歧日只做次日低吸，不参与打板
+        # 龙头二波结构通过：次日统一低吸，不走竞价/打板逻辑
         entry = "open"
-        setup = "分歧低吸"
+        setup = str(divergence["mode"])
         trigger_low, trigger_high = trigger_range(close, setup, limit, is_st)
     else:
         entry = _entry_mode(
@@ -358,11 +385,12 @@ def _score_one(
         trigger_low, trigger_high = trigger_range(close, setup, limit, is_st)
 
     if divergence is not None:
-        stop_pct, target_pct, max_hold = DEFAULT_STOPS["open"]
+        stop_pct, _, _ = DEFAULT_STOPS["open"]
         stop_price = close * (1 + stop_pct)
         if float(divergence.get("pullback_low") or 0) > 0:
             stop_price = max(stop_price, float(divergence["pullback_low"]) * 0.99)
-        target_price = close * (1 + target_pct)
+        target_price = close * (1 + 0.12)
+        max_hold = 8
     elif strategy is not None and float(getattr(strategy, "stop_price", 0.0) or 0.0) > 0:
         stop_price = float(strategy.stop_price)
         target_price = float(strategy.target_price)
@@ -375,24 +403,28 @@ def _score_one(
     weak_hint = min(0.05, 0.02 + score / 100 * 0.03)
     normal_hint = max(0.10, min(0.25, 0.10 + (score - 50) / 50 * 0.15))
     position_hint = 0.0 if entry == "none" else weak_hint
-    take_profit_mode = "trailing" if divergence is not None and support >= 60 else ""
+    size_mult = 1.0
+    if divergence is not None:
+        size_mult = max(0.0, min(1.0, float(divergence["size_mult"])))
+        weak_hint = _clamp(weak_hint * size_mult, 0.0, 1.0)
+        normal_hint = _clamp(normal_hint * size_mult, 0.0, 1.0)
+        position_hint = _clamp(position_hint * size_mult, 0.0, 1.0)
+    take_profit_mode = str(divergence.get("take_profit_mode") or "") if divergence is not None else ""
 
-    reasons = [
+    reasons: list[str] = []
+    if divergence is not None:
+        reasons.extend(str(item) for item in (divergence.get("reasons") or []))
+    reasons.extend([
         f"主线题材「{theme}」强度 {heat:.0f}，层级「{tier or '未评级'}」",
         f"个股地位：{role or '未标注'}{' / ' + ' / '.join(labels) if labels else ''}",
         f"板高 {boards} 板；封板质量 {seal_score:.0f}；成交额 {amount / 1e8:.2f} 亿",
-    ]
+    ])
     if divergence is not None:
-        reasons.insert(
-            0,
-            f"买在分歧：{divergence['peak_board']} 板首波后回调 {divergence['pullback_days']} 日，"
-            f"回撤 {divergence['drawdown'] * 100:.0f}%，量能缩至峰值 {divergence['shrink'] * 100:.0f}%",
-        )
-        reasons.append("分歧日收盘选入，T+1 低吸；不在涨停一致日追买")
+        reasons.append("分歧日收盘选入，T+1 低吸，不追涨停一致")
         if small_theme:
             reasons.append("题材符合小主线口径（涨停≥5家连续2日 + 2板以上梯队）")
         if take_profit_mode:
-            reasons.append("二波承接分≥60，使用移动止盈不设固定目标")
+            reasons.append("二波结构成立，使用移动止盈不设固定目标")
     if strategy is not None:
         reasons.append(f"策略共振：{strategy.strategy} 评分 {strategy.score:.0f}")
     reasons.append(
@@ -418,7 +450,11 @@ def _score_one(
     if tier == "观察":
         risks.append("题材处于观察期，尚未确认主线")
     if divergence is not None:
-        risks.append("分歧低吸失败多因二波不启动，跌破回调低点即止损")
+        risks.append("二波不启动或跌破回调低点即止损")
+        if _flag(divergence, "peer_degraded"):
+            risks.append("同题材有效成员不足3只，抗跌校验降级")
+        if _flag(divergence, "is_relay"):
+            risks.append("原龙头进监管，需观察资金是否持续让位")
     if big_theme:
         risks.append("大主线题材，分歧转一致速度快，按一致信号及时离场")
 
@@ -429,6 +465,7 @@ def _score_one(
         "none": "不可买：仅展示",
     }.get(entry, "")
 
+    reflux = divergence or {}
     return {
         "code": code,
         "name": name,
@@ -482,7 +519,17 @@ def _score_one(
             "small_mainline": small_theme,
             "big_mainline": big_theme,
             "divergence": bool(divergence),
-            "divergence_setup": divergence or {},
+            "divergence_setup": reflux,
+            "dragon_reflux_quality": str(reflux.get("quality") or ""),
+            "size_mult": round(size_mult, 4),
+            "incumbent_code": str(reflux.get("incumbent_code") or ""),
+            "incumbent_regulated": _flag(reflux, "incumbent_regulated"),
+            "height_exceeds_incumbent": _flag(reflux, "height_exceeds_incumbent"),
+            "is_relay": _flag(reflux, "is_relay"),
+            "resilience": round(float(reflux.get("resilience") or 0.0), 4),
+            "peer_degraded": _flag(reflux, "peer_degraded"),
+            "theme_health": dict(reflux.get("theme_health") or {}),
+            "setup": setup,
             "take_profit_mode": take_profit_mode,
             "theme_confidence": _text(
                 (ctx._theme_hit(ctx.mainline, theme) if ctx.mainline is not None else {}).get("confidence")
@@ -622,6 +669,16 @@ def select_daily_top(
         frame["_theme"] = frame["_theme"].where(
             frame["_theme"] != "", frame["theme_primary"].fillna("").astype(str)
         )
+    # 当日无 v2 归属的个股：用最近一次涨停主因题材，避免行业映射股被误挂主线
+    if "theme_recent" in frame.columns:
+        recent = frame["theme_recent"].fillna("").astype(str)
+        v2_id = (
+            frame["theme_v2_id"].fillna("").astype(str)
+            if "theme_v2_id" in frame.columns
+            else pd.Series("", index=frame.index)
+        )
+        recent_mask = recent.ne("") & v2_id.eq("")
+        frame.loc[recent_mask, "_theme"] = recent[recent_mask]
     frame = frame[frame["_theme"].isin(allowed)]
     if not include_gem:
         frame = frame[~frame["code"].astype(str).str.startswith(GEM_STAR_PREFIXES)]

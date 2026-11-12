@@ -19,11 +19,16 @@ PREV = "2026-11-02"
 
 @pytest.fixture(autouse=True)
 def _offline_ths(monkeypatch):
-    """测试不联网：默认 THS 涨停池为空，走概念主题材回退。"""
+    """测试不联网：默认 THS 涨停池为空，走概念主题材回退；指数实时报价同样置空。"""
     monkeypatch.setattr(
         intraday_sync.ths_limit_pool,
         "pool",
         lambda date, limit=200: pd.DataFrame(columns=intraday_sync.ths_limit_pool.COLUMNS),
+    )
+    monkeypatch.setattr(
+        intraday_sync.sina_snapshot,
+        "index_quote",
+        lambda symbols: pd.DataFrame(columns=["code", "name", "open", "preclose", "close"]),
     )
 
 
@@ -201,6 +206,38 @@ def test_sync_intraday_snapshot_persists_and_is_idempotent(tmp_db, monkeypatch):
     assert after_rows == first_rows
 
 
+def test_sync_intraday_indices_persists_and_is_idempotent(tmp_db, monkeypatch):
+    frame = pd.DataFrame(
+        [
+            {"code": "sh000001", "name": "上证指数", "open": 3200.0, "preclose": 3200.0, "close": 3232.0},
+            {"code": "sz399001", "name": "深证成指", "open": 10500.0, "preclose": 10500.0, "close": 10395.0},
+            {"code": "sz399006", "name": "创业板指", "open": 2100.0, "preclose": 2100.0, "close": 2102.1},
+            # open 为空/0 时用昨收兜底
+            {"code": "sh000688", "name": "科创50", "open": 0.0, "preclose": 900.0, "close": 909.0},
+        ]
+    )
+    monkeypatch.setattr(
+        intraday_sync.sina_snapshot, "index_quote", lambda symbols: frame.copy()
+    )
+
+    ts = f"{DAY} 10:05:00"
+    assert intraday_sync.sync_intraday_indices(tmp_db, ts) == 4
+
+    rows = tmp_db.query("SELECT * FROM intraday_index WHERE date = ? ORDER BY code", (DAY,))
+    assert len(rows) == 4
+    by_code = rows.set_index("code")
+    assert set(by_code.index) == set(intraday_sync.INDEX_SYMBOLS)
+    assert by_code.loc["sh000001", "pct_chg"] == pytest.approx(1.0)
+    assert by_code.loc["sz399001", "pct_chg"] == pytest.approx(-1.0)
+    assert by_code.loc["sz399006", "pct_chg"] == pytest.approx(0.1)
+    assert by_code.loc["sh000688", "open"] == pytest.approx(900.0)
+    assert by_code.loc["sh000688", "ts"] == ts
+
+    # 同一 ts 重复调用：主键幂等，行数不翻倍
+    assert intraday_sync.sync_intraday_indices(tmp_db, ts) == 4
+    assert tmp_db.count("intraday_index") == 4
+
+
 def test_sync_saves_all_rows_on_full_flag(tmp_db, monkeypatch):
     rows = []
     for i in range(260):
@@ -244,6 +281,116 @@ def test_intraday_quotes_and_three_minute_bars(tmp_db, monkeypatch):
     assert row["high"] == pytest.approx(11.0)
     assert row["low"] == pytest.approx(11.0)
     assert row["close"] == pytest.approx(11.0)
+
+
+def test_intraday_tick_persists_limit_reason(tmp_db, monkeypatch):
+    _seed_common(tmp_db)
+    _patch_snapshot(monkeypatch, fake_snapshot())
+    pool = pd.DataFrame(
+        [
+            {
+                "code": "600001", "name": "涨停股", "reason_raw": "机器人+减速器",
+                "first_seal_time": "09:35:00", "last_seal_time": "09:35:00",
+                "seal_amount": 1.2e8, "open_count": 0, "boards": 3,
+                "boards_desc": "3连板", "limit_type": "涨停", "seal_success_rate": 0.9,
+                "float_market_cap": 5e9, "turnover_rate": 8.0, "close": 11.0, "pct_chg": 10.0,
+            }
+        ],
+        columns=intraday_sync.ths_limit_pool.COLUMNS,
+    )
+    monkeypatch.setattr(
+        intraday_sync.ths_limit_pool, "pool", lambda date, limit=200: pool.copy()
+    )
+
+    result = intraday_sync.sync_intraday_snapshot(
+        tmp_db, load_config(), ts=f"{DAY} 10:05:00", force=True
+    )
+    assert "error" not in result
+    assert result["reason_source"] == "ths_intraday"
+
+    rows = tmp_db.query("SELECT * FROM stock_limit_reason WHERE date = ?", (DAY,))
+    assert len(rows) == 1
+    assert rows.iloc[0]["code"] == "600001"
+    assert rows.iloc[0]["source"] == "ths_intraday"
+    assert rows.iloc[0]["reason_raw"] == "机器人+减速器"
+
+
+def test_intraday_zt_frame_returns_only_limit_up_rows(tmp_db):
+    _seed_common(tmp_db)
+    ts = f"{DAY} 10:00:00"
+    snapshots = pd.DataFrame(
+        [
+            {
+                "date": DAY, "ts": ts, "code": "600001", "name": "涨停股",
+                "price": 11.0, "pct_chg": 10.0, "open": 11.0, "high": 11.0, "low": 10.9,
+                "preclose": 10.0, "volume": 1e6, "amount": 9e8, "turnover": 3.0,
+                "is_zt": True, "is_broken": False, "is_dt": False, "boards": 2,
+                "theme": "机器人", "theme_code": "BK001",
+            },
+            {
+                "date": DAY, "ts": ts, "code": "300001", "name": "创业涨停",
+                "price": 12.0, "pct_chg": 20.0, "open": 10.2, "high": 12.0, "low": 10.2,
+                "preclose": 10.0, "volume": 1e6, "amount": 4e8, "turnover": 4.0,
+                "is_zt": True, "is_broken": False, "is_dt": False, "boards": 1,
+                "theme": "半导体", "theme_code": "BK002",
+            },
+            {
+                "date": DAY, "ts": ts, "code": "600002", "name": "普通股",
+                "price": 10.1, "pct_chg": 1.0, "open": 10.0, "high": 10.2, "low": 9.9,
+                "preclose": 10.0, "volume": 1e6, "amount": 5e8, "turnover": 2.0,
+                "is_zt": False, "is_broken": False, "is_dt": False, "boards": 0,
+                "theme": "机器人", "theme_code": "BK001",
+            },
+        ],
+        columns=intraday_sync.SNAPSHOT_COLS,
+    )
+    tmp_db.upsert("intraday_snapshots", snapshots, intraday_sync.SNAPSHOT_COLS)
+    tmp_db.upsert(
+        "stock_limit_reason",
+        pd.DataFrame(
+            [
+                {
+                    "date": DAY, "code": "600001", "name": "涨停股",
+                    "reason_raw": "机器人+减速器", "reason_tags": '["机器人", "减速器"]',
+                    "primary_theme_id": "T001", "primary_theme_name": "机器人",
+                    "source": "ths_intraday", "confidence": "exact",
+                    "seal_amount": 1.2e8, "first_seal_time": "09:35:00",
+                    "float_market_cap": 5e9, "boards": 3,
+                }
+            ]
+        ),
+        [
+            "date", "code", "name", "reason_raw", "reason_tags",
+            "primary_theme_id", "primary_theme_name", "source", "confidence",
+            "seal_amount", "first_seal_time", "float_market_cap", "boards",
+        ],
+    )
+
+    frame = intraday_sync.intraday_zt_frame(tmp_db, DAY)
+    assert list(frame.columns) == intraday_sync.ZT_FRAME_COLS
+    assert len(frame) == 2
+    rows = frame.set_index("code")
+    row = rows.loc["600001"]
+    assert row["industry"] == "半导体"
+    assert bool(row["is_zt"]) is True
+    assert bool(row["is_one_word"]) is True
+    assert row["primary_theme"] == "机器人"
+    assert row["reason_raw"] == "机器人+减速器"
+    assert row["reason_confidence"] == "exact"
+    assert int(row["ths_boards"]) == 3
+
+    # 当日无 stock_limit_reason 行：ths_boards 回退快照 boards，主因回退快照 theme
+    fallback = rows.loc["300001"]
+    assert int(fallback["boards"]) == 1
+    assert int(fallback["ths_boards"]) == 1
+    assert fallback["primary_theme"] == "半导体"
+    assert fallback["reason_raw"] == ""
+    assert fallback["reason_confidence"] == ""
+
+    # 无数据日期返回带固定列名的空帧
+    empty = intraday_sync.intraday_zt_frame(tmp_db, PREV)
+    assert empty.empty
+    assert list(empty.columns) == intraday_sync.ZT_FRAME_COLS
 
 
 def test_market_status_and_session_guard(tmp_db, monkeypatch):

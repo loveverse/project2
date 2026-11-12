@@ -7,7 +7,19 @@ import json
 import numpy as np
 import pandas as pd
 
-SETUP_ORDER = ("启动最强", "先于", "绕异动二波", "低位1进2", "波段二波", "未标注")
+SETUP_ORDER = (
+    "龙头让位二波",
+    "二波真龙",
+    "龙头二波·分歧回流",
+    "分歧低吸",
+    "启动最强",
+    "先于",
+    "绕异动二波",
+    "低位1进2",
+    "波段二波",
+    "高低切",
+    "未标注",
+)
 DRAGON_IDENTITY = "总龙"
 DRAGON_STATES = ("候选", "确认", "公认总龙", "锚定/监管")
 

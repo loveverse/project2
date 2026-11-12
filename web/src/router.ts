@@ -2,13 +2,23 @@ import { createRouter, createWebHashHistory, type RouteRecordRaw } from 'vue-rou
 
 const routes: RouteRecordRaw[] = [
   { path: '/', redirect: '/stocks' },
-  { path: '/stocks', name: 'stocks', component: () => import('./views/stocks/index.vue'), meta: { title: '股票库 · 主工作台', sub: '全屏行情终端 · 缠论波段 · 数据状态', fullscreen: true } },
-  { path: '/cockpit', name: 'cockpit', component: () => import('./views/cockpit/index.vue'), meta: { title: '今日驾驶舱' } },
-  { path: '/portfolio', name: 'portfolio', component: () => import('./views/portfolio/index.vue'), meta: { title: '持仓页' } },
-  { path: '/learn', name: 'learn', component: () => import('./views/learn/index.vue'), meta: { title: '学习页' } },
-  { path: '/knowledge', name: 'knowledge', component: () => import('./views/knowledge/index.vue'), meta: { title: '短线知识库' } },
-  { path: '/backtest', name: 'backtest', component: () => import('./views/backtest/index.vue'), meta: { title: '回测页' } },
-  { path: '/review', redirect: '/cockpit' }
+  {
+    path: '/stocks',
+    name: 'stocks',
+    component: () => import('./views/stocks/index.vue'),
+    meta: {
+      title: '一体化工作台',
+      sub: '主线分组 · 行情终端 · 驾驶舱 · 回测 · 知识库',
+      fullscreen: true
+    }
+  },
+  { path: '/workbench', redirect: '/stocks' },
+  { path: '/cockpit', redirect: { path: '/stocks', query: { view: 'cockpit' } } },
+  { path: '/backtest', redirect: { path: '/stocks', query: { view: 'backtest' } } },
+  { path: '/learn', redirect: { path: '/stocks', query: { view: 'backtest' } } },
+  { path: '/knowledge', redirect: { path: '/stocks', query: { view: 'knowledge' } } },
+  { path: '/review', redirect: { path: '/stocks', query: { view: 'cockpit' } } },
+  { path: '/portfolio', redirect: { path: '/stocks', query: { panel: 'position' } } }
 ]
 
 export default createRouter({

@@ -14,7 +14,7 @@ import pandas as pd
 
 from qd.features.theme_view import parse_json
 from qd.strategies.base import Candidate, Strategy, StrategyContext, _flag, _num
-from qd.strategies.divergence import detect_divergence_second_wave
+from qd.strategies.dragon_reflux import detect_dragon_reflux
 
 _PEAK_BOARDS = (5, 6, 7)
 _MIN_HEADROOM = 10.0
@@ -51,12 +51,14 @@ class AnomalySecondWave(Strategy):
             strength = theme_strength.get(theme) or {}
             if _num(strength, "zt_count") < 5 or _num(strength, "max_board") < 2:
                 continue
-            setup = detect_divergence_second_wave(
+            setup = detect_dragon_reflux(
                 ctx, row, code, theme,
-                min_peak_boards=min(_PEAK_BOARDS),
-                max_drawdown=_MAX_DRAWDOWN,
-                max_shrink=_MAX_SHRINK,
-                min_support=60.0,
+                params={
+                    "min_peak_boards": min(_PEAK_BOARDS),
+                    "max_drawdown": _MAX_DRAWDOWN,
+                    "max_shrink": _MAX_SHRINK,
+                    "min_support": 60.0,
+                },
             )
             if setup is None or int(setup.get("peak_board") or 0) not in _PEAK_BOARDS:
                 continue
@@ -171,8 +173,11 @@ class AnomalySecondWave(Strategy):
     ) -> Candidate:
         theme = str(row.get("theme") or "")
         code = str(row["code"])
-        is_divergence = setup.get("mode") == "分歧低吸"
-        setup_name = "绕异动二波·分歧低吸" if is_divergence else "绕异动二波"
+        mode = str(setup.get("mode") or "")
+        is_divergence = mode in {
+            "分歧低吸", "龙头二波·分歧回流", "龙头让位二波", "二波真龙", "高低切",
+        } or ("回流" in mode or "分歧" in mode)
+        setup_name = mode if is_divergence else "绕异动二波"
         # 承接 30 + 异动空间 25 + 板高 20 + 缩量 15 + 题材强度 10
         support_part = min(100.0, max(0.0, support)) / 100.0 * 30.0
         headroom_part = min(1.0, max(0.0, headroom) / 20.0) * 25.0

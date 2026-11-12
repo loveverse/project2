@@ -7,7 +7,7 @@ from typing import Any
 
 import pandas as pd
 
-from qd.features.theme_view import attach_primary_theme, strength_view
+from qd.features.theme_view import attach_primary_theme, attach_recent_theme, strength_view
 from qd.store.db import Database
 from qd.strategies.base import StrategyContext
 
@@ -198,6 +198,8 @@ class MarketData:
     identity_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
     regulation_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
     theme_end_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
+    # 题材强度历史（≤当日切片后传给策略上下文，供启动判定与原龙头识别）
+    theme_strength_history: pd.DataFrame = field(default_factory=pd.DataFrame)
     v2_active: bool = False
     theme_end_by_id: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     theme_end_by_name: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
@@ -236,8 +238,8 @@ class MarketData:
         features = db.query(
             "SELECT date, code, name, close, open, high, low, preclose, pct_chg, amount, turnover, "
             "boards, is_zt, is_dt, is_broken, is_one_word, seal_quality, theme, industry, "
-            "anchor_relation, anchor_risk, is_st, official_seal_amount, official_first_seal, "
-            "official_boards, official_broken_times, pool_quality "
+            "theme_source, anchor_relation, anchor_risk, is_st, official_seal_amount, "
+            "official_first_seal, official_boards, official_broken_times, pool_quality "
             "FROM stock_daily_features WHERE date BETWEEN ? AND ? ORDER BY date",
             (window_start, end),
         )
@@ -340,6 +342,7 @@ class MarketData:
             themes = strength_view(strength, v2_lifecycle)
             features = attach_primary_theme(features, v2_membership)
             features = _apply_reason_theme(features, v2_reasons)
+            features = attach_recent_theme(features, v2_reasons)
             features = _enrich_features(features, v2_roles, v2_lifecycle, v2_mainline)
         else:
             # 旧口径：只读行业题材行，概念题材行不进入旧策略候选。
@@ -461,6 +464,7 @@ class MarketData:
             identity_by_date=identity_by_date,
             regulation_by_date=regulation_by_date,
             theme_end_by_date=theme_end_by_date,
+            theme_strength_history=v2_strength.copy() if v2_active else _EMPTY,
             v2_active=v2_active,
             theme_end_by_id=theme_end_by_id,
             theme_end_by_name=theme_end_by_name,
@@ -538,6 +542,13 @@ class MarketData:
             str(row["date"])[:10]: float(row.get("pct_chg") or 0.0)
             for row in self.index.to_dict("records")
         } if self.index is not None and not self.index.empty else {}
+        strength_history = self.theme_strength_history
+        if strength_history is not None and not strength_history.empty:
+            strength_history = strength_history[
+                strength_history["date"].astype(str).str[:10] <= date
+            ]
+        else:
+            strength_history = _EMPTY
         return StrategyContext(
             date=date,
             market=self.market.get(date, {}),
@@ -559,4 +570,5 @@ class MarketData:
             identity=self.identity_by_date.get(date, _EMPTY),
             theme_end=self.theme_end_by_date.get(date, _EMPTY),
             regulation=self.regulation_by_date.get(date, _EMPTY),
+            theme_strength_history=strength_history,
         )

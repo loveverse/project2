@@ -159,6 +159,154 @@ def test_legacy_view_filters_gem_star(tmp_db, monkeypatch):
     assert [c["code"] for c in result["candidates"]] == ["600000"]
 
 
+def _reflux_setup(**overrides) -> dict:
+    """龙头二波检测器的固定返回，避免选强测试重复搭行情。"""
+    setup = {
+        "mode": "龙头二波·分歧回流",
+        "quality": "A",
+        "size_mult": 0.85,
+        "peak_board": 3,
+        "pullback_days": 2,
+        "drawdown": 0.12,
+        "shrink": 0.60,
+        "pullback_low": 9.4,
+        "support": 60.0,
+        "incumbent_code": "600111",
+        "incumbent_regulated": False,
+        "height_exceeds_incumbent": False,
+        "is_relay": False,
+        "is_low_high_switch": False,
+        "resilience": 0.02,
+        "peer_degraded": False,
+        "theme_health": {"score": 70.0, "negative_feedback": False, "reason": "中军健康"},
+        "take_profit_mode": "trailing",
+        "reasons": ["题材启动：周期内6家涨停，最高4板", "首波3板后回调2日，回撤12%、缩量至60%"],
+    }
+    setup.update(overrides)
+    return setup
+
+
+def _run_reflux(db, monkeypatch, setup: dict | None, **seed_kw):
+    """buy_on_divergence=true 路径：检测器结果由 monkeypatch 固定。"""
+    _seed(db, mainline=True, role="先于", **seed_kw)
+    monkeypatch.setattr(daily_selection, "collect", lambda ctx, cfg=None: [])
+    monkeypatch.setattr(daily_selection, "detect_dragon_reflux", lambda *args, **kwargs: setup)
+    cfg = load_config()
+    cfg["strategies"]["daily_selection"]["buy_on_divergence"] = True
+    return select_daily_top(db, cfg, DATE)
+
+
+def test_dragon_reflux_candidate_is_selected(tmp_db, monkeypatch):
+    setup = _reflux_setup()
+    result = _run_reflux(tmp_db, monkeypatch, setup)
+
+    assert result["summary"]["buyable"] == 1
+    item = result["candidates"][0]
+    assert item["code"] == "600000"
+    assert item["setup"] == "龙头二波·分歧回流"
+    assert item["entry_mode"] == "open"
+    assert item["take_profit_mode"] == "trailing"
+    # 买点区间 -2%~+3%（10% 板涨停价 11，不触发 0.99 上限）
+    assert item["trigger_low"] == pytest.approx(9.8)
+    assert item["trigger_high"] == pytest.approx(10.3)
+    assert item["stop_price"] == pytest.approx(9.5)
+    assert item["target_price"] == pytest.approx(11.2)
+    assert item["max_hold"] == 8
+
+    meta = item["meta"]
+    assert meta["dragon_reflux_quality"] == "A"
+    assert meta["size_mult"] == pytest.approx(0.85)
+    assert meta["incumbent_code"] == "600111"
+    assert meta["incumbent_regulated"] is False
+    assert meta["height_exceeds_incumbent"] is False
+    assert meta["is_relay"] is False
+    assert meta["resilience"] == pytest.approx(0.02)
+    assert meta["peer_degraded"] is False
+    assert meta["theme_health"]["score"] == pytest.approx(70.0)
+    assert meta["setup"] == "龙头二波·分歧回流"
+    assert meta["divergence_setup"] == setup
+
+    raw_weak = min(0.05, 0.02 + item["score"] / 100 * 0.03)
+    raw_normal = max(0.10, min(0.25, 0.10 + (item["score"] - 50) / 50 * 0.15))
+    assert item["weak_hint"] == pytest.approx(round(raw_weak * 0.85, 4), abs=1e-4)
+    assert item["normal_hint"] == pytest.approx(round(raw_normal * 0.85, 4), abs=1e-4)
+    assert item["position_hint"] == pytest.approx(item["normal_hint"])
+
+    assert any("分歧日收盘选入，T+1 低吸，不追涨停一致" in r for r in item["reasons"])
+    assert any("二波不启动或跌破回调低点即止损" in r for r in item["risks"])
+
+
+def test_dragon_reflux_none_is_filtered(tmp_db, monkeypatch):
+    result = _run_reflux(tmp_db, monkeypatch, None)
+
+    assert result["candidates"] == []
+    assert result["summary"]["buyable"] == 0
+    assert result["block_reason"]
+
+
+def test_buy_on_divergence_false_keeps_legacy_path(tmp_db, monkeypatch):
+    def _unexpected(*args, **kwargs):
+        raise AssertionError("buy_on_divergence=false 不应调用龙头二波检测")
+
+    monkeypatch.setattr(daily_selection, "detect_dragon_reflux", _unexpected)
+    result = _run(tmp_db, monkeypatch, [_cand("600000")], mainline=True, role="板块龙")
+
+    item = result["candidates"][0]
+    assert item["meta"]["divergence"] is False
+    assert item["setup"] != "龙头二波·分歧回流"
+    assert item["entry_mode"] in ("auction", "limit_seal")
+
+
+def test_score_one_accepts_real_dragon_reflux():
+    """真实检测器接入：龙头让位二波经 _score_one 输出统一低吸与仓位系数。"""
+    from tests import test_dragon_reflux as reflux
+
+    history = reflux._base_history()
+    history[reflux.INC] = reflux._incumbent_hist(
+        [10.0, 10.0, 10.0, 10.0, 10.0, 10.5, 11.0, 11.6, 12.2, 13.0, 14.2, 15.2, 16.0, 13.9]
+    )
+    ctx = reflux._ctx(
+        history,
+        roles=pd.DataFrame([reflux._role()]),
+        identity=reflux._identity(),
+        regulation=reflux._regulation(),
+        strength=reflux._strength(),
+    )
+    row = ctx.features[ctx.features["code"] == reflux.CODE].iloc[0].to_dict()
+    settings = dict(load_config()["strategies"]["daily_selection"])
+    settings["buy_on_divergence"] = True
+
+    item = daily_selection._score_one(
+        ctx, row, reflux.THEME, "主线", 80.0, None,
+        reflux._identity().iloc[0].to_dict(), reflux._role(), {}, settings,
+    )
+
+    assert item is not None
+    assert item["setup"] == "龙头让位二波"
+    assert item["entry_mode"] == "open"
+    assert item["take_profit_mode"] == "trailing"
+    assert item["max_hold"] == 8
+    assert item["meta"]["dragon_reflux_quality"] in ("S", "A")
+    assert item["meta"]["is_relay"] is True
+    assert item["meta"]["incumbent_code"] == reflux.INC
+    assert item["meta"]["size_mult"] >= 0.85
+
+
+def test_trigger_range_for_dragon_reflux_setup():
+    low, high = plan_rules.trigger_range(10.0, "龙头二波·分歧回流", 0.10)
+    assert low == pytest.approx(9.8)
+    assert high == pytest.approx(10.3)
+
+    # 20cm 板同样限制在 +3%，不追高
+    low, high = plan_rules.trigger_range(10.0, "龙头让位二波", 0.20)
+    assert low == pytest.approx(9.8)
+    assert high == pytest.approx(10.3)
+
+    low, high = plan_rules.trigger_range(10.0, "二波真龙", 0.10)
+    assert low == pytest.approx(9.8)
+    assert high == pytest.approx(10.3)
+
+
 def test_trigger_range_by_setup_and_board_limit():
     low, high = plan_rules.trigger_range(10.0, "低位1进2", 0.10)
     assert low == pytest.approx(10.2)

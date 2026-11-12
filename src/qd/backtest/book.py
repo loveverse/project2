@@ -50,6 +50,13 @@ class Position:
     identities: str = ""
     dragon_state: str = ""
     exit_hint: str = ""
+    # 买入原因：记录候选入选时的评分依据、镜头与买点说明
+    buy_reason: str = ""
+    # 分批卖出明细：每次卖出（含部分卖出）追加一条
+    sell_fills: list[dict] = field(default_factory=list)
+    # 买入总额与买入费用（用于分摊每次卖出的成本）
+    buy_gross: float = 0.0
+    buy_fee: float = 0.0
 
 
 @dataclass
@@ -79,6 +86,10 @@ class ClosedTrade:
     identities: str = ""
     dragon_state: str = ""
     exit_hint: str = ""
+    # 买入原因：与 Position 保持一致，便于成交明细直接展示
+    buy_reason: str = ""
+    # 分批卖出明细（每笔卖出一条，batch 从 1 开始）
+    fills: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -114,6 +125,8 @@ class Book:
             return False
         self.cash -= gross + fee
         pos.buy_cost = gross + fee
+        pos.buy_gross = gross
+        pos.buy_fee = fee
         pos.cost_price = price
         pos.last_price = price
         pos.orig_shares = pos.shares
@@ -131,6 +144,37 @@ class Book:
         pos.sell_qty += shares
         pos.sell_gross += gross
         pos.sell_net += gross - fee
+        # 记录本次卖出明细（部分卖出也记录，batch 为该持仓第几次卖出）
+        orig_shares = int(pos.orig_shares) or int(shares)
+        cost_basis = pos.buy_cost * shares / orig_shares
+        pnl = (gross - fee) - cost_basis
+        pos.sell_fills.append(
+            {
+                "batch": len(pos.sell_fills) + 1,
+                "code": pos.code,
+                "name": pos.name,
+                "strategy": pos.strategy,
+                "stage": pos.stage,
+                "setup": pos.setup,
+                "theme": pos.theme,
+                "role": pos.role,
+                "buy_date": pos.buy_date,
+                "buy_price": pos.cost_price,
+                "buy_shares": pos.orig_shares,
+                "buy_amount": pos.cost_price * pos.orig_shares,
+                "buy_reason": pos.buy_reason,
+                "sell_date": sell_date,
+                "sell_price": price,
+                "shares": shares,
+                "sell_amount": gross,
+                "sell_fee": fee,
+                "cost_basis": cost_basis,
+                "pnl": pnl,
+                "ret": pnl / cost_basis if cost_basis > 0 else 0.0,
+                "hold_days": max(0, sell_idx - pos.buy_idx),
+                "reason": reason,
+            }
+        )
         if pos.shares > 0:
             return
         sell_avg = pos.sell_gross / pos.sell_qty if pos.sell_qty else price
@@ -162,6 +206,8 @@ class Book:
                 identities=pos.identities,
                 dragon_state=pos.dragon_state,
                 exit_hint=pos.exit_hint,
+                buy_reason=pos.buy_reason,
+                fills=list(pos.sell_fills),
             )
         )
         self.positions.pop(pos.code, None)

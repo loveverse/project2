@@ -1,4 +1,4 @@
-"""学习日报：情绪阶段、regime、生效参数、策略表现与最近变更（中文）。"""
+"""策略校准日报：情绪阶段、regime、生效参数、策略表现与最近变更（中文）。"""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def build_learning_report(db, cfg: dict[str, Any], date: str, write: bool = True
         "SELECT stage, samples, metrics_json FROM stage_profile WHERE version = ? ORDER BY stage", (version,)
     )
 
-    lines: list[str] = [f"# 学习日报 {date}", ""]
+    lines: list[str] = [f"# 策略校准日报 {date}", ""]
     lines += [
         "## 情绪阶段",
         f"- 阶段：**{market.get('stage', '未知')}**（原始 {market.get('raw_stage', '-')}，置信度 {market.get('confidence', '-')}）",

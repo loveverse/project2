@@ -237,6 +237,80 @@ def attach_primary_theme(
     return merged.drop(columns=["_v2_theme_id", "_v2_theme_name", "_v2_role"])
 
 
+def attach_recent_theme(
+    features: pd.DataFrame,
+    reasons: pd.DataFrame,
+    tolerance_days: int = 30,
+) -> pd.DataFrame:
+    """给当日没有 v2 归属的个股回填最近一次涨停主因题材。
+
+    行业映射（``theme_source=map/industry``）只说明股票属于哪个行业，不代表当下在炒这个
+    题材。用 ≤T 最近一次涨停主因题材写入 ``theme_recent/theme_recent_id``，供选强在
+    当日无 core 归属时使用，避免行业映射股被误挂到主线。
+    """
+    if features is None or features.empty:
+        return pd.DataFrame() if features is None else features.copy()
+    out = features.copy()
+    out["theme_recent"] = ""
+    out["theme_recent_id"] = ""
+    if (
+        reasons is None
+        or reasons.empty
+        or not {"date", "code", "primary_theme_name"}.issubset(reasons.columns)
+    ):
+        return out
+
+    left = out.copy()
+    left["_asof_date"] = pd.to_datetime(
+        left["date"].astype(str).str[:10], errors="coerce"
+    )
+    left["_asof_code"] = left["code"].astype(str).str.zfill(6)
+    right = reasons.copy()
+    right["_asof_date"] = pd.to_datetime(
+        right["date"].astype(str).str[:10], errors="coerce"
+    )
+    right["_asof_code"] = right["code"].astype(str).str.zfill(6)
+    right["_recent"] = right["primary_theme_name"].fillna("").astype(str).str.strip()
+    right["_recent_id"] = (
+        right["primary_theme_id"].fillna("").astype(str).str.strip()
+        if "primary_theme_id" in right.columns
+        else ""
+    )
+    right = right[right["_recent"].ne("") & right["_asof_date"].notna()]
+    if right.empty:
+        return out
+    right = right.sort_values("_asof_date", kind="stable")[
+        ["_asof_date", "_asof_code", "_recent", "_recent_id"]
+    ]
+    merged = pd.merge_asof(
+        left.sort_values("_asof_date", kind="stable"),
+        right,
+        on="_asof_date",
+        by="_asof_code",
+        direction="backward",
+        tolerance=pd.Timedelta(days=int(tolerance_days)),
+    )
+    v2_id = (
+        merged["theme_v2_id"].fillna("").astype(str)
+        if "theme_v2_id" in merged.columns
+        else pd.Series("", index=merged.index)
+    )
+    source = (
+        merged["theme_source"].fillna("").astype(str).str.lower()
+        if "theme_source" in merged.columns
+        else pd.Series("", index=merged.index)
+    )
+    mask = (
+        merged["_recent"].fillna("").astype(str).ne("")
+        & v2_id.eq("")
+        & source.isin(["", "map", "industry"])
+    )
+    merged.loc[mask, "theme_recent"] = merged.loc[mask, "_recent"]
+    merged.loc[mask, "theme_recent_id"] = merged.loc[mask, "_recent_id"]
+    merged = merged.drop(columns=["_asof_date", "_asof_code", "_recent", "_recent_id"])
+    return merged.sort_values(["date", "code"], kind="stable").reset_index(drop=True)
+
+
 def view_mainline(mainline: pd.DataFrame) -> pd.DataFrame:
     """主线表裁剪到策略需要的列；空输入返回空表。"""
     if mainline is None or mainline.empty:

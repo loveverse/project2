@@ -8,10 +8,12 @@ from datetime import date as date_type, timedelta
 import pandas as pd
 from fastapi import APIRouter, HTTPException, Query
 
-from qd.api.deps import get_database, resolve_date
+from qd.api.deps import get_database, resolve_date, resolve_live_date
 from qd.api.serializers import loads, records, row_dict
+from qd.features.theme_bars import build_theme_bars
 from qd.learn.regime import compute_regime
 from qd.store.repository import Repository
+from qd.utils.calendar import now_cn
 from qd.utils.symbols import board_of, normalize_code
 
 router = APIRouter(prefix="/api", tags=["market"])
@@ -37,34 +39,90 @@ CYCLE_FIELDS = [
 ]
 
 
-@router.get("/market/cycle")
-def market_cycle(date: str | None = Query(default=None)) -> dict:
-    db = get_database()
-    target = resolve_date(db, date)
-    if not target:
-        return {"date": "", "available": False, "stage": "混沌"}
-    df = db.query("SELECT * FROM market_daily WHERE date = ?", (target,))
-    if df.empty:
-        return {"date": target, "available": False, "stage": "混沌"}
-    market = row_dict(df.iloc[0])
-    regime = _regime_row(db, target)
-    indices = db.query(
-        "SELECT code, close, preclose, pct_chg, amount FROM index_bars "
+def _intraday_indices(db, target: str) -> list[dict]:
+    """当日盘中指数最新 tick；非当日、缺表或查询失败返回空列表交给日线回退。"""
+    if target != now_cn().date().isoformat():
+        return []
+    try:
+        rows = db.query(
+            "SELECT code, name, close, preclose, pct_chg FROM intraday_index "
+            "WHERE date = ? AND ts = (SELECT MAX(ts) FROM intraday_index WHERE date = ?)",
+            (target, target),
+        )
+    except Exception:  # noqa: BLE001 - 缺表/查询失败静默回退 index_bars
+        return []
+    if rows is None or rows.empty:
+        return []
+    order = {code: index for index, code in enumerate(INDEX_NAMES)}
+    items = []
+    for _, row in rows.iterrows():
+        code = str(row.get("code") or "")
+        raw_name = row.get("name")
+        name = "" if raw_name is None or pd.isna(raw_name) else str(raw_name).strip()
+        items.append({
+            "code": code,
+            "name": name or INDEX_NAMES.get(code, ""),
+            "close": row.get("close"),
+            "pct_chg": row.get("pct_chg"),
+            "amount": 0,
+        })
+    items.sort(key=lambda item: order.get(item["code"], len(order)))
+    return items
+
+
+def _bar_index_rows(frame) -> list[dict]:
+    """把 index_bars 查询结果转成接口结构；日线无名称，统一用 INDEX_NAMES 兜底。"""
+    return [
+        {
+            "code": str(row.get("code") or ""),
+            "name": INDEX_NAMES.get(str(row.get("code") or ""), ""),
+            "close": row.get("close"),
+            "pct_chg": row.get("pct_chg"),
+            "amount": row.get("amount"),
+        }
+        for _, row in frame.iterrows()
+    ]
+
+
+def _index_rows(db, target: str) -> list[dict]:
+    """指数行：官方日线优先，其次当日盘中 tick，最后回退最近日线。"""
+    bars = db.query(
+        "SELECT date, code, close, preclose, pct_chg, amount FROM index_bars "
         "WHERE date = (SELECT max(date) FROM index_bars WHERE date <= ?) "
         "AND code IN ('sh000001', 'sz399001', 'sz399006', 'sh000688') "
         "ORDER BY CASE code WHEN 'sh000001' THEN 0 WHEN 'sz399001' THEN 1 "
         "WHEN 'sz399006' THEN 2 ELSE 3 END",
         (target,),
     )
-    index_rows = []
-    for _, row in indices.iterrows():
-        index_rows.append({
-            "code": str(row.get("code") or ""),
-            "name": INDEX_NAMES.get(str(row.get("code") or ""), ""),
-            "close": row.get("close"),
-            "pct_chg": row.get("pct_chg"),
-            "amount": row.get("amount"),
-        })
+    # 官方日线已覆盖 target 当天：以日线为准，收盘后不再显示盘中最后一条
+    if not bars.empty and str(bars.iloc[0]["date"])[:10] == target:
+        return _bar_index_rows(bars)
+    rows = _intraday_indices(db, target)
+    if rows:
+        return rows
+    return _bar_index_rows(bars)
+
+
+@router.get("/market/cycle")
+def market_cycle(date: str | None = Query(default=None)) -> dict:
+    db = get_database()
+    target = resolve_live_date(db, date)
+    if not target:
+        return {
+            "date": "", "available": False, "stage": "混沌", "indices": _index_rows(db, ""),
+        }
+    df = db.query("SELECT * FROM market_daily WHERE date = ?", (target,))
+    if df.empty:
+        # 当日 market_daily 尚未生成（盘中 tick 场景）仍要返回指数，避免市场条空白
+        return {
+            "date": target,
+            "available": False,
+            "stage": "混沌",
+            "indices": _index_rows(db, target),
+        }
+    market = row_dict(df.iloc[0])
+    regime = _regime_row(db, target)
+    index_rows = _index_rows(db, target)
     return {
         "date": target,
         "available": True,
@@ -663,6 +721,16 @@ def theme_history(
         "rows": rows,
         "market_index": market_index,
     }
+
+
+@router.get("/themes/{theme}/bars")
+def theme_bars(
+    theme: str,
+    start: str | None = Query(default=None),
+    end: str | None = Query(default=None),
+) -> dict:
+    """主线分组板块指数 K 线：官方指数优先，缺失时按复盘分类成员等权合成。"""
+    return build_theme_bars(get_database(), theme, start, end)
 
 
 def _theme_member_codes(db, name: str, code: str) -> list[str]:

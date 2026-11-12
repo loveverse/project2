@@ -737,7 +737,7 @@ def portfolio_equity(
 
 
 # ---------------------------------------------------------------------------
-# 自适应校准、影子回测与学习日报
+# 自适应校准、影子回测与回测日报
 # ---------------------------------------------------------------------------
 @app.command("calibrate")
 def calibrate_cmd(
@@ -764,7 +764,7 @@ def learn_report(
     date: str = typer.Option("", help="报告日期 YYYY-MM-DD，默认最新交易日"),
     write: bool = typer.Option(True, help="是否写入 data/reports"),
 ) -> None:
-    """生成中文学习日报：情绪、regime、生效参数、策略表现与校准记录。"""
+    """生成中文回测日报：情绪、regime、生效参数、策略表现与校准记录。"""
     from qd.learn.report import build_learning_report
 
     cfg, db = _db()
@@ -776,6 +776,15 @@ def learn_report(
     typer.echo(result["text"])
     if result.get("path"):
         typer.echo(f"\n已写入 {result['path']}")
+
+
+@app.command("backtest-report")
+def backtest_report(
+    date: str = typer.Option("", help="报告日期 YYYY-MM-DD，默认最新交易日"),
+    write: bool = typer.Option(True, help="是否写入 data/reports"),
+) -> None:
+    """回测日报别名：与 learn-report 等价。"""
+    learn_report(date=date, write=write)
 
 
 @app.command("shadow")

@@ -10,13 +10,14 @@ import pandas as pd
 
 RUN_COLS = [
     "run_id", "created_at", "start_date", "end_date", "capital", "adaptive",
-    "params_json", "status", "metrics_json", "param_versions_json",
+    "params_json", "status", "metrics_json", "param_versions_json", "strategy_profile",
+    "strategy_version",
 ]
 TRADE_COLS = [
     "run_id", "seq", "code", "name", "strategy", "stage", "buy_date", "sell_date",
     "buy_price", "sell_price", "shares", "ret", "hold_days", "auction_quality",
     "param_version", "risk_amount", "reason", "theme_tier", "role", "theme_confidence",
-    "setup", "identities", "dragon_state", "exit_hint",
+    "setup", "identities", "dragon_state", "exit_hint", "buy_reason", "fills_json",
 ]
 EQUITY_COLS = ["run_id", "date", "equity", "cash", "market_value", "gross_exposure", "drawdown"]
 
@@ -59,6 +60,8 @@ def persist_run(db, cfg: dict, result: dict) -> None:
             result.get("param_versions") or {"default": result.get("param_version", "default")},
             ensure_ascii=False,
         ),
+        "strategy_profile": result.get("strategy_profile") or "",
+        "strategy_version": result.get("strategy_version") or "",
     }
     db.execute("DELETE FROM backtest_trades WHERE run_id = ?", (run_id,))
     db.execute("DELETE FROM backtest_equity WHERE run_id = ?", (run_id,))
@@ -93,6 +96,8 @@ def persist_run(db, cfg: dict, result: dict) -> None:
                 "identities": t.get("identities"),
                 "dragon_state": t.get("dragon_state"),
                 "exit_hint": t.get("exit_hint"),
+                "buy_reason": t.get("buy_reason") or "",
+                "fills_json": json.dumps(t.get("fills") or [], ensure_ascii=False, default=str),
             })
         db.upsert("backtest_trades", pd.DataFrame(rows), TRADE_COLS)
 

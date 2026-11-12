@@ -9,6 +9,7 @@ from qd.backtest import engine
 from qd.backtest.book import Book, Position
 from qd.backtest.broker import can_buy, limit_prices_of
 from qd.backtest.data import MarketData
+from qd.backtest.metrics import _setup_split
 from qd.config import load_config
 from qd.predict import daily_selection
 
@@ -208,3 +209,23 @@ def test_run_exits_staged_reduction(tmp_db):
     assert pos.shares == 300
     assert pos.broken_half_done is True
     assert book.closed == []
+
+
+def test_setup_split_covers_dragon_reflux_lenses():
+    trades = [
+        {"setup": "龙头让位二波", "ret": 0.05, "hold_days": 2},
+        {"setup": "龙头让位二波", "ret": -0.02, "hold_days": 4},
+        {"setup": "二波真龙", "ret": 0.10, "hold_days": 3},
+        {"setup": "龙头二波·分歧回流", "ret": -0.03, "hold_days": 1},
+    ]
+
+    split = _setup_split(trades)
+
+    assert list(split) == ["龙头让位二波", "二波真龙", "龙头二波·分歧回流"]
+    assert split["龙头让位二波"]["trades"] == 2
+    assert split["龙头让位二波"]["win_rate"] == pytest.approx(0.5)
+    assert split["龙头让位二波"]["avg_hold"] == pytest.approx(3.0)
+    assert split["二波真龙"]["trades"] == 1
+    assert split["二波真龙"]["win_rate"] == pytest.approx(1.0)
+    assert split["龙头二波·分歧回流"]["trades"] == 1
+    assert split["龙头二波·分歧回流"]["win_rate"] == pytest.approx(0.0)

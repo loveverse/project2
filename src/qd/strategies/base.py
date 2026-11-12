@@ -12,7 +12,7 @@ from typing import Any, Callable
 import pandas as pd
 
 from qd.features.ladder import first_seal_minutes
-from qd.features.theme_view import attach_primary_theme, parse_json, strength_view
+from qd.features.theme_view import attach_primary_theme, attach_recent_theme, parse_json, strength_view
 from qd.store.db import Database
 from qd.utils.symbols import limit_percent
 
@@ -108,6 +108,15 @@ def _text(value: Any) -> str:
     return str(value).strip()
 
 
+def _float_series(frame: pd.DataFrame, key: str) -> pd.Series:
+    """取数值列并填充 0；缺列时返回与索引对齐的全 0 序列。"""
+    if frame is None or frame.empty:
+        return pd.Series(dtype="float64")
+    if key not in frame.columns:
+        return pd.Series(0.0, index=frame.index, dtype="float64")
+    return pd.to_numeric(frame[key], errors="coerce").fillna(0.0)
+
+
 _SETUP_TIERS = ("主线", "启动", "确认")
 _LAST_SEAL_MINUTES = 14 * 60  # 14:00
 _MIN_SEAL_RATIO = 0.003
@@ -166,6 +175,13 @@ class StrategyContext:
     identity: pd.DataFrame = field(default_factory=pd.DataFrame)
     theme_end: pd.DataFrame = field(default_factory=pd.DataFrame)
     regulation: pd.DataFrame = field(default_factory=pd.DataFrame)
+    theme_strength_history: pd.DataFrame = field(default_factory=pd.DataFrame, repr=False)
+    _pullback_cache: dict[tuple[str, str, int], dict[str, Any]] = field(
+        default_factory=dict, repr=False
+    )
+    _health_cache: dict[tuple[str, str, int], dict[str, Any]] = field(
+        default_factory=dict, repr=False
+    )
 
     # -- 查询 ---------------------------------------------------------
     @property
@@ -475,6 +491,275 @@ class StrategyContext:
             return self.history_fn(code)
         return pd.DataFrame()
 
+    def _theme_strength_series(self, theme: str) -> pd.DataFrame:
+        """题材强度历史序列（≤T，按日期升序）；题材或历史缺失时返回空表。"""
+        frame = self.theme_strength_history
+        if frame is None or frame.empty or not theme:
+            return pd.DataFrame()
+        key = str(theme)
+        mask = pd.Series(False, index=frame.index)
+        for col in ("theme_name", "theme_id"):
+            if col in frame.columns:
+                mask |= frame[col].astype(str) == key
+        hit = frame[mask]
+        if hit.empty:
+            return pd.DataFrame()
+        if "date" in hit.columns:
+            target = str(self.date)[:10]
+            hit = hit[hit["date"].astype(str).str[:10] <= target]
+            hit = hit.sort_values("date", kind="stable")
+        return hit.reset_index(drop=True)
+
+    def theme_strength_row(self, theme: str) -> dict[str, Any]:
+        """取题材当日强度行；按 theme_name/theme_id 命中，找不到返回空字典。"""
+        series = self._theme_strength_series(theme)
+        if series.empty or "date" not in series.columns:
+            return {}
+        target = str(self.date)[:10]
+        hit = series[series["date"].astype(str).str[:10] == target]
+        return {} if hit.empty else hit.iloc[-1].to_dict()
+
+    def _cycle_start_date(self, theme: str) -> str:
+        """从 theme_role_daily 取该题材本轮周期起点；优先 cycle_start_date。"""
+        roles = self.theme_roles
+        if roles is None or roles.empty:
+            return ""
+        key = str(theme)
+        mask = pd.Series(False, index=roles.index)
+        for col in ("theme_id", "theme_name"):
+            if col in roles.columns:
+                mask |= roles[col].astype(str) == key
+        starts = []
+        for row in roles[mask].to_dict("records"):
+            value = _text(row.get("cycle_start_date")) or _text(row.get("theme_launch_date"))
+            if value:
+                starts.append(value[:10])
+        return max(starts) if starts else ""
+
+    def theme_launch_info(
+        self, theme: str, min_launch_zt: int = 5, min_persistence: int = 2
+    ) -> dict[str, Any]:
+        """判断题材是否完成批量启动；只用 ≤T 的强度历史。"""
+        empty = {
+            "ok": False,
+            "launch_date": "",
+            "launch_zt": 0,
+            "max_zt": 0,
+            "persistence": 0,
+            "has_20cm": False,
+            "zt_count": 0,
+            "max_board": 0,
+        }
+        series = self._theme_strength_series(theme)
+        if series.empty:
+            return empty
+        start = self._cycle_start_date(theme)
+        if start and "date" in series.columns:
+            cycle = series[series["date"].astype(str).str[:10] >= start]
+        else:
+            cycle = pd.DataFrame()
+        if cycle.empty:
+            cycle = series.tail(30)
+
+        zt_cycle = _float_series(cycle, "zt_count")
+        launch_zt = int(zt_cycle.max()) if len(zt_cycle) else 0
+        launch_date = ""
+        if len(zt_cycle) and "date" in cycle.columns:
+            launch_date = _text(cycle.loc[zt_cycle.idxmax(), "date"])[:10]
+        max_zt = int(_float_series(series, "zt_count").max())
+        has_20cm = bool((_float_series(cycle, "zt_20cm") > 0).any())
+        cycle_persistence = int(_float_series(cycle, "persistence").max())
+
+        today = self.theme_strength_row(theme)
+        if not today:
+            today = series.iloc[-1].to_dict()
+        persistence = int(_num(today, "persistence"))
+        zt_count = int(_num(today, "zt_count"))
+        max_board = int(_num(today, "max_board"))
+
+        ok = launch_zt >= min_launch_zt and (
+            has_20cm or cycle_persistence >= min_persistence
+        )
+        return {
+            "ok": ok,
+            "launch_date": launch_date,
+            "launch_zt": launch_zt,
+            "max_zt": max_zt,
+            "persistence": persistence,
+            "has_20cm": has_20cm,
+            "zt_count": zt_count,
+            "max_board": max_board,
+        }
+
+    def theme_member_codes(self, theme: str) -> list[str]:
+        """当日 features 中归属该题材的成员代码（去重、保序）。"""
+        frame = self.features
+        if frame is None or frame.empty or "code" not in frame.columns or not theme:
+            return []
+        key = str(theme)
+        mask = pd.Series(False, index=frame.index)
+        for col in ("theme", "theme_primary"):
+            if col in frame.columns:
+                mask |= frame[col].astype(str) == key
+        return frame.loc[mask, "code"].astype(str).drop_duplicates().tolist()
+
+    @staticmethod
+    def _hist_pullback(hist: pd.DataFrame, window: int) -> tuple[float, int, bool] | None:
+        """个股窗口回撤、窗口内跌停次数与 T 日涨停；历史不足返回 None。"""
+        if hist is None or hist.empty or len(hist) < window + 2:
+            return None
+        if "close" not in hist.columns:
+            return None
+        frame = hist.tail(window)
+        closes = pd.to_numeric(frame["close"], errors="coerce").dropna()
+        if len(closes) < 2:
+            return None
+        peak = float(closes.max())
+        drawdown = 1.0 - float(closes.iloc[-1]) / peak if peak > 0 else 0.0
+        drawdown = max(0.0, drawdown)
+        dt_count = (
+            int(
+                frame["is_dt"]
+                .map(lambda value: bool(value) if pd.notna(value) else False)
+                .sum()
+            )
+            if "is_dt" in frame.columns
+            else 0
+        )
+        last = frame.iloc[-1]
+        is_zt = bool(last.get("is_zt")) if pd.notna(last.get("is_zt")) else False
+        return drawdown, dt_count, is_zt
+
+    def theme_pullback_stats(self, theme: str, window: int = 5) -> dict[str, Any]:
+        """同题材成员截至 T 的窗口回撤与跌停统计；成员不足时返回 0 值。"""
+        cache_key = (str(self.date)[:10], str(theme), int(window))
+        cached = self._pullback_cache.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+
+        result: dict[str, Any] = {
+            "members": 0,
+            "median_drawdown": 0.0,
+            "mean_drawdown": 0.0,
+            "dt_count": 0,
+            "zt_count": 0,
+        }
+        drawdowns: list[float] = []
+        dt_total = 0
+        zt_total = 0
+        for code in self.theme_member_codes(theme):
+            stat = self._hist_pullback(self.hist(code), window)
+            if stat is None:
+                continue
+            drawdown, dt_count, is_zt = stat
+            drawdowns.append(drawdown)
+            dt_total += dt_count
+            zt_total += 1 if is_zt else 0
+        if drawdowns:
+            series = pd.Series(drawdowns, dtype="float64")
+            result = {
+                "members": len(drawdowns),
+                "median_drawdown": float(series.median()),
+                "mean_drawdown": float(series.mean()),
+                "dt_count": int(dt_total),
+                "zt_count": int(zt_total),
+            }
+        self._pullback_cache[cache_key] = result
+        return dict(result)
+
+    def _trend_member(self, theme: str, window: int) -> tuple[str, float, int]:
+        """取趋势龙/中军成员及其窗口回撤与跌停数；无可用数据时返回空。"""
+        roles = self.theme_roles
+        if (
+            roles is None
+            or roles.empty
+            or "code" not in roles.columns
+            or "role" not in roles.columns
+        ):
+            return "", 0.0, 0
+        key = str(theme)
+        mask = pd.Series(False, index=roles.index)
+        for col in ("theme_id", "theme_name"):
+            if col in roles.columns:
+                mask |= roles[col].astype(str) == key
+        hit = roles[mask]
+        if hit.empty:
+            return "", 0.0, 0
+        role_text = hit["role"].map(_text)
+        picked = hit[role_text.str.contains("趋势龙", na=False)]
+        if picked.empty:
+            picked = hit[role_text.str.contains("中军", na=False)]
+        if picked.empty:
+            return "", 0.0, 0
+        if "role_rank" in picked.columns:
+            picked = picked.sort_values("role_rank", kind="stable")
+        code = _text(picked.iloc[0].get("code"))
+        if not code:
+            return "", 0.0, 0
+        stat = self._hist_pullback(self.hist(code), window)
+        if stat is None:
+            return "", 0.0, 0
+        drawdown, dt_count, _ = stat
+        return code, drawdown, dt_count
+
+    def theme_health(self, theme: str, window: int = 5) -> dict[str, Any]:
+        """题材健康分与中军负反馈；缺表/缺成员时安全降级。"""
+        cache_key = (str(self.date)[:10], str(theme), int(window))
+        cached = self._health_cache.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+
+        stats = self.theme_pullback_stats(theme, window)
+        members = int(stats["members"])
+        zt_count = int(stats["zt_count"])
+        dt_count = int(stats["dt_count"])
+        median_drawdown = float(stats["median_drawdown"])
+        trend_code, trend_drawdown, trend_dt = self._trend_member(theme, window)
+        has_trend = bool(trend_code)
+
+        score = 60.0 + min(20.0, zt_count * 2.0) - min(20.0, dt_count * 5.0)
+        if has_trend and trend_drawdown <= 0.12:
+            score += 10.0
+        if has_trend and (trend_drawdown > 0.25 or trend_dt >= 2):
+            score -= 20.0
+        score = max(0.0, min(100.0, score))
+
+        tier = self.theme_tier(theme)
+        negative = bool(has_trend and (trend_dt >= 2 or trend_drawdown > 0.25))
+        if tier == "退潮" and zt_count < 3:
+            negative = True
+
+        if negative:
+            reasons = []
+            if has_trend and trend_dt >= 2:
+                reasons.append(f"中军窗口内跌停{trend_dt}次")
+            if has_trend and trend_drawdown > 0.25:
+                reasons.append(f"中军回撤{trend_drawdown:.0%}")
+            if tier == "退潮" and zt_count < 3:
+                reasons.append(f"题材退潮且涨停仅{zt_count}家")
+            reason = "中军负反馈：" + "、".join(reasons)
+        elif has_trend:
+            reason = f"中军健康：回撤{trend_drawdown:.0%}，跌停{trend_dt}次"
+        elif zt_count:
+            reason = f"缺少中军数据，按题材强度评分：涨停{zt_count}家"
+        else:
+            reason = "缺少题材强度数据"
+
+        result = {
+            "score": round(score, 2),
+            "members": members,
+            "zt_count": zt_count,
+            "dt_count": dt_count,
+            "median_drawdown": median_drawdown,
+            "trend_code": trend_code,
+            "trend_drawdown": trend_drawdown,
+            "trend_dt": trend_dt,
+            "negative_feedback": negative,
+            "reason": reason,
+        }
+        self._health_cache[cache_key] = result
+        return dict(result)
+
     # -- 构造 ---------------------------------------------------------
     @staticmethod
     def _query_or_empty(db: Database, sql: str, params: tuple) -> pd.DataFrame:
@@ -571,9 +856,17 @@ class StrategyContext:
         )
         dates = cal["date"].astype(str).tolist() if not cal.empty else [date]
         start = min(dates)
+        # 当日无 v2 归属的个股：回填最近一次涨停主因题材，避免行业映射股被误挂主线
+        recent_reasons = cls._query_or_empty(
+            db,
+            "SELECT date, code, primary_theme_id, primary_theme_name "
+            "FROM stock_limit_reason WHERE date BETWEEN ? AND ? ORDER BY date",
+            (start, date),
+        )
+        features = attach_recent_theme(features, recent_reasons)
         hist_all = db.query(
             "SELECT date, code, name, close, open, high, low, preclose, pct_chg, amount, "
-            "boards, is_zt, is_broken, is_one_word, seal_quality, theme, industry, "
+            "boards, is_zt, is_dt, is_broken, is_one_word, seal_quality, theme, industry, "
             "anchor_relation, anchor_risk, official_seal_amount, official_first_seal, "
             "official_boards, official_broken_times, pool_quality "
             "FROM stock_daily_features WHERE date BETWEEN ? AND ? ORDER BY date",
@@ -604,6 +897,14 @@ class StrategyContext:
             "WHERE date = ? ORDER BY score DESC",
             (date,),
         )
+        theme_strength_history = cls._query_or_empty(
+            db,
+            "SELECT date, theme_id, theme_name, zt_count, max_board, zt_20cm, "
+            "persistence, cycle_leader_code, cycle_leader_peak_boards, leader_reg_state, "
+            "zt_2, zt_3, zt_4plus, leader_code FROM theme_strength_daily "
+            "WHERE date BETWEEN ? AND ? ORDER BY date",
+            (start, date),
+        )
 
         return cls(
             date=date,
@@ -625,6 +926,7 @@ class StrategyContext:
             identity=identity,
             theme_end=theme_end,
             regulation=regulation,
+            theme_strength_history=theme_strength_history,
         )
 
 

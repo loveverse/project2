@@ -628,6 +628,46 @@ def test_second_wave_skips_exit_only_theme():
     assert SecondWave(ctx.config["strategies"]["second_wave"], ctx.config).generate(ctx) == []
 
 
+def test_second_wave_pullback_uses_dragon_reflux_mode(monkeypatch):
+    import qd.strategies.second_wave as module
+
+    fixed = {
+        "mode": "龙头二波·分歧回流",
+        "peak_board": 6,
+        "pullback_days": 4,
+        "drawdown": 0.2,
+        "shrink": 0.4,
+        "pullback_low": 15.0,
+        "trigger_zt": False,
+        "support": 70,
+        "take_profit_mode": "trailing",
+    }
+
+    def fake(ctx, row, code=None, theme=None, params=None):
+        return dict(fixed)
+
+    monkeypatch.setattr(module, "detect_dragon_reflux", fake)
+
+    today = _bar("600000", 15.5, boards=0, zt=False, pct=-2.0, amount=5e7, theme="机器人")
+    ctx = _ctx(
+        "修复",
+        [today],
+        [_v2_theme("机器人", "T_机器人", zt_count=5, max_board=6, leader_code="600000",
+                   leader_boards=6, persistence=5)],
+        mainline_rows=[_mainline("机器人", "T_机器人")],
+        lifecycle=[_lifecycle("600000", "二波启动", theme="机器人", theme_id="T_机器人",
+                              headroom=5.0, money=70.0)],
+    )
+    cands = SecondWave(ctx.config["strategies"]["second_wave"], ctx.config).generate(ctx)
+
+    assert len(cands) == 1
+    cand = cands[0]
+    assert cand.meta["mode"] == "龙头二波·分歧回流"
+    assert cand.setup == "龙头二波·分歧回流"
+    assert cand.setup != "波段二波"
+    assert cand.take_profit_mode == "trailing"
+
+
 def test_second_wave_first_yin_reversal():
     closes = [10.0] * 10 + [10.3, 10.6, 10.9, 11.2, 10.8, 11.4]
     pcts = [0.0] * 10 + [3.0, 3.0, 3.0, 3.0, -3.6, 5.5]

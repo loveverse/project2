@@ -15,6 +15,7 @@ import pandas as pd
 
 from qd.learn.guardrails import (
     clamp_params,
+    clamp_value,
     enough_samples,
     equity_returns,
     locked,
@@ -31,7 +32,9 @@ from qd.learn.params import (
     save_version,
 )
 from qd.learn.profile import build_stage_profile, persist_profile
+from qd.learn import versions as strategy_versions
 from qd.learn.weights import mix_expectancy, stage_weight_profile
+from qd.strategies.profiles import DEFAULT_PROFILE, resolve_strategy_profile
 
 CALIB_COLS = [
     "calib_id", "version", "created_at", "old_json", "new_json",
@@ -39,6 +42,10 @@ CALIB_COLS = [
 ]
 
 AGGRESSIVE_STAGES = ("修复", "启动", "发酵", "高潮", "分歧", "混沌")
+# 情绪校准直接作用的进攻阶段仓位上限
+ATTACK_STAGES = ("发酵", "高潮", "分歧")
+# 非选股子策略的控制项，不参与 score_min 调整
+NON_STRATEGY_KEYS = ("daily_selection", "resonance")
 
 
 # ---------------------------------------------------------------------------
@@ -101,6 +108,58 @@ def strategy_performance(trades: list[dict], as_of: str | None = None) -> dict[s
 # ---------------------------------------------------------------------------
 # 参数建议
 # ---------------------------------------------------------------------------
+def _calibration_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
+    """读取策略级校准开关，兼容顶层 strategy_calibration 与 daily_selection.calibration。"""
+    cal = (cfg or {}).get("strategy_calibration")
+    if not isinstance(cal, dict):
+        cal = ((cfg.get("strategies", {}) or {}).get("daily_selection", {}) or {}).get("calibration")
+    return cal if isinstance(cal, dict) else {}
+
+
+def sentiment_aggression(cfg: dict[str, Any], sentiment: dict[str, Any] | None) -> float:
+    """按情绪信号计算进攻强度倍数；无信号或校准关闭时为 1.0。"""
+    cal = _calibration_cfg(cfg)
+    if not cal.get("enabled", True) or not sentiment:
+        return 1.0
+    aggression = 1.0
+    if sentiment.get("height_break"):
+        aggression *= float(cal.get("height_break_aggression", 1.10))
+    if sentiment.get("promotion_break"):
+        aggression *= float(cal.get("promotion_break_extra", 1.05))
+    if sentiment.get("anomaly_30d_break"):
+        aggression *= float(cal.get("anomaly_break_extra", 1.10))
+    if sentiment.get("micro_weak"):
+        rate = sentiment.get("promotion_rate")
+        median = sentiment.get("promotion_median_5")
+        if rate is not None and median is not None and float(rate) < float(median):
+            aggression *= float(cal.get("weak_contraction", 0.90))
+    return round(aggression, 4)
+
+
+def sentiment_basis(sentiment: dict[str, Any] | None) -> str:
+    """生成中文情绪触发说明，写进校准依据。"""
+    if not sentiment:
+        return ""
+    parts: list[str] = []
+    if sentiment.get("height_break"):
+        parts.append(
+            f"高度突破（{int(sentiment.get('max_board') or 0)} 板 > 前 20 日 "
+            f"{int(sentiment.get('height_ceiling_20') or 0)} 板）"
+        )
+    if sentiment.get("promotion_break"):
+        rate = sentiment.get("promotion_rate")
+        median = sentiment.get("promotion_median_5")
+        if rate is not None and median is not None:
+            parts.append(f"晋级率抬升（{float(rate) * 100:.1f}% > 中位 {float(median) * 100:.1f}%）")
+        else:
+            parts.append("晋级率抬升")
+    if sentiment.get("anomaly_30d_break"):
+        parts.append("30 日绕异动后继续走强")
+    if sentiment.get("micro_weak"):
+        parts.append("微盘情绪转弱")
+    return "情绪信号：" + "；".join(parts) if parts else ""
+
+
 def propose_params(
     base: dict[str, Any],
     perf: dict[str, Any],
@@ -108,8 +167,9 @@ def propose_params(
     regime: dict[str, Any],
     cfg: dict[str, Any],
     max_change: float = 0.10,
+    sentiment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """基于表现与 regime 生成候选参数，所有数值变动受 ±max_change 限制。"""
+    """基于表现、regime 与情绪快照生成候选参数，所有数值变动受 ±max_change 限制。"""
     out = deepcopy(base)
     strategies = out.setdefault("strategies", {})
     for name, stats in (perf.get("strategies") or {}).items():
@@ -134,8 +194,7 @@ def propose_params(
             target = score_min * 1.05
         else:
             continue
-        limits = (score_min * (1 - max_change), score_min * (1 + max_change))
-        current["score_min"] = round(max(limits[0], min(limits[1], target)), 4)
+        current["score_min"] = round(clamp_value(score_min, target, max_change), 4)
 
     mult = regime_cap_multiplier(regime)
     if mult != 1.0:
@@ -144,9 +203,39 @@ def propose_params(
             if stage not in caps:
                 continue
             old = float(caps[stage])
-            target = old * mult
-            limits = (old * (1 - max_change), old * (1 + max_change))
-            caps[stage] = round(max(limits[0], min(limits[1], target)), 4)
+            caps[stage] = round(clamp_value(old, old * mult, max_change), 4)
+
+    # 情绪校准：高度突破/晋级率/绕异动提高进攻，微盘走弱收缩，均受 ±10% 限幅
+    sentiment = sentiment or {}
+    aggression = sentiment_aggression(cfg, sentiment)
+    if aggression > 1.0:
+        for name, values in strategies.items():
+            if name in NON_STRATEGY_KEYS or not isinstance(values, dict):
+                continue
+            if values.get("enabled") is False or "score_min" not in values:
+                continue
+            old = float(values["score_min"])
+            values["score_min"] = round(clamp_value(old, old * 0.95, max_change), 4)
+        caps = out.setdefault("stage_position_cap", {})
+        for stage in ATTACK_STAGES:
+            if stage not in caps:
+                continue
+            old = float(caps[stage])
+            caps[stage] = round(clamp_value(old, old * aggression, max_change), 4)
+    elif 0 < aggression < 1.0:
+        for name, values in strategies.items():
+            if name in NON_STRATEGY_KEYS or not isinstance(values, dict):
+                continue
+            if values.get("enabled") is False or "score_min" not in values:
+                continue
+            old = float(values["score_min"])
+            values["score_min"] = round(clamp_value(old, old * 1.05, max_change), 4)
+        caps = out.setdefault("stage_position_cap", {})
+        for stage in ATTACK_STAGES:
+            if stage not in caps:
+                continue
+            old = float(caps[stage])
+            caps[stage] = round(clamp_value(old, old * aggression, max_change), 4)
 
     out["stage_weights"] = deepcopy(stage_weights or {})
     out["meta"] = {
@@ -156,6 +245,13 @@ def propose_params(
             "height_state": (regime or {}).get("height_state"),
             "premium_state": (regime or {}).get("premium_state"),
             "amount_state": (regime or {}).get("amount_state"),
+        },
+        "sentiment": {
+            "height_break": bool(sentiment.get("height_break")),
+            "promotion_break": bool(sentiment.get("promotion_break")),
+            "anomaly_30d_break": bool(sentiment.get("anomaly_30d_break")),
+            "micro_weak": bool(sentiment.get("micro_weak")),
+            "aggression": aggression,
         },
     }
     return out
@@ -191,6 +287,29 @@ def _write_log(
     db.upsert("calibration_log", pd.DataFrame([row]), CALIB_COLS)
 
 
+def _load_sentiment(db, cfg: dict[str, Any], as_of: str, persist: bool) -> dict[str, Any]:
+    """读取当日情绪快照；缺失时现场构建，persist=False 时不落库。"""
+    try:
+        from qd.learn.sentiment_calibration import (
+            build_snapshot,
+            latest_snapshot,
+            persist_snapshot,
+        )
+
+        snapshot = latest_snapshot(db, as_of)
+        if snapshot and str(snapshot.get("date") or "")[:10] == as_of:
+            return snapshot
+        built = build_snapshot(db, cfg, as_of)
+        if persist:
+            try:
+                persist_snapshot(db, built)
+            except Exception:  # noqa: BLE001 - 快照落库失败不影响校准
+                pass
+        return built
+    except Exception:  # noqa: BLE001 - 快照模块异常时退化为空信号
+        return {}
+
+
 def calibrate(
     db,
     cfg: dict[str, Any],
@@ -210,6 +329,18 @@ def calibrate(
     as_of = str(as_of)[:10]
     if persist and locked(db):
         return {"applied": False, "reason": "参数已锁定", "version": active_version(db), "params": base_params or {}}
+
+    # 用户锁定的生效策略版本不再参与自动校准（persist=False 的回测内模拟可继续）
+    if persist:
+        active_sv = strategy_versions.active_strategy_version(db)
+        if active_sv and strategy_versions.get_version(db, active_sv).get("pinned"):
+            return {
+                "applied": False,
+                "reason": "当前生效策略版本已锁定，自动校准跳过",
+                "version": active_version(db),
+                "strategy_version": active_sv,
+                "params": base_params or {},
+            }
 
     market = db.query("SELECT * FROM market_daily WHERE date <= ? ORDER BY date", (as_of,))
     days = int(len(market))
@@ -234,19 +365,23 @@ def calibrate(
     weights = stage_weight_profile(perf.get("by_stage") or {}, max_change=0.10)
     regime = db.query("SELECT * FROM regime_daily WHERE date <= ? ORDER BY date DESC LIMIT 1", (as_of,))
     regime_row = {} if regime.empty else regime.iloc[0].to_dict()
+    sentiment = _load_sentiment(db, cfg, as_of, persist=persist)
 
-    candidate = propose_params(base, perf, weights, regime_row, cfg)
+    candidate = propose_params(base, perf, weights, regime_row, cfg, sentiment=sentiment)
     candidate = clamp_params(base, candidate, max_change=0.10)
     changes = param_changes(base, candidate)
     weights_changed = candidate.get("stage_weights") != base.get("stage_weights")
     if weights_changed:
         changes.append({"path": "stage_weights", "old": "旧画像", "new": "阶段权重画像", "rel_change": None})
     version = next_version(db, as_of) if persist else "v" + as_of.replace("-", "")
+    sentiment_note = sentiment_basis(sentiment)
     basis = (
         f"{as_of} 校准：成交 {len(rows)} 笔，交易日 {days}；"
         f"regime 高度={regime_row.get('height_state', '中')} 溢价={regime_row.get('premium_state', '中')}；"
         f"参数变动 {len(changes)} 项"
     )
+    if sentiment_note:
+        basis += "；" + sentiment_note
 
     if not changes:
         return {"applied": False, "reason": "参数无变化", "version": active_version(db), "samples": len(rows)}
@@ -281,6 +416,26 @@ def calibrate(
     if persist:
         save_version(db, version, candidate, status="active")
         persist_profile(db, version, profile, weights, as_of)
+        # 策略版本：自动校准生成生效版本；pinned 同名版本不会被覆盖（save_version 返回 0）
+        profile_name = str(cfg.get("strategy_profile") or DEFAULT_PROFILE)
+        _, profile_dict = resolve_strategy_profile(cfg, profile_name)
+        stats = _stats(rows)
+        strategy_versions.save_version(
+            db,
+            version,
+            profile_name,
+            str(profile_dict.get("label") or profile_name),
+            candidate,
+            {
+                "trades": int(stats.get("trades") or 0),
+                "win_rate": float(stats.get("win_rate") or 0.0),
+                "expectancy": float(stats.get("expectancy") or 0.0),
+                "max_drawdown": float(stats.get("max_drawdown") or 0.0),
+            },
+            source="calibration",
+            note=f"{as_of} 自动校准",
+            status="active",
+        )
         _write_log(db, version, base, candidate, basis, len(rows), shadow, mode, as_of=as_of)
 
     return {
@@ -293,6 +448,7 @@ def calibrate(
         "shadow": shadow,
         "stage_weights": weights,
         "profile_date": profile.get("date"),
+        "sentiment": sentiment,
     }
 
 
