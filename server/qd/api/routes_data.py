@@ -87,6 +87,7 @@ def status() -> dict:
             "bad_trading_days": coverage_report["bad_days"],
             "count": len(bars_missing),
         },
+        "startup_sync": _startup_state(db),
     }
 
 
@@ -394,6 +395,19 @@ def _now() -> str:
     return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _startup_state(db) -> dict:
+    """启动自检状态：统一走 startup_sync_state，无记录时为 idle。"""
+    from qd.sync.startup_sync import startup_sync_state
+
+    return startup_sync_state(db)
+
+
+def _startup_cancelled() -> bool:
+    """启动自检的取消判定：停止接口与 lifespan 提交的任务共用同一标记。"""
+    state = jobs.get("startup_sync")
+    return bool(state is not None and state.cancel_requested)
+
+
 def _safe_sync(fn):
     """新数据同步失败不阻塞既有日线/特征任务。"""
     try:
@@ -468,6 +482,31 @@ def sync_job(job_id: str) -> dict:
         "progress": progress,
         "result": progress.get("result", {}),
     }
+
+
+@router.get("/startup-sync")
+def startup_sync() -> dict:
+    """启动自检状态；进程内有同名任务时附带 job_status 供抽屉区分在跑与残留。"""
+    db = get_database()
+    body = _startup_state(db)
+    state = jobs.get("startup_sync")
+    if state is not None:
+        body["job_status"] = state.status
+    return body
+
+
+@router.post("/startup-sync/stop")
+def startup_sync_stop() -> dict:
+    """请求停止启动自检：置进程内取消标记并把状态文案改为“已请求停止”。"""
+    db = get_database()
+    from qd.sync.startup_sync import STATE_KEY
+
+    if not jobs.request_cancel("startup_sync"):
+        raise HTTPException(status_code=409, detail="启动自检未在运行")
+    current = _startup_state(db)
+    current["message"] = "已请求停止"
+    db.set_state(STATE_KEY, json.dumps(current, ensure_ascii=False), _now())
+    return {"accepted": True}
 
 
 @router.post("/sync")
@@ -596,6 +635,17 @@ def sync(payload: DataSyncRequest) -> dict:
             }
 
         return _start_data_job(db, "minute_archive", _run, job_id)
+    elif scope == "startup":
+        from qd.sync.startup_sync import claim_startup_lock, run_startup_sync
+
+        # 单飞占位：与 lifespan 自动启动共用同一把锁，已有自检在跑直接 409
+        if not claim_startup_lock(db):
+            raise HTTPException(status_code=409, detail="启动自检已在运行")
+
+        def _run() -> dict:
+            return run_startup_sync(db, cfg, should_stop=_startup_cancelled)
+
+        return _start_data_job(db, "startup", _run, "startup_sync")
     else:
         raise HTTPException(status_code=400, detail=f"未知同步范围: {scope}")
     if not notes:

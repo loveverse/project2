@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
-from qd.api import deps
+from qd.api import deps, jobs
 from qd.api.app import create_app
 from qd.config import load_config
+from qd.utils.calendar import now_cn
 
 
 @pytest.fixture()
@@ -20,9 +22,12 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr("qd.api.deps.load_config", lambda: cfg)
     deps.get_config.cache_clear()
     deps._READY.clear()
+    # 启动自检任务在进程内单例（job_id 固定），逐用例清理避免串味
+    jobs._JOBS.pop("startup_sync", None)
     try:
         yield TestClient(create_app())
     finally:
+        jobs._JOBS.pop("startup_sync", None)
         deps.get_config.cache_clear()
         deps._READY.clear()
 
@@ -125,3 +130,39 @@ def test_concurrent_reads_do_not_conflict(client):
     with ThreadPoolExecutor(max_workers=8) as pool:
         codes = list(pool.map(hit, paths * 4))
     assert all(code == 200 for code in codes), codes
+
+
+def test_startup_sync_state_starts_idle(client):
+    body = client.get("/api/data/startup-sync").json()
+    assert body["status"] == "idle"
+    # 数据抽屉直接读 /api/data/status 里的同一份状态
+    assert client.get("/api/data/status").json()["startup_sync"]["status"] == "idle"
+
+
+def test_health_reports_startup_sync(client):
+    body = client.get("/api/health").json()
+    assert body["startup_sync"]["status"] == "idle"
+
+
+def _mark_startup_running() -> None:
+    stamp = now_cn().strftime("%Y-%m-%d %H:%M:%S")
+    deps.get_database().set_state(
+        "startup_sync", json.dumps({"status": "running", "started_at": stamp}), stamp
+    )
+
+
+def test_startup_sync_stop_without_job_conflicts(client):
+    resp = client.post("/api/data/startup-sync/stop")
+
+    assert resp.status_code == 409
+
+
+def test_startup_scope_conflicts_when_already_running(client):
+    # 已处于 6 小时内的 running：claim 失败直接 409，不会真的触发回补
+    _mark_startup_running()
+
+    resp = client.post("/api/data/sync", json={"scope": "startup"})
+
+    assert resp.status_code == 409
+    assert "启动自检" in resp.json()["detail"]
+    assert jobs.get("startup_sync") is None

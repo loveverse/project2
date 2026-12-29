@@ -244,6 +244,7 @@ def _step_basic(db: Database) -> dict:
 
 def _step_daily(
     db: Database,
+    cfg: dict,
     start: str,
     target: str,
     progress: Callable[[dict], None] | None = None,
@@ -256,7 +257,14 @@ def _step_daily(
     from qd.sync import daily_sync as ds
     from qd.sync import history_sync as hs
 
-    result = hs.sync_history(db, start, target, progress=progress, should_stop=should_stop)
+    section = _section(cfg)
+    result = hs.sync_history(
+        db, start, target,
+        batch_codes=int(section.get("batch_codes") or 100),
+        workers=int(section.get("workers") or 8),
+        progress=progress,
+        should_stop=should_stop,
+    )
     if isinstance(result, dict):
         if result.get("stopped"):
             return {"written": int(result.get("written") or 0), "stopped": True}
@@ -269,6 +277,7 @@ def _step_daily(
 
 def _step_adj_factors(
     db: Database,
+    cfg: dict,
     start: str,
     target: str,
     progress: Callable[[dict], None] | None = None,
@@ -277,7 +286,14 @@ def _step_adj_factors(
     """复权因子按缺失对回补，与日线同轮完成“因子联动”。"""
     from qd.sync import history_sync as hs
 
-    return hs.sync_adj_factors(db, start, target, progress=progress, should_stop=should_stop)
+    section = _section(cfg)
+    return hs.sync_adj_factors(
+        db, start, target,
+        batch_codes=int(section.get("batch_codes") or 100),
+        workers=int(section.get("workers") or 8),
+        progress=progress,
+        should_stop=should_stop,
+    )
 
 
 def _step_indices(db: Database, start: str, target: str) -> dict:
@@ -384,12 +400,12 @@ def run_startup_sync(
         ("calendar", lambda: _step_calendar(db, target)),
         ("basic", lambda: _step_basic(db)),
         ("daily", lambda: _step_daily(
-            db, start, target,
+            db, cfg, start, target,
             progress=_sub_progress(db, progress, "daily", "日线", started_at),
             should_stop=should_stop,
         )),
         ("adj_factors", lambda: _step_adj_factors(
-            db, start, target,
+            db, cfg, start, target,
             progress=_sub_progress(db, progress, "adj_factors", "复权因子", started_at),
             should_stop=should_stop,
         )),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -28,6 +29,42 @@ from qd.logging import get_logger
 log = get_logger("api")
 
 
+def _startup_sync_enabled(cfg: dict) -> bool:
+    """启动自检开关：配置项默认开启，环境变量 ``QD_STARTUP_SYNC=0/false/off`` 强制关闭。"""
+    if os.environ.get("QD_STARTUP_SYNC", "").strip().lower() in ("0", "false", "off"):
+        return False
+    return bool((cfg.get("startup_sync") or {}).get("enabled", True))
+
+
+def _start_startup_sync() -> None:
+    """后台提交启动自检：占位成功才起任务，任何异常只记日志，绝不阻断 API 启动。"""
+    try:
+        cfg = get_config()
+        if not _startup_sync_enabled(cfg):
+            log.info("启动自检已在配置或环境变量中关闭，跳过")
+            return
+        from qd.api import jobs
+        from qd.api.routes_data import _startup_cancelled
+        from qd.sync.startup_sync import claim_startup_lock, run_startup_sync
+
+        db = get_database()
+        if not claim_startup_lock(db):
+            log.info("已有启动自检在运行，跳过")
+            return
+
+        def runner() -> dict:
+            try:
+                return run_startup_sync(db, get_config(), progress=None, should_stop=_startup_cancelled)
+            except Exception:  # noqa: BLE001 - 自检失败只落日志，不影响 API
+                log.warning("启动自检执行失败", exc_info=True)
+                return {"status": "failed"}
+
+        jobs.submit("startup_sync", "startup_sync", runner)
+        log.info("启动自检已提交后台执行")
+    except Exception:  # noqa: BLE001 - 自检提交失败不阻塞启动
+        log.warning("启动自检提交失败", exc_info=True)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from qd.scheduler import scheduler_enabled, shutdown_scheduler, start_scheduler
@@ -41,6 +78,7 @@ async def lifespan(app: FastAPI):
 
     if scheduler_enabled():
         start_scheduler(get_config())
+    _start_startup_sync()
     yield
     shutdown_scheduler()
 
@@ -95,6 +133,7 @@ def create_app() -> FastAPI:
         ready = bool(latest["market"])
         from qd.scheduler import scheduler_info
         from qd.sync.intraday_sync import latest_intraday, market_status
+        from qd.sync.startup_sync import startup_sync_state
 
         intraday_row = latest_intraday(db)
         intraday = {
@@ -116,6 +155,7 @@ def create_app() -> FastAPI:
             "latest": latest,
             "intraday": intraday,
             "scheduler": scheduler_info(),
+            "startup_sync": startup_sync_state(db),
             "last_jobs": last_jobs,
         }
 

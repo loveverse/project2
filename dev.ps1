@@ -4,10 +4,12 @@ param(
   [int]$AdminPort = 5173,
   [switch]$BackendOnly,
   [switch]$FrontendOnly,
-  [switch]$Stop
+  [switch]$Stop,
+  [switch]$SkipStartupSync
 )
 
 $ErrorActionPreference = 'Stop'
+if ($SkipStartupSync) { $env:QD_STARTUP_SYNC = '0' }
 $root = $PSScriptRoot
 $devDir = Join-Path $root '.dev'
 $pidFile = Join-Path $devDir 'pids.json'
@@ -153,6 +155,7 @@ try {
   Write-Host " 接口文档:   http://127.0.0.1:$BackendPort/docs"
   Write-Host " 前端地址:   $adminUrl"
   Write-Host " 后端日志:   .dev\backend.log / .dev\backend.err.log"
+  Write-Host " 启动自检:   $(if ($SkipStartupSync) { '已跳过' } else { '开启' })"
   Write-Host ' 停止服务:   当前控制台按 Ctrl+C，或另开终端 pnpm run dev:stop'
   Write-Host '============================================================' -ForegroundColor Green
   Write-Host ''

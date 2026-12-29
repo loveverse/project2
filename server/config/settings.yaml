@@ -59,6 +59,13 @@ schedule:
   # 归档逐只请求间隔（秒），腾讯分钟线约 600 次/入口后限流，0.2 秒可平稳跑完全市场
   minute_archive_interval: 0.2
 
+# 启动自检：后端启动时在后台扫描全链路数据缺口并按固定顺序回补（QD_STARTUP_SYNC=0 可关闭）
+startup_sync:
+  enabled: true
+  start: "2023-01-01"
+  workers: 8
+  batch_codes: 100
+
 trading:
   initial_cash: 100000
 
