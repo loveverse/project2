@@ -5,6 +5,7 @@ from __future__ import annotations
 import bisect
 import json
 from datetime import datetime, timedelta, timezone
+from typing import Callable
 
 import pandas as pd
 
@@ -378,12 +379,17 @@ def sync_history(
     progress_key: str | None = None,
     workers: int = 8,
     timeout: float = 10.0,
-) -> int:
+    should_stop: Callable[[], bool] | None = None,
+) -> int | dict:
     """按“股票 × 交易日”缺口回补全 A 日线（含北交所），支持断点与进度回调。
 
     AkShare 为主；沪深缺口若仍缺失则用 Baostock 兜底。按 batch_codes 分批拉取并
     立即写入数据库，任何一批失败或进程中断都不会丢失已完成批次；再次执行时
     ``_gap_ranges`` 只会识别剩余缺口，从而实现断点续传。
+
+    ``should_stop`` 在每个批次开始处检查，为真时跳出循环并返回
+    ``{"written": 已写入行数, "stopped": True, ...}``；不传时仍返回写入行数（int），
+    保持原有返回结构。
     """
     default_start, default_end = default_history_range(db)
     start = str(start or default_start)[:10]
@@ -438,8 +444,13 @@ def sync_history(
     pending = list(gaps.items())
     batches = [pending[i:i + batch_size] for i in range(0, len(pending), batch_size)]
     processed = 0
+    stopped = False
 
     for batch_idx, batch in enumerate(batches, 1):
+        if should_stop is not None and should_stop():
+            stopped = True
+            log.info("历史缺口批次 %s/%s 前收到停止请求，已写入 %s 行", batch_idx, len(batches), written)
+            break
         batch_gaps = dict(batch)
 
         def _on_progress(
@@ -487,13 +498,17 @@ def sync_history(
         )
 
     # AkShare 失败/北交所以外的缺口用 Baostock 兜底，同样分批写库
-    if provider != "baostock":
+    if provider != "baostock" and not stopped:
         remaining = _gap_ranges(db, list(gaps), start, end)
         fallback = [code for code in remaining if board_of(code) != "bj"]
         fallback_batches = [
             fallback[i:i + batch_size] for i in range(0, len(fallback), batch_size)
         ]
         for idx, chunk in enumerate(fallback_batches, 1):
+            if should_stop is not None and should_stop():
+                stopped = True
+                log.info("Baostock 兜底批次 %s/%s 前收到停止请求", idx, len(fallback_batches))
+                break
             chunk_gaps = {code: remaining[code] for code in chunk}
             try:
                 fallback_df = baostock_daily.daily_many(chunk, start, end)
@@ -512,6 +527,18 @@ def sync_history(
             _emit()
             log.info("Baostock 兜底批次 %s/%s 完成，累计写入 %s 行", idx, len(fallback_batches), written)
 
+    if stopped:
+        state.update({
+            "stage": "daily_bars",
+            "done": processed,
+            "total": len(gaps),
+            "written": written,
+            "message": f"已停止，写入 {written} 行",
+        })
+        _emit()
+        log.info("历史日线回补已停止：%s 行（%s → %s）", written, start, end)
+        return {"written": written, "stopped": True, "start": start, "end": end}
+
     final_gaps = _gap_ranges(db, codes, start, end)
     fill_bj_list_dates(db)
     state.update({
@@ -527,8 +554,17 @@ def sync_history(
     return written
 
 
-def sync_pools_range(db: Database, start: str, end: str, progress=None) -> dict:
-    """遍历交易日逐日回补官方池；官方池不可用时用 daily_bars 派生。"""
+def sync_pools_range(
+    db: Database,
+    start: str,
+    end: str,
+    progress=None,
+    should_stop: Callable[[], bool] | None = None,
+) -> dict:
+    """遍历交易日逐日回补官方池；官方池不可用时用 daily_bars 派生。
+
+    ``should_stop`` 在每日开始处检查，为真时跳出并在结果里带 ``stopped: True``。
+    """
     from qd.sync.daily_sync import sync_pools
 
     start, end = str(start)[:10], str(end)[:10]
@@ -542,7 +578,12 @@ def sync_pools_range(db: Database, start: str, end: str, progress=None) -> dict:
         days = [str(d)[:10] for d in cal["date"].tolist()]
 
     totals: dict[str, int] = {}
+    stopped = False
     for idx, date in enumerate(days, 1):
+        if should_stop is not None and should_stop():
+            stopped = True
+            log.info("池回补在 %s 前收到停止请求", date)
+            break
         counts = sync_pools(db, date)
         for table, n in counts.items():
             totals[table] = totals.get(table, 0) + int(n or 0)
@@ -558,7 +599,10 @@ def sync_pools_range(db: Database, start: str, end: str, progress=None) -> dict:
         if idx % 5 == 0 or idx == len(days):
             log.info("池回补进度 %s/%s (%s)", idx, len(days), date)
     log.info("池回补完成 %s → %s：%s", start, end, totals)
-    return {"start": start, "end": end, "days": len(days), "rows": totals}
+    result = {"start": start, "end": end, "days": len(days), "rows": totals}
+    if stopped:
+        result["stopped"] = True
+    return result
 
 
 def sync_adj_factors(
@@ -571,11 +615,13 @@ def sync_adj_factors(
     progress_key: str | None = None,
     workers: int = 8,
     batch_codes: int = 100,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict:
     """补后复权累计因子；增量可传 recent_days 只更新最近窗口。
 
     factor = hfq_close / raw_close，因此 hfq = raw * factor，qfq = raw * factor / latest_factor。
     按 batch_codes 分批拉取并立即写库，中断后再次执行只处理剩余缺失因子。
+    ``should_stop`` 在每个批次开始处检查，为真时跳出、跳过失败标记，并在结果里带 ``stopped: True``。
     """
     default_start, default_end = default_history_range(db)
     start = str(start or default_start)[:10]
@@ -665,8 +711,14 @@ def sync_adj_factors(
     batch_size = max(1, int(batch_codes or 100))
     batches = [all_codes[i:i + batch_size] for i in range(0, len(all_codes), batch_size)]
     processed = 0
+    stopped = False
 
     for batch_idx, batch in enumerate(batches, 1):
+        if should_stop is not None and should_stop():
+            stopped = True
+            log.info("复权因子批次 %s/%s 前收到停止请求，已写入 %s 行", batch_idx, len(batches), written)
+            break
+
         def _on_progress(
             done: int, total_codes: int, code: str, base: int = processed, idx: int = batch_idx
         ) -> None:
@@ -720,6 +772,11 @@ def sync_adj_factors(
         missing_codes[i:i + batch_size] for i in range(0, len(missing_codes), batch_size)
     ]
     for idx, chunk in enumerate(fallback_batches, 1):
+        if should_stop is not None and should_stop():
+            stopped = True
+            log.info("Baostock 因子批次 %s/%s 前收到停止请求", idx, len(fallback_batches))
+            break
+
         def _fallback_progress(
             done: int, total_codes: int, code: str, bidx: int = idx
         ) -> None:
@@ -755,7 +812,8 @@ def sync_adj_factors(
 
     failed_pairs = [pair for pair in pairs if pair not in got]
     failed = 0
-    if failed_pairs:
+    # 被停止时不把未拉取的对标成 failed，留给下次续跑
+    if failed_pairs and not stopped:
         failed_df = pd.DataFrame(failed_pairs, columns=["code", "date"])
         failed_df["factor"] = None
         failed_df["source"] = "provider"
@@ -766,14 +824,17 @@ def sync_adj_factors(
         "done": state.get("total", 0),
         "written": written,
         "failed": failed,
-        "message": f"因子完成，写入 {written}，失败 {failed}",
+        "message": f"因子完成，写入 {written}，失败 {failed}" if not stopped else f"已停止，写入 {written}",
     })
     _emit()
     log.info("复权因子 %s → %s：写入 %s，失败 %s", start, end, written, failed)
-    return {
+    result = {
         "written": written,
         "failed": failed,
         "missing_pairs": len(pairs),
         "start": start,
         "end": end,
     }
+    if stopped:
+        result["stopped"] = True
+    return result
