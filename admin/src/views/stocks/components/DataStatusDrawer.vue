@@ -23,7 +23,37 @@ const syncMode = ref('')
 const job = ref<any | null>(null)
 const syncNote = ref('')
 const syncError = ref('')
+const startupSync = ref<any>({})
+const startupSyncLoading = ref(false)
+const startupStopping = ref(false)
 let pollTimer: number | undefined
+let startupTimer: number | undefined
+
+const startupStatus = computed(() => String(startupSync.value?.status || 'idle'))
+
+const startupStatusText = computed(() => {
+  const map: Record<string, string> = {
+    idle: '未运行',
+    running: '自检中',
+    partial: '部分完成',
+    done: '已完成',
+    cancelled: '已取消',
+    failed: '失败'
+  }
+  return map[startupStatus.value] || startupStatus.value || '未运行'
+})
+
+const startupErrorText = computed(() => {
+  const text = String(startupSync.value?.error || '')
+  return text.length > 180 ? `${text.slice(0, 180)}…` : text
+})
+
+const startupPct = computed(() => {
+  const total = Number(startupSync.value?.total || 0)
+  const done = Number(startupSync.value?.done || 0)
+  if (!total || total <= 0) return 0
+  return Math.max(0, Math.min(100, Math.round((done / total) * 100)))
+})
 
 const coverageSummary = computed(() => coverage.value?.summary || status.value?.coverage?.daily || {})
 const badDays = computed<any[]>(() => coverage.value?.bad_days || status.value?.coverage?.bad_days || [])
@@ -38,17 +68,77 @@ const dataDate = computed(() =>
 async function loadStatus() {
   statusLoading.value = true
   statusError.value = ''
+  startupSyncLoading.value = true
   try {
-    const [statusData, coverageData] = await Promise.all([
+    const [statusData, coverageData, startupData] = await Promise.all([
       api.get('/api/data/status'),
-      api.get('/api/data/coverage')
+      api.get('/api/data/coverage'),
+      // 启动自检状态单独取，失败不影响覆盖状态展示
+      api.get('/api/data/startup-sync').catch(() => null)
     ])
     status.value = statusData
     coverage.value = coverageData
+    if (startupData) startupSync.value = startupData
   } catch (e: any) {
     statusError.value = e?.message || '覆盖状态加载失败'
   } finally {
     statusLoading.value = false
+    startupSyncLoading.value = false
+  }
+  syncStartupPolling()
+}
+
+function startupBadgeClass(value?: string) {
+  const state = String(value || 'idle')
+  if (state === 'running') return 'badge warn'
+  if (state === 'done') return 'badge success'
+  if (state === 'partial') return 'badge warn'
+  if (state === 'failed' || state === 'cancelled') return 'badge danger'
+  return 'badge muted'
+}
+
+function stopStartupPolling() {
+  if (startupTimer) {
+    window.clearInterval(startupTimer)
+    startupTimer = undefined
+  }
+}
+
+async function pollStartupSync() {
+  try {
+    const data = await api.get('/api/data/startup-sync')
+    startupSync.value = data
+  } catch {
+    stopStartupPolling()
+    return
+  }
+  if (String(startupSync.value?.status || '') === 'running') return
+  // 自检结束后停止轮询，并刷新覆盖状态
+  stopStartupPolling()
+  await loadStatus()
+}
+
+function syncStartupPolling() {
+  if (startupStatus.value !== 'running') {
+    stopStartupPolling()
+    return
+  }
+  if (startupTimer) return
+  startupTimer = window.setInterval(() => void pollStartupSync(), 2500)
+}
+
+async function stopStartupSync() {
+  if (startupStopping.value) return
+  startupStopping.value = true
+  syncError.value = ''
+  syncNote.value = ''
+  try {
+    await api.post('/api/data/startup-sync/stop')
+    syncNote.value = '已请求停止启动自检，当前批次结束后生效'
+  } catch (e: any) {
+    syncError.value = e?.message || '停止启动自检失败'
+  } finally {
+    startupStopping.value = false
   }
 }
 
@@ -212,6 +302,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   stopPolling()
+  stopStartupPolling()
 })
 </script>
 
@@ -235,6 +326,31 @@ onBeforeUnmount(() => {
         style="border-color: rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.08); color: #bae6fd"
       >
         {{ syncNote }}
+      </div>
+
+      <div class="startup-sync-box">
+        <div class="chips" style="margin-bottom: 8px; align-items: center">
+          <span class="tiny muted">启动自检</span>
+          <span class="badge" :class="startupBadgeClass(startupStatus)">{{ startupStatusText }}</span>
+          <span class="tiny muted" v-if="startupSyncLoading">读取中…</span>
+          <el-button
+            v-if="startupStatus === 'running'"
+            size="small"
+            :loading="startupStopping"
+            :disabled="startupStopping"
+            @click="stopStartupSync"
+          >
+            停止自检
+          </el-button>
+        </div>
+        <div class="tiny muted">
+          {{ startupSync.message || '尚未执行' }}<span v-if="startupSync.stage"> · 阶段 {{ startupSync.stage }}</span>
+        </div>
+        <template v-if="Number(startupSync.total || 0) > 0">
+          <el-progress :percentage="startupPct" :stroke-width="8" :show-text="false" style="margin-top: 8px" />
+          <div class="tiny muted" style="margin-top: 4px">已处理 {{ num(startupSync.done) }} / {{ num(startupSync.total) }}</div>
+        </template>
+        <div class="error-box" v-if="startupSync.error" style="margin-top: 8px">{{ startupErrorText }}</div>
       </div>
 
       <div class="chips" style="margin-bottom: 12px">
@@ -370,6 +486,7 @@ onBeforeUnmount(() => {
             <span class="chip muted" v-for="d in recentMissing.slice(0, 12)" :key="d">{{ d }}</span>
           </div>
           <div class="note" style="margin-top: 10px">
+            启动后端时会自动做一次启动自检（补日线同时补复权因子与派生特征），这里的“补缺口/补复权因子”按钮保留作手动兜底。
             “补缺口”按 2023-01-01 至最新交易日分批回补日线，“补复权因子”单独补齐缺失复权因子。
             任务按批次写入数据库，中断后再次点击会从剩余缺口继续，不会重复下载已完成部分。
           </div>
@@ -380,6 +497,14 @@ onBeforeUnmount(() => {
 
 <style scoped lang="less">
 .terminal-drawer-body { padding: 0; }
+
+.startup-sync-box {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  background: rgba(148, 163, 184, 0.05);
+}
 
 @media (max-width: 900px) {
   .data-status-drawer-el { width: 100vw !important; }
