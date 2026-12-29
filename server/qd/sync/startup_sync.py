@@ -154,13 +154,16 @@ def detect_gaps(db: Database, cfg: dict | None = None) -> dict:
 
     factor_pairs, factor_first = _missing_factor_stats(db, window_start, target)
     feature_days = _feature_missing_days(db, calendar_days)
-    firsts = [day for day in (*daily_days_sorted, *feature_days, factor_first) if day]
+    # 指数/池/特征/题材这些按区间回补的步骤只认日线与派生表缺口：
+    # 复权因子是 (股票, 交易日) 级缺口，由因子步骤单独补齐，不能把区间起点拖回 2023 年
+    span_firsts = [day for day in (*daily_days_sorted, *feature_days) if day]
     return {
         "target": target,
         "daily_days": daily_days_sorted,
         "factor_missing_pairs": factor_pairs,
+        "factor_min_date": factor_first,
         "feature_days": feature_days,
-        "min_date": min(firsts) if firsts else "",
+        "min_date": min(span_firsts) if span_firsts else "",
         "has_gap": bool(daily_days_sorted or factor_pairs or feature_days),
     }
 
@@ -378,7 +381,8 @@ def run_startup_sync(
     gap = detect_gaps(db, cfg)
     target = str(gap.get("target") or "")[:10]
     start = _window_start(cfg)
-    first_gap = str(gap.get("min_date") or start)[:10]
+    # 只有复权因子缺口时，区间步骤退化到目标日单日，避免为几只缺因子重算三年特征
+    first_gap = str(gap.get("min_date") or "")[:10] or target
     if target:
         start = min(start, target)
         first_gap = min(first_gap, target)

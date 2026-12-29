@@ -144,6 +144,27 @@ def test_detect_gaps_counts_factor_pairs_and_feature_days(tmp_db):
     assert clean["min_date"] == ""
 
 
+def test_detect_gaps_factor_gap_does_not_drag_span_start(tmp_db):
+    """复权因子是 (股票, 交易日) 级缺口，不能把区间回补的起点拖回早期日期。"""
+    codes = _codes(2)
+    _seed_basic(tmp_db, codes)
+    early, later = "2023-01-03", "2024-01-03"
+    _seed_calendar(tmp_db, [early, later])
+    _seed_bars(tmp_db, early, codes)
+    # 早期缺一只因子（quality='failed'），后期派生表缺日
+    _seed_adj(tmp_db, early, codes, failed=(codes[0],))
+    _seed_bars(tmp_db, later, codes)
+    _seed_adj(tmp_db, later, codes)
+    _seed_features(tmp_db, [early])
+
+    gap = startup_sync.detect_gaps(tmp_db, {})
+
+    assert gap["factor_missing_pairs"] == 1
+    assert gap["factor_min_date"] == early
+    assert gap["daily_days"] == []
+    assert gap["min_date"] == later
+
+
 def test_detect_gaps_empty_db_asks_for_full_window(tmp_db):
     gap = startup_sync.detect_gaps(tmp_db, {})
 
