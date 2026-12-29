@@ -157,12 +157,41 @@ def test_startup_sync_stop_without_job_conflicts(client):
     assert resp.status_code == 409
 
 
-def test_startup_scope_conflicts_when_already_running(client):
-    # 已处于 6 小时内的 running：claim 失败直接 409，不会真的触发回补
+def _hold_startup_job():
+    """占住进程内同名任务不放：模拟本进程确有自检在跑。"""
+    import threading
+
+    release = threading.Event()
+    jobs.submit("startup_sync", "startup_sync", lambda: release.wait(5) or {"status": "done"})
+    return release
+
+
+def test_startup_sync_stop_writes_cancel_flag(client):
+    release = _hold_startup_job()
     _mark_startup_running()
+    try:
+        resp = client.post("/api/data/startup-sync/stop")
 
-    resp = client.post("/api/data/sync", json={"scope": "startup"})
+        assert resp.status_code == 200
+        body = client.get("/api/data/startup-sync").json()
+        assert body["cancel_requested"] is True
+        assert body["message"] == "已请求停止"
+        # 其余字段保留
+        assert body["status"] == "running"
+    finally:
+        release.set()
 
-    assert resp.status_code == 409
-    assert "启动自检" in resp.json()["detail"]
-    assert jobs.get("startup_sync") is None
+
+def test_startup_scope_conflicts_when_already_running(client):
+    # 本进程已有同名活任务：claim 失败直接 409，并在 detail 里带上当前状态
+    release = _hold_startup_job()
+    _mark_startup_running()
+    try:
+        resp = client.post("/api/data/sync", json={"scope": "startup"})
+
+        assert resp.status_code == 409
+        detail = resp.json()["detail"]
+        assert "启动自检" in detail["message"]
+        assert detail["startup_sync"]["status"] == "running"
+    finally:
+        release.set()

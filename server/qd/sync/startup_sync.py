@@ -3,15 +3,20 @@
 设计要点：
 - 检测只读：日线覆盖率复用 ``qd.api.routes_data._coverage_report`` 的口径（阈值 0.99、
   分母按上市/退市日过滤），复权因子按 ``(code, date)`` 缺失对统计，派生表按日历缺日统计；
-- 回补固定顺序：日历 → 股票列表 → 日线 → 复权因子 → 指数 → 情绪池 → 派生特征 →
-  题材链路 → 次日计划；涨停原因由题材链路第一步负责，避免同区间重复拉取；
-  单步失败只落状态并继续，整轮标 ``partial``；
+- 回补固定顺序：日历 → 股票列表 → 日线 → 复权因子 → 指数 → 情绪池 → 涨停原因 →
+  派生特征 → 题材链路 → 次日计划；日历步骤先于缺口判定（``detect_gaps`` 的候选日只来自
+  ``trade_calendar``，日历本身没覆盖目标日时不会产生缺口信号），题材链路以
+  ``with_reason=False`` 调用，涨停原因只由独立步骤拉取一次；
+- 单步失败只落状态并继续；跑完所有步骤后重新扫缺口，仍有缺口或步骤返回值里带嵌套
+  ``error``（题材链路会返回 ``{"theme_v2": {"error": ...}}``）整轮标 ``partial``；
 - 可中断：日线/复权因子/情绪的批次循环接受 ``should_stop``，在步骤内被停止时整轮标
   ``cancelled``，已写入数据保留；
 - 长步骤的批次进度通过 ``progress`` 转成 ``{stage, done, total, message}`` 上报并落
-  ``sync_state``，数据抽屉能看到“日线 批次 3/55”这类粒度；
-- 单飞：``claim_startup_lock`` 用 ``sync_state['startup_sync']`` 的 ``running`` + 6 小时
-  超时占位，运行中重复触发直接返回 False；
+  ``sync_state``，数据抽屉能看到“日线 批次 3/55”这类粒度；步骤 key 保持英文，
+  ``message`` 一律用中文标签；
+- 单飞：``claim_startup_lock`` 用 ``sync_state['startup_sync']`` 的 ``running`` 占位，
+  只有本进程存在同名活任务（``live_job=True``）才拒绝；进程重启遗留的 ``running``
+  视为上次中断，直接覆盖为新的占位；
 - 所有外部依赖（``daily_sync``/``history_sync``/``feature_build``/``scheduler``/
   ``planner``）都在函数内惰性导入并按模块属性调用，测试可整体打桩，
   自检本身不直接发起任何网络请求。
@@ -22,6 +27,8 @@ from __future__ import annotations
 import datetime as dt
 import json
 from typing import Any, Callable
+
+import pandas as pd
 
 from qd.logging import get_logger
 from qd.store.db import Database
@@ -36,7 +43,19 @@ CALENDAR_START = "2020-01-01"
 # 派生表：启动自检要求日历区间内每日都有行
 FEATURE_TABLES = ("market_daily", "stock_daily_features", "theme_strength_daily")
 STATE_KEY = "startup_sync"
-LOCK_HOURS = 6
+# 步骤 key → 中文标签：落 sync_state 的 message 一律用中文，key 仅供程序识别
+STEP_LABELS = {
+    "calendar": "日历",
+    "basic": "股票列表",
+    "daily": "日线",
+    "adj_factors": "复权因子",
+    "indices": "指数",
+    "pools": "情绪池",
+    "limit_reason": "涨停原因",
+    "features": "派生特征",
+    "theme_chain": "题材链路",
+    "plan": "次日计划",
+}
 
 
 def _now_text() -> str:
@@ -106,7 +125,7 @@ def _missing_factor_stats(db: Database, start: str, end: str) -> tuple[int, str]
         return 0, ""
     count = int(df.iloc[0]["n"] or 0)
     first = df.iloc[0]["first_date"]
-    first_text = "" if first is None or first != first else str(first)[:10]
+    first_text = "" if first is None or pd.isna(first) else str(first)[:10]
     return count, first_text
 
 
@@ -325,10 +344,17 @@ def _step_features(db: Database, cfg: dict, start: str, target: str) -> dict:
     return fb.build_features(db, cfg, start=start, end=target)
 
 
+def _step_limit_reason(db: Database, cfg: dict, start: str, target: str) -> dict:
+    """涨停原因独立成步；题材链路以 ``with_reason=False`` 调用，避免同区间拉两次 THS。"""
+    from qd.sync.reason_sync import sync_limit_reason
+
+    return sync_limit_reason(db, cfg, start=start, end=target, force=True)
+
+
 def _step_theme_chain(db: Database, cfg: dict, start: str, target: str) -> dict:
     from qd import scheduler as scheduler_module
 
-    return scheduler_module._theme_v2_chain(db, cfg, start, target)
+    return scheduler_module._theme_v2_chain(db, cfg, start, target, with_reason=False)
 
 
 def _step_plan(db: Database, cfg: dict, target: str) -> dict:
@@ -344,7 +370,7 @@ def _sub_progress(
     label: str,
     started_at: str,
 ) -> Callable[[dict], None]:
-    """把批次级进度（日线/因子/池的内部 dict）转成自检进度并落 ``sync_state``。"""
+    """把批次级进度（日线/复权因子/池的内部 dict）转成自检进度并落 ``sync_state``。"""
 
     def _forward(payload: dict) -> None:
         inner = payload or {}
@@ -364,42 +390,62 @@ def _sub_progress(
     return _forward
 
 
+def _label(name: str) -> str:
+    """步骤 key 的中文标签；未登记时原样返回，避免文案出现空白步骤名。"""
+    return STEP_LABELS.get(name, name)
+
+
+def _collect_errors(name: str, value: Any) -> list[str]:
+    """收集步骤返回值里嵌套的 ``error``：题材链路会返回 ``{"theme_v2": {"error": ...}}``。"""
+    if not isinstance(value, dict):
+        return []
+    found: list[str] = []
+    if value.get("error"):
+        found.append(f"{name}: {value['error']}")
+    for key, inner in value.items():
+        if isinstance(inner, dict):
+            found.extend(_collect_errors(f"{name}.{key}", inner))
+    return found
+
+
+def _remaining_gap_text(gap: dict) -> str:
+    """把剩余缺口拼成中文文案；无缺口返回空串。"""
+    parts: list[str] = []
+    if gap.get("daily_days"):
+        parts.append(f"{len(gap['daily_days'])} 个交易日缺口")
+    if gap.get("factor_missing_pairs"):
+        parts.append(f"{int(gap['factor_missing_pairs'])} 个复权因子缺口")
+    if gap.get("feature_days"):
+        parts.append(f"{len(gap['feature_days'])} 个派生缺日")
+    return f"仍有{'、'.join(parts)}" if parts else ""
+
+
 def run_startup_sync(
     db: Database,
     cfg: dict,
     progress: Callable[[dict], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> dict:
-    """按固定顺序依次回补缺口；单步失败落状态并继续，任一步失败整轮标 ``partial``。
+    """按固定顺序依次回补缺口；单步失败落状态并继续，仍有缺口或嵌套错误整轮标 ``partial``。
 
-    共 9 步；涨停原因由题材链路第一步负责，不单独成步，避免同区间重复拉取。
+    共 10 步：日历、股票列表、日线、复权因子、指数、情绪池、涨停原因、派生特征、
+    题材链路、次日计划。日历步骤先跑：``detect_gaps`` 的候选日只来自 ``trade_calendar``，
+    日历没覆盖目标日时不会产生缺口信号，必须先补日历再判缺口，否则会以“无缺口”永久空转。
     ``should_stop`` 在步骤之间与长步骤的批次之间检查，为真时返回 ``cancelled``，
-    已写入数据保留。无缺口时直接落 ``done`` 并返回，不执行任何网络步骤。
+    已写入数据保留。补完日历后仍无缺口时落 ``done`` 并返回，不执行其余网络步骤。
     """
     cfg = cfg or {}
     started_at = _now_text()
     gap = detect_gaps(db, cfg)
     target = str(gap.get("target") or "")[:10]
-    start = _window_start(cfg)
-    # 只有复权因子缺口时，区间步骤退化到目标日单日，避免为几只缺因子重算三年特征
+    # 只有复权因子缺口时，区间步骤退化到目标日单日，避免为几只缺复权因子重算三年特征
     first_gap = str(gap.get("min_date") or "")[:10] or target
+    start = _window_start(cfg)
     if target:
         start = min(start, target)
         first_gap = min(first_gap, target)
 
-    if not gap.get("has_gap"):
-        finished_at = _now_text()
-        _save_state(db, _state("done", "done", 0, 0, "无缺口", started_at, finished_at))
-        log.info("启动自检：%s → %s 无缺口，跳过回补", start, target)
-        return {
-            "status": "done",
-            "target": target,
-            "steps": {},
-            "gap": gap,
-            "started_at": started_at,
-            "finished_at": finished_at,
-        }
-
+    # 步骤按依赖顺序排列；start/first_gap 在日历步骤后重算，lambda 在调用时才取值
     steps: list[tuple[str, Callable[[], Any]]] = [
         ("calendar", lambda: _step_calendar(db, target)),
         ("basic", lambda: _step_basic(db)),
@@ -419,6 +465,7 @@ def run_startup_sync(
             progress=_sub_progress(db, progress, "pools", "情绪池", started_at),
             should_stop=should_stop,
         )),
+        ("limit_reason", lambda: _step_limit_reason(db, cfg, first_gap, target)),
         ("features", lambda: _step_features(db, cfg, first_gap, target)),
         ("theme_chain", lambda: _step_theme_chain(db, cfg, first_gap, target)),
         ("plan", lambda: _step_plan(db, cfg, target)),
@@ -436,42 +483,95 @@ def run_startup_sync(
         if should_stop is not None and should_stop():
             stage = name
             stopped = True
-            cancel_message = f"已停止（{name} 前）"
+            cancel_message = f"已停止（{_label(name)} 前）"
             log.info("启动自检在步骤 %s 前停止", name)
             break
-        _emit(db, progress, _state("running", name, idx - 1, total, f"开始 {name}", started_at))
+        _emit(db, progress, _state("running", name, idx - 1, total, f"准备 {_label(name)}", started_at))
         result: Any = None
         failed = False
+        error = ""
         try:
             result = step()
         except Exception as exc:  # noqa: BLE001 - 单步失败只落状态，不阻断其余步骤
             log.warning("启动自检步骤 %s 失败: %s", name, exc)
             error = f"{type(exc).__name__}: {exc}"
-            errors.append(f"{name}: {error}")
-            results[name] = {"stage": name, "error": error}
+            result = {"stage": name, "error": error}
             failed = True
+        results[name] = result
+        if failed:
+            errors.append(f"{name}: {error}")
         else:
-            results[name] = result
+            # 子步骤失败（题材链路）不会抛错，只在返回值里带 error
+            nested = _collect_errors(name, result)
+            if nested:
+                log.warning("启动自检步骤 %s 的子步骤失败: %s", name, "; ".join(nested))
+                errors.extend(nested)
         stage = name
         done = idx
-        # 长步骤内部（日线/因子/池的批次间）被停止时同样结束整轮
+        # 长步骤内部（日线/复权因子/池的批次间）被停止时同样结束整轮
         if not failed and isinstance(result, dict) and result.get("stopped"):
             stopped = True
-            cancel_message = f"已停止（{name} 内）"
+            cancel_message = f"已停止（{_label(name)} 内）"
             log.info("启动自检在步骤 %s 内停止", name)
             break
-        _emit(db, progress, _state("running", name, done, total, f"{name} 完成", started_at))
+        _emit(db, progress, _state("running", name, done, total, f"{_label(name)} 完成", started_at))
+
+        if name == "calendar":
+            # 日历补齐后重算缺口并刷新区间：无缺口早退必须放在日历步骤之后
+            gap = detect_gaps(db, cfg)
+            target = str(gap.get("target") or "")[:10]
+            start = _window_start(cfg)
+            first_gap = str(gap.get("min_date") or "")[:10] or target
+            if target:
+                start = min(start, target)
+                first_gap = min(first_gap, target)
+            if gap.get("factor_min_date"):
+                log.info(
+                    "复权因子缺口最早 %s，共 %s 对",
+                    gap["factor_min_date"], gap.get("factor_missing_pairs") or 0,
+                )
+            if not gap.get("has_gap"):
+                finished_at = _now_text()
+                # 日历步骤本身失败时不能静默报 done：没有缺口但仍要留失败痕迹
+                status = "partial" if errors else "done"
+                message = f"{len(errors)} 个步骤失败" if errors else "无缺口"
+                _save_state(
+                    db,
+                    _state(
+                        status, "done", done, total, message, started_at, finished_at,
+                        "; ".join(errors)[:1000],
+                    ),
+                )
+                log.info("启动自检：%s → %s 无缺口，跳过回补", start, target)
+                return {
+                    "status": status,
+                    "target": target,
+                    "steps": results,
+                    "gap": gap,
+                    "started_at": started_at,
+                    "finished_at": finished_at,
+                }
 
     finished_at = _now_text()
     if stopped:
         status = "cancelled"
-        message = cancel_message or f"已停止（{stage} 前）"
-    elif errors:
-        status = "partial"
-        message = f"{len(errors)} 个步骤失败"
+        message = cancel_message or f"已停止（{_label(stage)} 前）"
     else:
-        status = "done"
-        message = "缺口回补完成"
+        # 步骤“成功”但没有真正落库（上游静默失败、打桩）时不能报 done：重扫缺口复核
+        gap = detect_gaps(db, cfg)
+        remaining = _remaining_gap_text(gap)
+        if errors and remaining:
+            status = "partial"
+            message = f"{len(errors)} 个步骤失败，{remaining}"
+        elif errors:
+            status = "partial"
+            message = f"{len(errors)} 个步骤失败"
+        elif remaining:
+            status = "partial"
+            message = remaining
+        else:
+            status = "done"
+            message = "缺口回补完成"
     _save_state(
         db,
         _state(status, stage, done, total, message, started_at, finished_at, "; ".join(errors)[:1000]),
@@ -500,18 +600,30 @@ def startup_sync_state(db: Database) -> dict:
     return data if isinstance(data, dict) else {"status": "idle"}
 
 
-def _within_hours(stamp: str, hours: int) -> bool:
-    begin = _parse_time(stamp)
-    if begin is None:
-        return False
-    return (now_cn().replace(tzinfo=None) - begin) <= dt.timedelta(hours=hours)
+def claim_startup_lock(db: Database, live_job: bool = False) -> bool:
+    """单飞占位：只有本进程存在同名活任务时才拒绝，重复触发返回 False。
 
-
-def claim_startup_lock(db: Database) -> bool:
-    """单飞占位：6 小时内的 ``running`` 视为有效运行，重复触发返回 False。"""
+    DB 状态为 ``running`` 但没有活任务时，说明是进程重启后被中断的残留（与
+    ``backtest_runs`` 遗留 ``running`` 清理同源），直接覆盖为新的占位并继续自检。
+    """
     current = startup_sync_state(db)
-    if current.get("status") == "running" and _within_hours(str(current.get("started_at") or ""), LOCK_HOURS):
-        return False
+    message = "启动自检开始"
+    if current.get("status") == "running":
+        if live_job:
+            return False
+        log.info(
+            "启动自检：上次自检中断（started_at=%s），重新开始",
+            current.get("started_at") or "-",
+        )
+        message = "上次自检中断，重新开始"
     now = _now_text()
-    _save_state(db, _state("running", "", 0, 0, "启动占位", now))
+    _save_state(db, _state("running", "", 0, 0, message, now))
     return True
+
+
+def release_startup_lock(
+    db: Database, status: str = "failed", message: str = "启动自检提交失败"
+) -> None:
+    """回滚占位：后台任务提交失败时调用，避免 DB 永久卡在 ``running``。"""
+    now = _now_text()
+    _save_state(db, _state(status, "", 0, 0, message, now, now))

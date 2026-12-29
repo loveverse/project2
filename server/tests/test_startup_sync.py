@@ -6,11 +6,21 @@ import json
 
 import pandas as pd
 
+import qd.features.catchup_pool as catchup_pool
+import qd.features.dual_axis as dual_axis
+import qd.features.leader_lifecycle as leader_lifecycle
+import qd.features.mainline as mainline
+import qd.features.regulation as regulation
+import qd.features.stock_identity as stock_identity
+import qd.features.theme_end as theme_end
+import qd.features.theme_rebuild as theme_rebuild
+import qd.features.theme_roles as theme_roles
 import qd.predict.planner as planner
 import qd.scheduler as scheduler
 import qd.sync.daily_sync as daily_sync
 import qd.sync.feature_build as feature_build
 import qd.sync.history_sync as history_sync
+import qd.sync.reason_sync as reason_sync
 from qd.sync import startup_sync
 from tests.conftest import basic_frame, make_bar
 
@@ -30,10 +40,25 @@ STUB_TARGETS = {
     "adj_factors": (history_sync, "sync_adj_factors"),
     "indices": (history_sync, "sync_indices"),
     "pools": (history_sync, "sync_pools_range"),
+    "limit_reason": (reason_sync, "sync_limit_reason"),
     "features": (feature_build, "build_features"),
     "theme_chain": (scheduler, "_theme_v2_chain"),
     "plan": (planner, "make_plan"),
 }
+
+# 题材链路的 10 个子步骤：逐条打桩，避免真实计算
+THEME_TARGETS = [
+    (reason_sync, "sync_limit_reason", "limit_reason"),
+    (theme_rebuild, "rebuild_theme_v2", "theme_v2"),
+    (regulation, "rebuild_stock_regulation", "regulation"),
+    (mainline, "rebuild_mainline", "mainline"),
+    (theme_roles, "rebuild_theme_roles", "theme_roles"),
+    (dual_axis, "rebuild_dual_axis", "dual_axis"),
+    (leader_lifecycle, "rebuild_leader_lifecycle", "leader_lifecycle"),
+    (stock_identity, "rebuild_stock_identity", "stock_identity"),
+    (catchup_pool, "rebuild_catchup_pool", "catchup"),
+    (theme_end, "rebuild_theme_end", "theme_end"),
+]
 
 
 def _patch_sync(monkeypatch, calls: list[str], failing: tuple[str, ...] = ()) -> None:
@@ -48,6 +73,39 @@ def _patch_sync(monkeypatch, calls: list[str], failing: tuple[str, ...] = ()) ->
 
     for name, (module, attr) in STUB_TARGETS.items():
         monkeypatch.setattr(module, attr, _fake(name))
+
+
+def _patch_theme_chain(monkeypatch, calls: list[str]) -> None:
+    def _fake(name: str):
+        def _run(*args, **kwargs):
+            calls.append(name)
+            return {"step": name}
+
+        return _run
+
+    for module, attr, name in THEME_TARGETS:
+        monkeypatch.setattr(module, attr, _fake(name))
+
+
+def _clean_gaps_after(monkeypatch, times: int = 2) -> None:
+    """前 ``times`` 次走真实检测（初始 + 日历后），之后视为步骤已补齐——隔离部分复核。"""
+    real = startup_sync.detect_gaps
+    counter = {"n": 0}
+
+    def _fake(db, cfg=None):
+        counter["n"] += 1
+        if counter["n"] <= times:
+            return real(db, cfg)
+        return {
+            "target": "2024-01-03",
+            "daily_days": [],
+            "factor_missing_pairs": 0,
+            "feature_days": [],
+            "min_date": "",
+            "has_gap": False,
+        }
+
+    monkeypatch.setattr(startup_sync, "detect_gaps", _fake)
 
 
 def _codes(total: int) -> list[str]:
@@ -173,7 +231,8 @@ def test_detect_gaps_empty_db_asks_for_full_window(tmp_db):
     assert gap["daily_days"] == []
 
 
-def test_run_startup_sync_no_gap_finishes_without_network(tmp_db, monkeypatch):
+def test_run_startup_sync_runs_calendar_before_gap_check(tmp_db, monkeypatch):
+    """日历只覆盖到今天之前：目标日不在日历内，必须先跑日历再判缺口。"""
     codes = _codes(5)
     days = ["2024-01-02", "2024-01-03"]
     _seed_basic(tmp_db, codes)
@@ -188,12 +247,14 @@ def test_run_startup_sync_no_gap_finishes_without_network(tmp_db, monkeypatch):
 
     result = startup_sync.run_startup_sync(tmp_db, {})
 
+    # 旧实现会直接按“无缺口”早退，日历步骤永不执行
+    assert calls == ["calendar"]
     assert result["status"] == "done"
-    assert result["steps"] == {}
-    assert calls == []
+    assert "start" in result["steps"]["calendar"]
     state = startup_sync.startup_sync_state(tmp_db)
     assert state["status"] == "done"
     assert state["message"] == "无缺口"
+    assert state["total"] == 10
 
 
 def test_run_startup_sync_step_failure_marks_partial(tmp_db, monkeypatch):
@@ -203,9 +264,10 @@ def test_run_startup_sync_step_failure_marks_partial(tmp_db, monkeypatch):
     result = startup_sync.run_startup_sync(tmp_db, {})
 
     assert result["status"] == "partial"
+    # 涨停原因是独立一步，顺序在情绪池与派生特征之间
     assert calls == [
         "calendar", "basic", "daily", "daily_repair", "adj_factors",
-        "indices", "pools", "features", "theme_chain", "plan",
+        "indices", "pools", "limit_reason", "features", "theme_chain", "plan",
     ]
     assert "down" in result["steps"]["features"]["error"]
     assert result["steps"]["theme_chain"] == {"step": "theme_chain"}
@@ -213,6 +275,68 @@ def test_run_startup_sync_step_failure_marks_partial(tmp_db, monkeypatch):
     state = startup_sync.startup_sync_state(tmp_db)
     assert state["status"] == "partial"
     assert "features" in state["error"]
+
+
+def test_run_startup_sync_marks_partial_when_gaps_remain(tmp_db, monkeypatch):
+    """步骤都“成功”但没真正落库：跑完重扫仍有缺口，必须 partial 而不是 done。"""
+    codes = _codes(3)
+    days = ["2024-01-02", "2024-01-03"]
+    _seed_basic(tmp_db, codes)
+    _seed_calendar(tmp_db, days)
+    # 每天只写一只股票：日线覆盖率、复权因子、派生表全部仍有缺口
+    for day in days:
+        _seed_bars(tmp_db, day, codes[:1])
+
+    calls: list[str] = []
+    _patch_sync(monkeypatch, calls)
+
+    result = startup_sync.run_startup_sync(tmp_db, {})
+
+    assert result["status"] == "partial"
+    assert result["gap"]["has_gap"] is True
+    state = startup_sync.startup_sync_state(tmp_db)
+    assert state["status"] == "partial"
+    assert state["message"].startswith("仍有")
+    assert "交易日缺口" in state["message"]
+    assert "复权因子缺口" in state["message"]
+    assert "派生缺日" in state["message"]
+
+
+def test_run_startup_sync_treats_nested_error_as_failure(tmp_db, monkeypatch):
+    calls: list[str] = []
+    _patch_sync(monkeypatch, calls)
+    _clean_gaps_after(monkeypatch)
+
+    def fake_chain(*args, **kwargs):
+        calls.append("theme_chain")
+        return {"theme_v2": {"error": "RuntimeError: boom"}, "mainline": {"step": "mainline"}}
+
+    monkeypatch.setattr(scheduler, "_theme_v2_chain", fake_chain)
+
+    result = startup_sync.run_startup_sync(tmp_db, {})
+
+    assert result["status"] == "partial"
+    state = startup_sync.startup_sync_state(tmp_db)
+    assert state["message"] == "1 个步骤失败"
+    assert "theme_chain.theme_v2" in state["error"]
+
+
+def test_run_startup_sync_passes_with_reason_false_to_theme_chain(tmp_db, monkeypatch):
+    calls: list[str] = []
+    _patch_sync(monkeypatch, calls)
+    seen: dict = {}
+
+    def fake_chain(*args, **kwargs):
+        calls.append("theme_chain")
+        seen.update(kwargs)
+        return {"step": "theme_chain"}
+
+    monkeypatch.setattr(scheduler, "_theme_v2_chain", fake_chain)
+
+    result = startup_sync.run_startup_sync(tmp_db, {})
+
+    assert seen == {"with_reason": False}
+    assert result["steps"]["limit_reason"] == {"step": "limit_reason"}
 
 
 def test_run_startup_sync_should_stop_cancels_between_steps(tmp_db, monkeypatch):
@@ -231,6 +355,7 @@ def test_run_startup_sync_should_stop_cancels_between_steps(tmp_db, monkeypatch)
     state = startup_sync.startup_sync_state(tmp_db)
     assert state["status"] == "cancelled"
     assert state["stage"] == "daily"
+    assert state["message"] == "已停止（日线 前）"
 
 
 def test_run_startup_sync_reports_progress_stages(tmp_db, monkeypatch):
@@ -242,12 +367,16 @@ def test_run_startup_sync_reports_progress_stages(tmp_db, monkeypatch):
 
     assert seen
     assert {item["stage"] for item in seen} >= {"calendar", "plan"}
-    assert seen[-1]["done"] == seen[-1]["total"] == 9
+    assert seen[-1]["done"] == seen[-1]["total"] == 10
+    # 文案走中文标签，不出现 “开始 adj_factors” 这类英文步骤名
+    assert all("adj_factors" not in item["message"] for item in seen)
+    assert "复权因子 完成" in {item["message"] for item in seen}
 
 
 def test_run_startup_sync_forwards_batch_progress_and_stop(tmp_db, monkeypatch):
     calls: list[str] = []
     _patch_sync(monkeypatch, calls)
+    _clean_gaps_after(monkeypatch)
     forwarded: dict = {}
 
     def fake_history(*args, progress=None, should_stop=None, **kwargs):
@@ -287,7 +416,7 @@ def test_run_startup_sync_cancelled_inside_daily_step(tmp_db, monkeypatch):
     state = startup_sync.startup_sync_state(tmp_db)
     assert state["status"] == "cancelled"
     assert state["stage"] == "daily"
-    assert "daily" in state["message"]
+    assert "日线" in state["message"]
 
 
 def test_sync_history_stops_between_batches(tmp_db, monkeypatch):
@@ -320,20 +449,72 @@ def test_sync_history_stops_between_batches(tmp_db, monkeypatch):
     assert tmp_db.query("SELECT COUNT(*) AS n FROM daily_bars").iloc[0]["n"] == 1
 
 
+def test_theme_chain_with_reason_false_skips_limit_reason(tmp_db, monkeypatch):
+    calls: list[str] = []
+    _patch_theme_chain(monkeypatch, calls)
+
+    result = scheduler._theme_v2_chain(tmp_db, {}, "2024-01-03", "2024-01-05", with_reason=False)
+
+    assert "limit_reason" not in calls
+    assert "limit_reason" not in result
+    assert calls[0] == "theme_v2"
+    assert len(calls) == 9
+
+
+def test_theme_chain_limit_reason_call_shape(tmp_db, monkeypatch):
+    calls: list[str] = []
+    _patch_theme_chain(monkeypatch, calls)
+    captured: list[dict] = []
+
+    def fake_reason(db, cfg, **kwargs):
+        captured.append(kwargs)
+        calls.append("limit_reason")
+        return {"step": "limit_reason"}
+
+    monkeypatch.setattr(reason_sync, "sync_limit_reason", fake_reason)
+
+    # 单日沿用 date= 形态：区间形态会按 trade_calendar 过滤，单日不在日历里会静默返回空
+    scheduler._theme_v2_chain(tmp_db, {}, "2024-01-03")
+    assert captured == [{"date": "2024-01-03", "force": True}]
+
+    captured.clear()
+    scheduler._theme_v2_chain(tmp_db, {}, "2024-01-03", "2024-01-05")
+    assert captured == [{"start": "2024-01-03", "end": "2024-01-05", "force": True}]
+    assert calls[0] == "limit_reason"
+
+
 def test_claim_startup_lock_is_single_flight(tmp_db):
     assert startup_sync.startup_sync_state(tmp_db) == {"status": "idle"}
 
     assert startup_sync.claim_startup_lock(tmp_db) is True
-    assert startup_sync.claim_startup_lock(tmp_db) is False
+    # 有活任务才拒绝；没有活任务时 running 只是残留
+    assert startup_sync.claim_startup_lock(tmp_db, live_job=True) is False
     assert startup_sync.startup_sync_state(tmp_db)["status"] == "running"
 
-    # 超过 6 小时的残留 running 视为已失效，允许重新占位
+
+def test_claim_startup_lock_reclaims_stale_running(tmp_db):
+    """进程重启后残留的 running 没有活任务：视为上次中断，直接重新占位。"""
     tmp_db.set_state(
         "startup_sync",
         json.dumps({"status": "running", "started_at": "2020-01-01 00:00:00"}),
         "2020-01-01 00:00:00",
     )
+
+    assert startup_sync.claim_startup_lock(tmp_db, live_job=False) is True
+    state = startup_sync.startup_sync_state(tmp_db)
+    assert state["status"] == "running"
+    assert state["message"] == "上次自检中断，重新开始"
+    assert state["started_at"] != "2020-01-01 00:00:00"
+
+
+def test_release_startup_lock_clears_running(tmp_db):
     assert startup_sync.claim_startup_lock(tmp_db) is True
+
+    startup_sync.release_startup_lock(tmp_db)
+
+    state = startup_sync.startup_sync_state(tmp_db)
+    assert state["status"] == "failed"
+    assert state["message"] == "启动自检提交失败"
 
 
 def test_startup_sync_state_tolerates_bad_value(tmp_db):

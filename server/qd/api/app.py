@@ -45,10 +45,15 @@ def _start_startup_sync() -> None:
             return
         from qd.api import jobs
         from qd.api.routes_data import _startup_cancelled
-        from qd.sync.startup_sync import claim_startup_lock, run_startup_sync
+        from qd.sync.startup_sync import (
+            claim_startup_lock,
+            release_startup_lock,
+            run_startup_sync,
+        )
 
         db = get_database()
-        if not claim_startup_lock(db):
+        # 本进程此时还没有同名活任务：DB 里的 running 一定是上次中断的残留，重新占位
+        if not claim_startup_lock(db, live_job=jobs.get("startup_sync") is not None):
             log.info("已有启动自检在运行，跳过")
             return
 
@@ -59,7 +64,12 @@ def _start_startup_sync() -> None:
                 log.warning("启动自检执行失败", exc_info=True)
                 return {"status": "failed"}
 
-        jobs.submit("startup_sync", "startup_sync", runner)
+        try:
+            jobs.submit("startup_sync", "startup_sync", runner)
+        except Exception:  # noqa: BLE001 - 提交失败必须回滚占位，避免 DB 永久卡在 running
+            log.warning("启动自检提交失败，回滚占位", exc_info=True)
+            release_startup_lock(db)
+            return
         log.info("启动自检已提交后台执行")
     except Exception:  # noqa: BLE001 - 自检提交失败不阻塞启动
         log.warning("启动自检提交失败", exc_info=True)

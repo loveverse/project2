@@ -638,7 +638,7 @@ def sync_adj_factors(
         "total": 0,
         "written": 0,
         "failed": 0,
-        "message": "识别因子缺口",
+        "message": "识别复权因子缺口",
     }
 
     def _emit(persist: bool = True) -> None:
@@ -681,7 +681,7 @@ def sync_adj_factors(
         }
     pairs = [(c, d) for c, d in zip(bars["code"], bars["date"]) if (c, d) not in done_pairs]
     if not pairs:
-        state.update({"total": len(bars), "message": "因子已齐"})
+        state.update({"total": len(bars), "message": "复权因子已齐"})
         _emit()
         return {"written": 0, "failed": 0, "missing_pairs": 0, "start": start, "end": end}
 
@@ -726,7 +726,7 @@ def sync_adj_factors(
                 "stage": "adj_factors:akshare",
                 "done": int(base + done),
                 "total": len(all_codes),
-                "message": f"批次 {idx}/{len(batches)} 因子 {code}",
+                "message": f"批次 {idx}/{len(batches)} 复权因子 {code}",
                 "written": written,
             })
             _emit(persist=(done % 50 == 0 or done == total_codes))
@@ -774,7 +774,7 @@ def sync_adj_factors(
     for idx, chunk in enumerate(fallback_batches, 1):
         if should_stop is not None and should_stop():
             stopped = True
-            log.info("Baostock 因子批次 %s/%s 前收到停止请求", idx, len(fallback_batches))
+            log.info("Baostock 复权因子批次 %s/%s 前收到停止请求", idx, len(fallback_batches))
             break
 
         def _fallback_progress(
@@ -784,7 +784,7 @@ def sync_adj_factors(
                 "stage": "adj_factors:baostock",
                 "done": len(all_codes),
                 "total": len(all_codes),
-                "message": f"Baostock 批次 {bidx}/{len(fallback_batches)} 因子 {code}",
+                "message": f"Baostock 批次 {bidx}/{len(fallback_batches)} 复权因子 {code}",
                 "written": written,
             })
             _emit(persist=(done % 20 == 0 or done == total_codes))
@@ -824,7 +824,7 @@ def sync_adj_factors(
         "done": state.get("total", 0),
         "written": written,
         "failed": failed,
-        "message": f"因子完成，写入 {written}，失败 {failed}" if not stopped else f"已停止，写入 {written}",
+        "message": f"复权因子完成，写入 {written}，失败 {failed}" if not stopped else f"已停止，写入 {written}",
     })
     _emit()
     log.info("复权因子 %s → %s：写入 %s，失败 %s", start, end, written, failed)

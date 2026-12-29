@@ -68,8 +68,9 @@ Status: resolved
 - 所有用例用 monkeypatch 替换网络函数，不得真实联网。
 ## Comments
 
-- 实现落在 `server/qd/sync/startup_sync.py`，9 步而非 10 步：`limit_reason` 不单独成步，由 `_theme_v2_chain` 第一步负责，避免同区间重复拉两遍 THS。
+- 实现落在 `server/qd/sync/startup_sync.py`，9 步而非 10 步：`limit_reason` 不单独成步，由 `_theme_v2_chain` 第一步负责，避免同区间重复拉两遍 THS。（05 审查已翻回 10 步：`limit_reason` 恢复独立一步，启动自检以 `with_reason=False` 调链路。）
 - 取消粒度按 Q11 下沉到批次：`sync_history` / `sync_adj_factors` / `sync_pools_range` 新增可选 `should_stop`，批次间检查；`sync_history` 被停止时返回 `{"written", "stopped": True}`（不传参数时仍返回 int）。
 - 长步骤通过 `_sub_progress` 把批次级进度转成 `{stage, done, total, message}` 上报，抽屉能看到“日线 批次 3/55”。
+- `min_date` 语义拆分：`min_date` 只取日线缺口日与派生缺日的最早日（复权因子是 `(股票, 交易日)` 级缺口，不能把区间起点拖回 2023 年），复权因子缺口最早日期单独放在 `factor_min_date`，用于日志提示“复权因子缺口最早 …”。
 - 验证：`pytest tests/test_startup_sync.py tests/test_scheduler_theme_chain.py tests/test_history_sync.py tests/test_adj_factors.py tests/test_data_coverage.py` → 28 passed。
 

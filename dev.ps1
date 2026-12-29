@@ -9,7 +9,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if ($SkipStartupSync) { $env:QD_STARTUP_SYNC = '0' }
 $root = $PSScriptRoot
 $devDir = Join-Path $root '.dev'
 $pidFile = Join-Path $devDir 'pids.json'
@@ -117,8 +116,11 @@ if (-not $FrontendOnly -and $BackendOnly) {
   Write-Host "启动后端: http://127.0.0.1:$BackendPort/api" -ForegroundColor Cyan
   Push-Location $serverDir
   try {
+    # 只在拉起后端期间生效，启动后立即恢复，避免污染同一终端里的其它命令
+    if ($SkipStartupSync) { $env:QD_STARTUP_SYNC = '0' }
     & $qdExe serve --host 127.0.0.1 --port $BackendPort --scheduler
   } finally {
+    Remove-Item Env:QD_STARTUP_SYNC -ErrorAction SilentlyContinue
     Pop-Location
   }
   exit 0
@@ -129,10 +131,16 @@ $backendProc = $null
 try {
   if (-not $FrontendOnly) {
     Write-Host "[1/3] 启动后端 API: http://127.0.0.1:$BackendPort" -ForegroundColor Cyan
-    $backendProc = Start-Process -FilePath $qdExe `
-      -ArgumentList @('serve', '--host', '127.0.0.1', '--port', "$BackendPort", '--scheduler') `
-      -WorkingDirectory $serverDir -WindowStyle Hidden -PassThru `
-      -RedirectStandardOutput $backendOut -RedirectStandardError $backendErr
+    if ($SkipStartupSync) { $env:QD_STARTUP_SYNC = '0' }
+    try {
+      $backendProc = Start-Process -FilePath $qdExe `
+        -ArgumentList @('serve', '--host', '127.0.0.1', '--port', "$BackendPort", '--scheduler') `
+        -WorkingDirectory $serverDir -WindowStyle Hidden -PassThru `
+        -RedirectStandardOutput $backendOut -RedirectStandardError $backendErr
+    } finally {
+      # 子进程已继承环境变量，这里立即恢复，避免前端 dev 进程也带上
+      Remove-Item Env:QD_STARTUP_SYNC -ErrorAction SilentlyContinue
+    }
     Set-Content -Path $pidFile -Value (@{ backend = $backendProc.Id } | ConvertTo-Json)
 
     Write-Host '[2/3] 等待后端 API 就绪...' -ForegroundColor Cyan

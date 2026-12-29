@@ -497,7 +497,7 @@ def startup_sync() -> dict:
 
 @router.post("/startup-sync/stop")
 def startup_sync_stop() -> dict:
-    """请求停止启动自检：置进程内取消标记并把状态文案改为“已请求停止”。"""
+    """请求停止启动自检：置进程内取消标记、落库 ``cancel_requested`` 并改文案。"""
     db = get_database()
     from qd.sync.startup_sync import STATE_KEY
 
@@ -505,6 +505,8 @@ def startup_sync_stop() -> dict:
         raise HTTPException(status_code=409, detail="启动自检未在运行")
     current = _startup_state(db)
     current["message"] = "已请求停止"
+    # 保留其余字段，只补取消标记：重启后前端仍能看到“已请求停止”
+    current["cancel_requested"] = True
     db.set_state(STATE_KEY, json.dumps(current, ensure_ascii=False), _now())
     return {"accepted": True}
 
@@ -636,16 +638,27 @@ def sync(payload: DataSyncRequest) -> dict:
 
         return _start_data_job(db, "minute_archive", _run, job_id)
     elif scope == "startup":
-        from qd.sync.startup_sync import claim_startup_lock, run_startup_sync
+        from qd.sync.startup_sync import (
+            claim_startup_lock,
+            release_startup_lock,
+            run_startup_sync,
+        )
 
-        # 单飞占位：与 lifespan 自动启动共用同一把锁，已有自检在跑直接 409
-        if not claim_startup_lock(db):
-            raise HTTPException(status_code=409, detail="启动自检已在运行")
+        # 单飞占位：与 lifespan 自动启动共用同一把锁，本进程已有同名活任务才 409
+        if not claim_startup_lock(db, live_job=jobs.get("startup_sync") is not None):
+            raise HTTPException(
+                status_code=409,
+                detail={"message": "启动自检已在运行", "startup_sync": _startup_state(db)},
+            )
 
         def _run() -> dict:
             return run_startup_sync(db, cfg, should_stop=_startup_cancelled)
 
-        return _start_data_job(db, "startup", _run, "startup_sync")
+        try:
+            return _start_data_job(db, "startup", _run, "startup_sync")
+        except Exception:  # noqa: BLE001 - 提交失败回滚占位，避免 DB 永久卡在 running
+            release_startup_lock(db)
+            raise
     else:
         raise HTTPException(status_code=400, detail=f"未知同步范围: {scope}")
     if not notes:

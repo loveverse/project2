@@ -91,10 +91,15 @@ def _summarize(result: Any) -> Any:
     return result
 
 
-def _theme_v2_chain(db: Database, cfg: dict, start: str, end: str | None = None) -> dict:
+def _theme_v2_chain(
+    db: Database, cfg: dict, start: str, end: str | None = None, with_reason: bool = True
+) -> dict:
     """收盘后按依赖顺序重建 v2 题材链路；单步失败只记录，不阻断后续步骤。
 
     支持区间重建：``end`` 缺省等于 ``start``，即逐日调用保持原单日语义。
+    ``with_reason=False`` 时不拉涨停原因，供启动自检用自己的独立步骤拉取一次，
+    避免同区间重复请求 THS。单日沿用 ``date=`` 形态：区间形态会按 ``trade_calendar``
+    过滤，单日不在日历里时会静默返回空。
     """
     start = str(start)[:10]
     end = str(end or start)[:10]
@@ -109,10 +114,14 @@ def _theme_v2_chain(db: Database, cfg: dict, start: str, end: str | None = None)
     from qd.features.theme_roles import rebuild_theme_roles
     from qd.sync.reason_sync import sync_limit_reason
 
+    def _limit_reason() -> Any:
+        if start == end:
+            return sync_limit_reason(db, cfg, date=start, force=True)
+        return sync_limit_reason(db, cfg, start=start, end=end, force=True)
+
     steps: list[tuple[str, Callable[[], Any]]] = [
-        # 先落涨停原因，v2 强度依赖唯一主因；force 覆盖盘中 ths_intraday 行为最终收盘口径。
-        # 涨停原因由本链路第一步负责，启动自检不再单独成步，避免同区间重复拉取 THS
-        ("limit_reason", lambda: sync_limit_reason(db, cfg, start=start, end=end, force=True)),
+        # 先落涨停原因，v2 强度依赖唯一主因；force 覆盖盘中 ths_intraday 行为最终收盘口径
+        ("limit_reason", _limit_reason),
         ("theme_v2", lambda: rebuild_theme_v2(db, cfg, start, end)),
         ("regulation", lambda: rebuild_stock_regulation(db, start, end)),
         ("mainline", lambda: rebuild_mainline(db, start, end)),
@@ -123,6 +132,8 @@ def _theme_v2_chain(db: Database, cfg: dict, start: str, end: str | None = None)
         ("catchup", lambda: rebuild_catchup_pool(db, start, end)),
         ("theme_end", lambda: rebuild_theme_end(db, start, end)),
     ]
+    if not with_reason:
+        steps = [entry for entry in steps if entry[0] != "limit_reason"]
     result: dict[str, Any] = {}
     for name, step in steps:
         try:
