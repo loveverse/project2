@@ -1,6 +1,6 @@
 """短线知识库：加载、校验与只读访问。
 
-知识库以 ``config/short_term_playbook.yaml`` 为单一事实源，
+知识库以 ``server/config/short_term_playbook.yaml`` 为单一事实源，
 供接口、前端知识页与后续代码规则读取，避免阈值散落在代码常量中。
 """
 
@@ -12,8 +12,9 @@ from typing import Any
 
 import yaml
 
-ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_PATH = ROOT / "config" / "short_term_playbook.yaml"
+from qd.config import CONFIG_DIR
+
+DEFAULT_PATH = CONFIG_DIR / "short_term_playbook.yaml"
 
 # 知识库必需的内容分区（version / updated_at 单独校验）
 REQUIRED_SECTIONS = (

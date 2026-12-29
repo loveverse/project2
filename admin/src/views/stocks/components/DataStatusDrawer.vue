@@ -67,6 +67,7 @@ const jobProgress = computed(() => {
     parts.push(`完成 ${num(p.done)}${p.total != null ? ` / ${num(p.total)}` : ''}`)
   }
   if (p.written != null) parts.push(`写入 ${num(p.written)}`)
+  if (p.missing_codes != null) parts.push(`剩余缺口 ${num(p.missing_codes)}`)
   if (p.failed != null) parts.push(`失败 ${num(p.failed)}`)
   if (p.message) parts.push(String(p.message))
   return parts.join(' · ')
@@ -96,8 +97,9 @@ function finishJob(statusValue: string) {
     syncError.value = job.value?.error || job.value?.progress?.message || '补缺口任务失败'
   } else if (statusValue === 'done') {
     const rangeText = result.start && result.end ? `（${result.start} ~ ${result.end}）` : ''
-    const written = result.daily_bars ?? result.written
-    syncNote.value = `补缺口任务完成${rangeText}${written != null ? `，写入 ${num(written)} 行` : ''}；覆盖状态已刷新。`
+    const written = result.daily_bars ?? result.written ?? result.adj_factors?.written
+    const label = String(job.value?.kind || '').includes('adj') ? '复权因子任务' : '补缺口任务'
+    syncNote.value = `${label}完成${rangeText}${written != null ? `，写入 ${num(written)} 行` : ''}；覆盖状态已刷新。`
   } else {
     syncNote.value = `补缺口任务状态：${statusValue || '未知'}`
   }
@@ -173,6 +175,35 @@ async function syncHistory() {
   }
 }
 
+async function syncAdj() {
+  if (syncBusy.value) return
+  syncBusy.value = true
+  syncMode.value = 'adj'
+  syncError.value = ''
+  syncNote.value = ''
+  job.value = null
+  try {
+    const result = await api.post('/api/data/sync', {
+      scope: 'adj_factors',
+      start: '2023-01-01'
+    })
+    if (result?.job_id) {
+      job.value = result.job || { job_id: result.job_id, status: 'running', progress: {}, result: {} }
+      syncNote.value = `已提交复权因子任务 ${result.job_id}，后台执行中…`
+      startPolling(result.job_id)
+    } else {
+      syncNote.value = '复权因子补齐已完成。'
+      syncBusy.value = false
+      syncMode.value = ''
+      await loadStatus()
+    }
+  } catch (e: any) {
+    syncError.value = e?.message || '复权因子任务提交失败'
+    syncBusy.value = false
+    syncMode.value = ''
+  }
+}
+
 watch(dataDate, (value) => emit('update:dataDate', value), { immediate: true })
 
 onMounted(() => {
@@ -215,6 +246,9 @@ onBeforeUnmount(() => {
         </el-button>
         <el-button size="small" :loading="syncMode === 'history'" :disabled="syncBusy" @click="syncHistory">
           {{ syncMode === 'history' ? '补缺口中…' : '补缺口' }}
+        </el-button>
+        <el-button size="small" :loading="syncMode === 'adj'" :disabled="syncBusy" @click="syncAdj">
+          {{ syncMode === 'adj' ? '补因子中…' : '补复权因子' }}
         </el-button>
       </div>
 
@@ -336,7 +370,8 @@ onBeforeUnmount(() => {
             <span class="chip muted" v-for="d in recentMissing.slice(0, 12)" :key="d">{{ d }}</span>
           </div>
           <div class="note" style="margin-top: 10px">
-            “补缺口”按 2023-01-01 至最新交易日执行历史回补；长任务在后台运行，完成后自动刷新覆盖状态。
+            “补缺口”按 2023-01-01 至最新交易日分批回补日线，“补复权因子”单独补齐缺失复权因子。
+            任务按批次写入数据库，中断后再次点击会从剩余缺口继续，不会重复下载已完成部分。
           </div>
         </template>
     </div>

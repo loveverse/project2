@@ -10,6 +10,8 @@ import { useTrading } from './composables/useTrading'
 import type { ThemeGroup, WorkspaceTab } from './types'
 import CompareToolbar from './components/CompareToolbar.vue'
 import DataStatusDrawer from './components/DataStatusDrawer.vue'
+import DeviationPanel from './components/DeviationPanel.vue'
+import IndexChartPanel from './components/IndexChartPanel.vue'
 import IntradayDialog from './components/IntradayDialog.vue'
 import MarketStrip from './components/MarketStrip.vue'
 import PicksSidebar from './components/PicksSidebar.vue'
@@ -37,6 +39,7 @@ const themeGroupsOpen = ref(true)
 const themeGroups = ref<ThemeGroup[]>([])
 const compareOpen = ref(false)
 const compareData = ref<any>({ dates: [], series: [] })
+const deviationLatest = ref<any>(null)
 const compareIndexOn = ref(true)
 const picksOpen = ref(false)
 const themeMode = ref(false)
@@ -45,6 +48,15 @@ const themeBars = ref<any>(null)
 const themeLoading = ref(false)
 const themeError = ref('')
 let themeSeq = 0
+const indexMode = ref(false)
+const selectedIndex = ref<any>(null)
+const indexBars = ref<any>(null)
+const indexLoading = ref(false)
+const indexError = ref('')
+const indexChan = ref<any>(null)
+const indexChanLoading = ref(false)
+const indexChanError = ref('')
+let indexSeq = 0
 const themeOptions = computed(() => themeGroups.value.map((group) => group.theme_name))
 
 const WORKSPACE_VIEWS: WorkspaceTab[] = ['cockpit', 'backtest', 'knowledge']
@@ -68,6 +80,14 @@ let intraday!: ReturnType<typeof useIntraday>
 
 const search = useStockSearch({ selectStock: (row) => detail.selectStock(row) })
 const { query, includeDelisted, searchLoading, searchError, results, searched, selected, searchOpen, onEnter } = search
+
+watch(
+  () => selected.value?.code,
+  () => {
+    // 切换个股时先清空偏离摘要，避免新股票加载完成前显示上一只股票的旧值。
+    deviationLatest.value = null
+  }
+)
 
 detail = useStockDetail({ selected, searchOpen, getIntraday: () => intraday })
 const { profile, bars, chan, detailLoading, barsLoading, chanLoading, detailError, barsError, chanError, adjust, showChan, showStrokes, showSegments, showZhongshu, showSignals, chartMode, rows, barsAdjustLabel, fractals, strokes, segments, zhongshu, signals, divergences, verdictSummary, verdictConfidenceLabel, adjustWarning, selectStock, setAdjust, setChartMode } = detail
@@ -142,6 +162,7 @@ function togglePicks() {
 
 async function openTheme(group: any) {
   if (!group?.theme) return
+  indexMode.value = false
   selectedTheme.value = group
   themeMode.value = true
   themeLoading.value = true
@@ -162,8 +183,41 @@ async function openTheme(group: any) {
   }
 }
 
+async function openIndex(idx: any) {
+  if (!idx?.code) return
+  themeMode.value = false
+  selectedIndex.value = idx
+  indexMode.value = true
+  indexBars.value = null
+  indexChan.value = null
+  indexError.value = ''
+  indexChanError.value = ''
+  indexLoading.value = true
+  indexChanLoading.value = true
+  const seq = ++indexSeq
+  const code = encodeURIComponent(idx.code)
+  const [barsResult, chanResult] = await Promise.allSettled([
+    api.get(`/api/market/index/${code}/bars${qs({ limit: 160 })}`),
+    api.get(`/api/market/index/${code}/chan`)
+  ])
+  if (seq !== indexSeq) return
+  if (barsResult.status === 'fulfilled') {
+    indexBars.value = barsResult.value
+  } else {
+    indexError.value = barsResult.reason?.message || '指数 K 线加载失败'
+  }
+  if (chanResult.status === 'fulfilled') {
+    indexChan.value = chanResult.value
+  } else {
+    indexChanError.value = chanResult.reason?.message || '指数缠论加载失败'
+  }
+  indexLoading.value = false
+  indexChanLoading.value = false
+}
+
 function onSelectStock(stock: any) {
   themeMode.value = false
+  indexMode.value = false
   void selectStock(stock)
 }
 
@@ -207,7 +261,7 @@ onMounted(() => {
     />
 
     <div class="terminal-main">
-      <MarketStrip @update:market-trading="marketTrading = $event" />
+      <MarketStrip @update:market-trading="marketTrading = $event" @select-index="openIndex" />
 
       <TerminalToolbar
         ref="toolbarRef"
@@ -230,8 +284,19 @@ onMounted(() => {
       />
 
       <template v-if="workspaceTab === 'terminal'">
+        <IndexChartPanel
+          v-if="indexMode"
+          :index="selectedIndex"
+          :bars="indexBars"
+          :loading="indexLoading"
+          :error="indexError"
+          :chan="indexChan"
+          :chan-loading="indexChanLoading"
+          :chan-error="indexChanError"
+          @back="indexMode = false"
+        />
         <ThemeChartPanel
-          v-if="themeMode"
+          v-else-if="themeMode"
           :theme="selectedTheme"
           :bars="themeBars"
           :loading="themeLoading"
@@ -252,6 +317,13 @@ onMounted(() => {
             @chart-click="onChartClick"
           />
 
+          <DeviationPanel
+            v-if="chartMode === 'daily' && (profile?.code || selected?.code)"
+            :code="profile?.code || selected?.code"
+            :name="profile?.name || selected?.name"
+            @update:latest="deviationLatest = $event"
+          />
+
           <CompareToolbar
             v-model:open="compareOpen"
             :bars="bars"
@@ -268,6 +340,7 @@ onMounted(() => {
             :intraday-bars="intradayBars" :intraday-bars-date="intradayBarsDate" :timeshare-loading="timeshareLoading"
             :timeshare-error="timeshareError" :intraday-bars-error="intradayBarsError" :minutes-data="minutesData"
             :minute-period="minutePeriod" :minute-rows="minuteRows" :minutes-loading="minutesLoading" :minutes-error="minutesError"
+            :deviation="chartMode === 'daily' ? deviationLatest : null"
           />
 
           <IntradayDialog

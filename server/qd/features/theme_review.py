@@ -2,7 +2,7 @@
 
 口径：
 - 每只涨停股按 ``reason_raw`` 的标签从左到右归因，名称炒作 > 并购重组 > 普通题材；
-- 细题材经 ``config/theme_review_category.yaml`` 的 ``aliases`` / ``keywords`` 归并；
+- 细题材经 ``server/config/theme_review_category.yaml`` 的 ``aliases`` / ``keywords`` 归并；
 - 未配置的标签保留原文作为「当日新题材」候选，按当日家数动态成组；
 - 当日家数低于 ``min_zt`` 的分类并入 ``fallback``（其他概念）。
 
@@ -18,15 +18,16 @@ from typing import Any
 import pandas as pd
 import yaml
 
-from qd.config import ROOT
+from qd.config import CONFIG_DIR
 from qd.sync.reason_sync import split_reason_tags
+
+CONFIG_PATH = CONFIG_DIR / "theme_review_category.yaml"
 
 FALLBACK = "其他概念"
 NAME_PLAY = "名称炒作"
 ACQUISITION = "并购重组"
 
 DEFAULT_MIN_ZT = 2
-CONFIG_PATH = Path(ROOT) / "config" / "theme_review_category.yaml"
 
 # 证监会行业代码（如 C39计算机、Q84卫生）；行业字段只做兜底，不得单独成组。
 _INDUSTRY_CODE_RE = re.compile(r"^[A-Z]\d{2}")

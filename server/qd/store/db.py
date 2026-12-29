@@ -129,6 +129,8 @@ _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
         "role": "VARCHAR",
         "theme_confidence": "VARCHAR",
         "setup": "VARCHAR",
+        "setup_family": "VARCHAR",
+        "mainline_locked": "BOOLEAN",
         "identities": "VARCHAR",
         "dragon_state": "VARCHAR",
         "exit_hint": "VARCHAR",

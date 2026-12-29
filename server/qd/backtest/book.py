@@ -40,6 +40,10 @@ class Position:
     role: str = ""
     theme_confidence: str = ""
     take_profit_mode: str = ""
+    # 镜头族归因：龙头二波 / 首板打板 / 一进二
+    setup_family: str = ""
+    # 入场时题材是否属于锁定主升父题材（验收口径）
+    mainline_locked: bool = False
     volume_half_done: bool = False
     broken_half_done: bool = False
     accel_half_done: bool = False
@@ -83,6 +87,10 @@ class ClosedTrade:
     role: str = ""
     theme_confidence: str = ""
     setup: str = ""
+    # 镜头族归因：龙头二波 / 首板打板 / 一进二
+    setup_family: str = ""
+    # 入场时题材是否属于锁定主升父题材（验收口径）
+    mainline_locked: bool = False
     identities: str = ""
     dragon_state: str = ""
     exit_hint: str = ""
@@ -203,6 +211,8 @@ class Book:
                 role=pos.role,
                 theme_confidence=pos.theme_confidence,
                 setup=pos.setup,
+                setup_family=pos.setup_family,
+                mainline_locked=pos.mainline_locked,
                 identities=pos.identities,
                 dragon_state=pos.dragon_state,
                 exit_hint=pos.exit_hint,

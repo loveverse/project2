@@ -10,10 +10,10 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from qd.config import CONFIG_DIR
 from qd.utils.symbols import board_of, is_st_name
 
-ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_PATH = ROOT / "config" / "anomaly_rules.yaml"
+DEFAULT_PATH = CONFIG_DIR / "anomaly_rules.yaml"
 
 DEFAULT_RULES: dict[str, Any] = {
     "version": "2026.1",

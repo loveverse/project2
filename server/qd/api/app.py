@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from qd.api.deps import get_config, get_database, latest_date
 from qd.api.routes_auction import router as auction_router
 from qd.api.routes_backtest import router as backtest_router
+from qd.api.routes_content import router as content_router
 from qd.api.routes_data import router as data_router
 from qd.api.routes_intraday import router as intraday_router
 from qd.api.routes_market import router as market_router
@@ -63,7 +64,7 @@ def create_app() -> FastAPI:
     for router in (
         stocks_router, market_router, intraday_router, plan_router, auction_router,
         portfolio_router, trading_router, data_router, backtest_router,
-        research_router, workbench_router,
+        research_router, workbench_router, content_router,
     ):
         app.include_router(router)
 
@@ -118,16 +119,16 @@ def create_app() -> FastAPI:
             "last_jobs": last_jobs,
         }
 
-    dist = Path(get_config()["app"]["root"]) / "web" / "dist"
+    dist = Path(get_config()["app"]["root"]) / "admin" / "dist"
     if dist.exists():
-        app.mount("/", StaticFiles(directory=str(dist), html=True), name="web")
+        app.mount("/", StaticFiles(directory=str(dist), html=True), name="admin")
     else:
         @app.get("/", include_in_schema=False)
         def root() -> dict:
             return {
                 "name": "短线情绪周期选股系统",
                 "api": "/docs",
-                "web": "前端未构建：cd web && npm install && npm run build",
+                "admin": "前端未构建：pnpm --filter @qd/admin build",
             }
 
     log.info("API 已创建，前端目录存在=%s", dist.exists())

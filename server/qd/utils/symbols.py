@@ -19,7 +19,7 @@ def board_of(code: str) -> str:
     code = normalize_code(code)
     if code.startswith(("688", "689")):
         return "kc"
-    if code.startswith(("300", "301")):
+    if code.startswith(("300", "301", "302")):
         return "cy"
     if code.startswith(("8", "4", "92")):
         return "bj"

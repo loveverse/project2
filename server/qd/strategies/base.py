@@ -12,6 +12,7 @@ from typing import Any, Callable
 import pandas as pd
 
 from qd.features.ladder import first_seal_minutes
+from qd.features.mainline_cycle import build_mainline_cycle, load_theme_taxonomy
 from qd.features.theme_view import attach_primary_theme, attach_recent_theme, parse_json, strength_view
 from qd.store.db import Database
 from qd.utils.symbols import limit_percent
@@ -108,6 +109,22 @@ def _text(value: Any) -> str:
     return str(value).strip()
 
 
+def _json_list(value: Any) -> list[str]:
+    """容错解析 JSON 数组；已解析列表或非法输入返回空列表。"""
+    if isinstance(value, (list, tuple)):
+        return [_text(item) for item in value if _text(item)]
+    text = _text(value)
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [_text(item) for item in parsed if _text(item)]
+
+
 def _float_series(frame: pd.DataFrame, key: str) -> pd.Series:
     """取数值列并填充 0；缺列时返回与索引对齐的全 0 序列。"""
     if frame is None or frame.empty:
@@ -176,6 +193,12 @@ class StrategyContext:
     theme_end: pd.DataFrame = field(default_factory=pd.DataFrame)
     regulation: pd.DataFrame = field(default_factory=pd.DataFrame)
     theme_strength_history: pd.DataFrame = field(default_factory=pd.DataFrame, repr=False)
+    # 情绪闸门历史：date<=T 最近 21 个交易日 market_daily 与全部监管日表
+    market_history: pd.DataFrame = field(default_factory=pd.DataFrame, repr=False)
+    regulation_history: pd.DataFrame = field(default_factory=pd.DataFrame, repr=False)
+    # 父题材主升周期：当日行为 dict，历史为 date<=T 的整段结果
+    mainline_cycle: dict[str, Any] = field(default_factory=dict)
+    mainline_cycle_history: pd.DataFrame = field(default_factory=pd.DataFrame, repr=False)
     _pullback_cache: dict[tuple[str, str, int], dict[str, Any]] = field(
         default_factory=dict, repr=False
     )
@@ -465,6 +488,37 @@ class StrategyContext:
     def role_of(self, code: str, theme: str) -> str:
         return _text(self.theme_role(code, theme).get("role"))
 
+    def is_core_member(self, code: str, theme: str) -> bool | None:
+        """T 日题材归属表是否存在该股的核心成员行。
+
+        返回 None 表示归属数据缺失（空表或缺列），调用方回退旧口径；
+        True 表示该 code 在匹配题材下有 core 行，False 表示明确不具备 core 身份。
+        """
+        frame = self.membership
+        if frame is None or frame.empty:
+            return None
+        if "code" not in frame.columns or "membership_type" not in frame.columns:
+            return None
+        hit = frame[frame["code"].astype(str) == str(code)]
+        if hit.empty:
+            return False
+        core = hit[hit["membership_type"].astype(str).str.lower() == "core"]
+        if core.empty:
+            return False
+        key = _text(theme)
+        if not key:
+            return True
+        mask = pd.Series(False, index=core.index)
+        for col in ("theme_name", "theme_id"):
+            if col in core.columns:
+                mask |= core[col].astype(str) == key
+        if mask.any():
+            return True
+        resolved = self.resolve_theme_id(key)
+        if resolved and "theme_id" in core.columns:
+            return bool((core["theme_id"].astype(str) == resolved).any())
+        return False
+
     def primary_theme_of(self, code: str) -> str:
         code = str(code)
         if self.membership is not None and not self.membership.empty:
@@ -518,6 +572,84 @@ class StrategyContext:
         target = str(self.date)[:10]
         hit = series[series["date"].astype(str).str[:10] == target]
         return {} if hit.empty else hit.iloc[-1].to_dict()
+
+    def mainline_row(self) -> dict[str, Any]:
+        """当日父题材主升周期行；无数据时返回空字典。"""
+        if not self.mainline_cycle:
+            return {}
+        return dict(self.mainline_cycle)
+
+    def locked_parents(self) -> list[str]:
+        """当日锁定（含并行锁定）的根父题材列表。"""
+        row = self.mainline_row()
+        return _json_list(row.get("locked_parents"))
+
+    def mainline_parent_of(self, theme: str) -> str:
+        """题材的根父题材名；无法解析时返回空串。"""
+        key = _text(theme)
+        if not key:
+            return ""
+        row = self.mainline_row()
+        mapping = parse_json(row.get("theme_parent_json"))
+        parent = _text(mapping.get(key))
+        if parent:
+            return parent
+        locked = self.locked_parents()
+        if key in locked:
+            return key
+        hit = self._theme_hit(self.theme_strength_history, key)
+        name = _text(hit.get("theme_name"))
+        if not name:
+            return ""
+        parent = _text(mapping.get(name))
+        if parent:
+            return parent
+        return name if name in locked else ""
+
+    def is_theme_in_mainline(self, theme: str) -> bool:
+        """题材名或 theme_id 是否属于锁定父题材下的可交易子题材。"""
+        key = _text(theme)
+        if not key or not self.mainline_cycle:
+            return False
+        locked = self.locked_parents()
+        if not locked:
+            return False
+        parent = self.mainline_parent_of(key)
+        if not parent or parent not in locked:
+            return False
+        eligible = _json_list(self.mainline_row().get("eligible_themes_json"))
+        if not eligible:
+            return False
+        if key in eligible:
+            return True
+        hit = self._theme_hit(self.theme_strength_history, key)
+        name = _text(hit.get("theme_name"))
+        return bool(name and name in eligible)
+
+    def theme_cycle_peak_boards(self, theme: str) -> int:
+        """题材当日 ``theme_role_daily`` 中所有行的周期最高板最大值；缺表返回 0。"""
+        roles = self.theme_roles
+        if (
+            roles is None
+            or roles.empty
+            or "cycle_peak_boards" not in roles.columns
+        ):
+            return 0
+        key = _text(theme)
+        if not key:
+            return 0
+        mask = pd.Series(False, index=roles.index)
+        for col in ("theme_id", "theme_name"):
+            if col in roles.columns:
+                mask |= roles[col].astype(str) == key
+        if not mask.any():
+            resolved = self.resolve_theme_id(key)
+            if resolved and "theme_id" in roles.columns:
+                mask = roles["theme_id"].astype(str) == resolved
+        if not mask.any():
+            return 0
+        values = pd.to_numeric(roles.loc[mask, "cycle_peak_boards"], errors="coerce").dropna()
+        return int(values.max()) if not values.empty else 0
 
     def _cycle_start_date(self, theme: str) -> str:
         """从 theme_role_daily 取该题材本轮周期起点；优先 cycle_start_date。"""
@@ -899,12 +1031,42 @@ class StrategyContext:
         )
         theme_strength_history = cls._query_or_empty(
             db,
-            "SELECT date, theme_id, theme_name, zt_count, max_board, zt_20cm, "
+            "SELECT date, theme_id, theme_name, theme_level, zt_count, max_board, zt_20cm, "
             "persistence, cycle_leader_code, cycle_leader_peak_boards, leader_reg_state, "
             "zt_2, zt_3, zt_4plus, leader_code FROM theme_strength_daily "
             "WHERE date BETWEEN ? AND ? ORDER BY date",
             (start, date),
         )
+        taxonomy = load_theme_taxonomy(db, cfg)
+        mainline_cycle_history = build_mainline_cycle(theme_strength_history, taxonomy, cfg)
+        mainline_cycle: dict[str, Any] = {}
+        if not mainline_cycle_history.empty:
+            today_cycle = mainline_cycle_history[
+                mainline_cycle_history["date"].astype(str).str[:10] == date
+            ]
+            if not today_cycle.empty:
+                mainline_cycle = today_cycle.iloc[-1].to_dict()
+
+        # 情绪闸门：当日 + 前 20 个交易日 market_daily；监管历史按 date<=T 一次取回
+        market_history = cls._query_or_empty(
+            db,
+            "SELECT * FROM market_daily WHERE date <= ? ORDER BY date DESC LIMIT 21",
+            (date,),
+        )
+        if not market_history.empty:
+            market_history = market_history.copy()
+            market_history["date"] = market_history["date"].astype(str).str[:10]
+            market_history = market_history.sort_values("date", kind="stable").reset_index(drop=True)
+        regulation_history = cls._query_or_empty(
+            db,
+            "SELECT * FROM stock_regulation_daily WHERE date <= ? ORDER BY date",
+            (date,),
+        )
+        if not regulation_history.empty:
+            regulation_history = regulation_history.copy()
+            regulation_history["date"] = regulation_history["date"].astype(str).str[:10]
+            if "code" in regulation_history.columns:
+                regulation_history["code"] = regulation_history["code"].astype(str)
 
         return cls(
             date=date,
@@ -927,6 +1089,10 @@ class StrategyContext:
             theme_end=theme_end,
             regulation=regulation,
             theme_strength_history=theme_strength_history,
+            market_history=market_history,
+            regulation_history=regulation_history,
+            mainline_cycle=mainline_cycle,
+            mainline_cycle_history=mainline_cycle_history,
         )
 
 

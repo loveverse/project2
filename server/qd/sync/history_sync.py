@@ -25,6 +25,8 @@ ADJ_COLS = ["code", "date", "factor", "source", "quality"]
 # 历史回补默认区间：2023-01-01 至最新已收盘交易日
 DEFAULT_START = "2023-01-01"
 MAIN_INDEX_CODES = ["sh000001", "sz399001", "sz399006", "sh000688"]
+# 个股偏离值基准：上证 A 指 / 深证 A 指 / 创业板综指（科创 50 已在主要指数内）
+BENCHMARK_INDEX_CODES = ["sh000002", "sz399107", "sz399102"]
 BJ_INDEX_CODE = "bj899050"
 
 
@@ -146,8 +148,19 @@ def sync_indices(
     end: str | None = None,
     codes: list[str] | None = None,
 ) -> dict:
-    """补齐主要指数；北证 50 尽力而为并写质量状态，不阻塞主验收。"""
-    targets = list(codes or MAIN_INDEX_CODES)
+    """补齐主要指数与个股偏离值基准指数；北证 50 尽力而为并写质量状态。"""
+    if codes:
+        targets = list(codes)
+    else:
+        targets = list(MAIN_INDEX_CODES)
+        for code in BENCHMARK_INDEX_CODES:
+            if code not in targets:
+                targets.append(code)
+    # 科创 50 是科创板基准，即使调用方只传了部分代码也补同步一次
+    if "sh000688" not in targets:
+        targets.append("sh000688")
+    targets = list(dict.fromkeys(targets))
+
     result: dict[str, dict] = {}
     for code in targets:
         try:
@@ -359,17 +372,18 @@ def sync_history(
     start: str | None = None,
     end: str | None = None,
     limit: int | None = None,
-    batch_codes: int = 200,
+    batch_codes: int = 100,
     provider: str = "akshare",
     progress=None,
     progress_key: str | None = None,
-    workers: int = 4,
+    workers: int = 8,
     timeout: float = 10.0,
 ) -> int:
     """按“股票 × 交易日”缺口回补全 A 日线（含北交所），支持断点与进度回调。
 
-    AkShare 为主；沪深缺口若仍缺失则用 Baostock 兜底。batch_codes 保留兼容参数，
-    实际按每只股票的缺失区间决定下载量，不再整段重复下载。
+    AkShare 为主；沪深缺口若仍缺失则用 Baostock 兜底。按 batch_codes 分批拉取并
+    立即写入数据库，任何一批失败或进程中断都不会丢失已完成批次；再次执行时
+    ``_gap_ranges`` 只会识别剩余缺口，从而实现断点续传。
     """
     default_start, default_end = default_history_range(db)
     start = str(start or default_start)[:10]
@@ -410,7 +424,7 @@ def sync_history(
     state["missing_codes"] = len(gaps)
     if not gaps:
         fill_bj_list_dates(db)
-        state.update({"done": total, "message": "无缺口"})
+        state.update({"done": total, "total": total, "message": "无缺口"})
         _emit()
         log.info("区间 %s → %s 无缺口（%s 只），跳过重复回补", start, end, total)
         return 0
@@ -418,52 +432,95 @@ def sync_history(
     _emit()
     st_map = _st_map(db)
     written = 0
+    state["total"] = len(gaps)
+    state["universe_total"] = total
+    batch_size = max(1, int(batch_codes or 100))
+    pending = list(gaps.items())
+    batches = [pending[i:i + batch_size] for i in range(0, len(pending), batch_size)]
+    processed = 0
 
-    def _on_progress(done: int, pull_total: int, code: str) -> None:
-        state.update({
-            "done": int(done),
-            "pull_total": int(pull_total),
-            "message": f"拉取 {code}",
-        })
-        _emit(persist=(done % 20 == 0 or done == pull_total))
+    for batch_idx, batch in enumerate(batches, 1):
+        batch_gaps = dict(batch)
 
-    if provider == "baostock":
+        def _on_progress(
+            done: int, pull_total: int, code: str, base: int = processed, idx: int = batch_idx
+        ) -> None:
+            state.update({
+                "stage": "daily_bars",
+                "done": int(base + done),
+                "total": len(gaps),
+                "pull_total": int(pull_total),
+                "written": written,
+                "message": f"批次 {idx}/{len(batches)} 拉取 {code}",
+            })
+            _emit(persist=(done % 20 == 0 or done == pull_total))
+
         try:
-            df = baostock_daily.daily_many(list(gaps), start, end)
-            df = _filter_to_gaps(df, gaps)
-        except Exception as exc:  # noqa: BLE001 - 单源失败保留缺口供后续重跑
-            log.warning("Baostock 历史缺口拉取失败: %s", exc)
+            if provider == "baostock":
+                df = baostock_daily.daily_many(
+                    list(batch_gaps), start, end, on_progress=_on_progress
+                )
+                df = _filter_to_gaps(df, batch_gaps)
+            else:
+                df = akshare_history.daily_gap_many(
+                    batch_gaps, workers=workers, is_st=st_map,
+                    on_progress=_on_progress, timeout=timeout,
+                )
+        except Exception as exc:  # noqa: BLE001 - 单批失败保留剩余缺口供下次重跑
+            log.warning("历史缺口批次 %s/%s 拉取失败: %s", batch_idx, len(batches), exc)
             df = pd.DataFrame()
-    else:
-        df = akshare_history.daily_gap_many(
-            gaps, workers=workers, is_st=st_map, on_progress=_on_progress, timeout=timeout
-        )
-    if df is not None and not df.empty:
-        written += db.upsert("daily_bars", df, BARS_COLS)
 
-    # AkShare 失败/北交所以外的缺口用 Baostock 兜底
+        if df is not None and not df.empty:
+            written += db.upsert("daily_bars", df, BARS_COLS)
+        processed += len(batch_gaps)
+        state.update({
+            "stage": "daily_bars",
+            "done": processed,
+            "total": len(gaps),
+            "written": written,
+            "message": f"批次 {batch_idx}/{len(batches)} 完成，写入 {written} 行",
+        })
+        _emit()
+        log.info(
+            "历史缺口批次 %s/%s 完成：%s 只，累计写入 %s 行",
+            batch_idx, len(batches), len(batch_gaps), written,
+        )
+
+    # AkShare 失败/北交所以外的缺口用 Baostock 兜底，同样分批写库
     if provider != "baostock":
         remaining = _gap_ranges(db, list(gaps), start, end)
         fallback = [code for code in remaining if board_of(code) != "bj"]
-        if fallback:
+        fallback_batches = [
+            fallback[i:i + batch_size] for i in range(0, len(fallback), batch_size)
+        ]
+        for idx, chunk in enumerate(fallback_batches, 1):
+            chunk_gaps = {code: remaining[code] for code in chunk}
             try:
-                fallback_df = baostock_daily.daily_many(fallback, start, end)
-                fallback_df = _filter_to_gaps(
-                    fallback_df, {code: remaining[code] for code in fallback}
-                )
+                fallback_df = baostock_daily.daily_many(chunk, start, end)
+                fallback_df = _filter_to_gaps(fallback_df, chunk_gaps)
                 if not fallback_df.empty:
                     written += db.upsert("daily_bars", fallback_df, BARS_COLS)
             except Exception as exc:  # noqa: BLE001 - 兜底失败不阻塞已写入数据
-                log.warning("Baostock 历史缺口兜底失败: %s", exc)
+                log.warning("Baostock 历史缺口兜底失败（第 %s 批）: %s", idx, exc)
+            state.update({
+                "stage": "baostock",
+                "done": len(gaps),
+                "total": len(gaps),
+                "written": written,
+                "message": f"Baostock 兜底 {idx}/{len(fallback_batches)}，写入 {written} 行",
+            })
+            _emit()
+            log.info("Baostock 兜底批次 %s/%s 完成，累计写入 %s 行", idx, len(fallback_batches), written)
 
     final_gaps = _gap_ranges(db, codes, start, end)
     fill_bj_list_dates(db)
     state.update({
-        "done": total,
+        "done": len(gaps),
+        "total": len(gaps),
         "missing_codes": len(final_gaps),
         "failed": len(final_gaps),
         "written": written,
-        "message": f"完成，剩余缺口 {len(final_gaps)} 只",
+        "message": f"完成，写入 {written} 行，剩余缺口 {len(final_gaps)} 只",
     })
     _emit()
     log.info("历史日线回补完成：%s 行（%s → %s），剩余缺口 %s 只", written, start, end, len(final_gaps))
@@ -513,10 +570,12 @@ def sync_adj_factors(
     progress=None,
     progress_key: str | None = None,
     workers: int = 8,
+    batch_codes: int = 100,
 ) -> dict:
     """补后复权累计因子；增量可传 recent_days 只更新最近窗口。
 
     factor = hfq_close / raw_close，因此 hfq = raw * factor，qfq = raw * factor / latest_factor。
+    按 batch_codes 分批拉取并立即写库，中断后再次执行只处理剩余缺失因子。
     """
     default_start, default_end = default_history_range(db)
     start = str(start or default_start)[:10]
@@ -584,29 +643,9 @@ def sync_adj_factors(
     # 只为缺失对的最小~最大日期拉因子，避免每日增量重复下载三年
     fetch_start = min(day for _code, day in pairs)
     fetch_end = max(day for _code, day in pairs)
-    state["total"] = len(pairs)
+    state["total"] = len(all_codes)
+    state["missing_pairs"] = len(pairs)
     _emit()
-
-    def _on_progress(stage: str):
-        def _cb(done: int, total_codes: int, code: str) -> None:
-            state.update({
-                "stage": stage,
-                "done": int(done),
-                "total": int(total_codes),
-                "message": f"因子 {code}",
-            })
-            _emit(persist=(done % 50 == 0 or done == total_codes))
-        return _cb
-
-    # AkShare 并发为主，Baostock 对沪深缺口兜底；北交所仅 AkShare 支持。
-    factors = pd.DataFrame(columns=ADJ_COLS)
-    try:
-        factors = akshare_history.adj_factors(
-            all_codes, fetch_start, fetch_end, workers=workers,
-            on_progress=_on_progress("adj_factors:akshare"),
-        )
-    except Exception as exc:  # noqa: BLE001 - 单源失败保留缺口给兜底/标记
-        log.warning("AkShare 复权因子失败: %s", exc)
 
     target = set(pairs)
 
@@ -621,17 +660,55 @@ def sync_adj_factors(
         frame = frame[[key in target for key in keys]].drop_duplicates(["code", "date"], keep="last")
         return frame
 
-    factors = _prepare(factors)
     written = 0
-    if not factors.empty:
-        written = db.upsert("adj_factors", factors, ADJ_COLS)
+    got: set[tuple[str, str]] = set()
+    batch_size = max(1, int(batch_codes or 100))
+    batches = [all_codes[i:i + batch_size] for i in range(0, len(all_codes), batch_size)]
+    processed = 0
 
-    got = set(zip(factors["code"], factors["date"])) if not factors.empty else set()
+    for batch_idx, batch in enumerate(batches, 1):
+        def _on_progress(
+            done: int, total_codes: int, code: str, base: int = processed, idx: int = batch_idx
+        ) -> None:
+            state.update({
+                "stage": "adj_factors:akshare",
+                "done": int(base + done),
+                "total": len(all_codes),
+                "message": f"批次 {idx}/{len(batches)} 因子 {code}",
+                "written": written,
+            })
+            _emit(persist=(done % 50 == 0 or done == total_codes))
+
+        try:
+            factors_batch = akshare_history.adj_factors(
+                batch, fetch_start, fetch_end, workers=workers,
+                on_progress=_on_progress,
+            )
+        except Exception as exc:  # noqa: BLE001 - 单批失败保留缺口给兜底/标记
+            log.warning("AkShare 复权因子批次 %s/%s 失败: %s", batch_idx, len(batches), exc)
+            factors_batch = pd.DataFrame(columns=ADJ_COLS)
+
+        factors_batch = _prepare(factors_batch)
+        if not factors_batch.empty:
+            written += db.upsert("adj_factors", factors_batch, ADJ_COLS)
+            got |= set(zip(factors_batch["code"], factors_batch["date"]))
+        processed += len(batch)
+        state.update({
+            "stage": "adj_factors:akshare",
+            "done": processed,
+            "total": len(all_codes),
+            "written": written,
+            "message": f"批次 {batch_idx}/{len(batches)} 完成，写入 {written} 行",
+        })
+        _emit()
+        log.info("复权因子批次 %s/%s 完成，累计写入 %s 行", batch_idx, len(batches), written)
+
     missing_codes = sorted({
         code for code, day in pairs
         if (code, day) not in got and board_of(code) != "bj"
     })
     state.update({
+        "stage": "adj_factors:baostock",
         "message": f"AkShare 完成，写入 {written}，缺失 {len(missing_codes)} 只待兜底",
         "written": written,
         "failed": len(missing_codes),
@@ -639,23 +716,44 @@ def sync_adj_factors(
     _emit()
     log.info("AkShare 复权因子写入 %s，缺失 %s 只待 Baostock 兜底", written, len(missing_codes))
 
-    fallback = pd.DataFrame(columns=ADJ_COLS)
-    if missing_codes:
+    fallback_batches = [
+        missing_codes[i:i + batch_size] for i in range(0, len(missing_codes), batch_size)
+    ]
+    for idx, chunk in enumerate(fallback_batches, 1):
+        def _fallback_progress(
+            done: int, total_codes: int, code: str, bidx: int = idx
+        ) -> None:
+            state.update({
+                "stage": "adj_factors:baostock",
+                "done": len(all_codes),
+                "total": len(all_codes),
+                "message": f"Baostock 批次 {bidx}/{len(fallback_batches)} 因子 {code}",
+                "written": written,
+            })
+            _emit(persist=(done % 20 == 0 or done == total_codes))
+
         try:
             fallback = baostock_daily.adj_factors(
-                missing_codes, fetch_start, fetch_end,
-                on_progress=_on_progress("adj_factors:baostock"),
+                chunk, fetch_start, fetch_end, on_progress=_fallback_progress,
             )
         except Exception as exc:  # noqa: BLE001 - 兜底失败留下 failed 标记
-            log.warning("Baostock 复权因子兜底失败: %s", exc)
+            log.warning("Baostock 复权因子批次 %s/%s 失败: %s", idx, len(fallback_batches), exc)
+            fallback = pd.DataFrame(columns=ADJ_COLS)
+        fallback = _prepare(fallback)
+        if not fallback.empty:
+            written += db.upsert("adj_factors", fallback, ADJ_COLS)
+            got |= set(zip(fallback["code"], fallback["date"]))
+        state.update({
+            "stage": "adj_factors:baostock",
+            "done": len(all_codes),
+            "total": len(all_codes),
+            "written": written,
+            "message": f"Baostock 批次 {idx}/{len(fallback_batches)} 完成，写入 {written} 行",
+        })
+        _emit()
+        log.info("Baostock 复权因子批次 %s/%s 完成，累计写入 %s 行", idx, len(fallback_batches), written)
 
-    fallback = _prepare(fallback)
-    if not fallback.empty:
-        written += db.upsert("adj_factors", fallback, ADJ_COLS)
-
-    valid = set(zip(factors["code"], factors["date"])) if not factors.empty else set()
-    valid |= set(zip(fallback["code"], fallback["date"])) if not fallback.empty else set()
-    failed_pairs = [pair for pair in pairs if pair not in valid]
+    failed_pairs = [pair for pair in pairs if pair not in got]
     failed = 0
     if failed_pairs:
         failed_df = pd.DataFrame(failed_pairs, columns=["code", "date"])

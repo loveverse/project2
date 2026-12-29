@@ -3,7 +3,10 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../../../api'
 import { formatDate, formatTime, money, num, pctNum, trendClass } from '../../../format'
 
-const emit = defineEmits<{ (e: 'update:marketTrading', value: boolean): void }>()
+const emit = defineEmits<{
+  (e: 'update:marketTrading', value: boolean): void
+  (e: 'select-index', idx: any): void
+}>()
 
 const marketCycle = ref<any>({})
 const marketIntraday = ref<any>({})
@@ -59,11 +62,17 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="market-strip">
-    <div class="market-index" v-for="idx in marketIndices" :key="idx.code">
+    <button
+      class="market-index"
+      v-for="idx in marketIndices"
+      :key="idx.code"
+      @click="emit('select-index', idx)"
+      :title="`查看${idx.name || idx.code} K线`"
+    >
       <span class="market-index-name">{{ idx.name || idx.code }}</span>
       <span class="market-index-close">{{ num(idx.close, 2) }}</span>
       <span class="market-index-pct" :class="trendClass(idx.pct_chg)">{{ pctNum(idx.pct_chg) }}</span>
-    </div>
+    </button>
     <div class="market-index market-empty" v-if="!marketIndices.length">
       <span class="market-index-name">指数</span>
       <span class="muted tiny">{{ marketCycleError ? '暂无数据' : '加载中…' }}</span>
@@ -102,11 +111,17 @@ onBeforeUnmount(() => {
   display: inline-flex; align-items: baseline; gap: 6px; padding: 3px 9px;
   border: 1px solid var(--border); border-radius: 7px;
   background: rgba(15, 23, 42, 0.6); white-space: nowrap;
+  cursor: pointer; font-family: inherit; font-size: inherit; color: inherit;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.market-index:hover {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.08);
 }
 .market-index-name { color: var(--muted); font-size: 10px; }
 .market-index-close { font-weight: 700; .tabular-nums(); }
 .market-index-pct { font-weight: 700; .tabular-nums(); }
-.market-empty { color: var(--muted); }
+.market-empty { color: var(--muted); cursor: default; }
 .market-stat {
   display: inline-flex; align-items: baseline; gap: 6px; padding: 3px 8px; white-space: nowrap;
   .k { color: var(--muted); font-size: 10px; }

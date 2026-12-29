@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pandas as pd
 
@@ -50,8 +52,47 @@ DEFAULTS: dict[str, object] = {
     "min_close_position": 0.35,
 }
 
-CORE_LABELS = {"总龙", "题材龙", "板块龙", "情绪龙", "趋势龙", "先于", "前排", "中军"}
-FOLLOW_LABELS = ("补涨", "跟风")
+CORE_TOKENS = frozenset(
+    {
+        "总龙", "题材龙", "板块龙", "情绪龙", "趋势龙", "前排", "中军",
+        "先于", "情绪先锋", "卡位", "空间龙",
+    }
+)
+FOLLOW_TOKENS = frozenset({"跟风", "补涨", "伴生"})
+
+
+def _split_tokens(value) -> list[str]:
+    """解析 role / identities：支持列表、JSON 数组，并按 ``/``、``·`` 拆分 token。"""
+    if isinstance(value, (list, tuple)):
+        items = [_text(item) for item in value]
+    else:
+        text = _text(value)
+        if not text:
+            return []
+        items: list[str] = []
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, list):
+                items = [_text(item) for item in parsed]
+        if not items:
+            items = [text]
+    tokens: list[str] = []
+    for item in items:
+        for part in item.replace("·", "/").replace("／", "/").split("/"):
+            part = part.strip()
+            if part:
+                tokens.append(part)
+    return tokens
+
+
+def _identity_tokens(ctx: StrategyContext, code: str, theme: str, role_row: dict) -> list[str]:
+    """T 日题材角色与个股定位的合并 token 集合（去重保序）。"""
+    tokens = _split_tokens((role_row or {}).get("role"))
+    tokens.extend(_split_tokens(ctx.identity_labels(code, theme)))
+    return list(dict.fromkeys(tokens))
 
 
 def _merged_params(ctx: StrategyContext, params: dict | None) -> dict:
@@ -65,6 +106,98 @@ def _merged_params(ctx: StrategyContext, params: dict | None) -> dict:
     if isinstance(params, dict):
         merged.update(params)
     return merged
+
+
+def core_qualification(
+    ctx: StrategyContext,
+    code: str,
+    theme: str,
+    *,
+    role_row: dict | None = None,
+    strength_row: dict | None = None,
+    strict_leader: bool = False,
+) -> dict[str, object]:
+    """当前周期核心资格：T 日身份含核心角色且达到龙头级条件。
+
+    口径对齐 spec「周期核心资格」：
+    - 身份只含 ``跟风/补涨/伴生`` 时直接拒绝；
+    - 含 ``总龙/题材龙/板块龙/情绪龙/趋势龙/前排/中军`` 等核心 token；
+    - ``role_rank<=3``、周期最高板≥3、``is_launch_leader``、高度反超原龙头、
+      等于题材周期最高板，任一成立即为龙头级。
+
+    ``strict_leader=True`` 时（首板打板/一进二）再收紧为真正的周期龙头：
+    必须同时满足「龙头级」与「核心成员」；``member_ok`` 数据缺失时回退
+    ``has_core``。龙头二波保持默认 ``False``，避免误杀趋势龙二波。
+
+    供龙头二波、首板打板、一进二共用，避免三处各写一份判定。
+    """
+    code = str(code or "")
+    theme = str(theme or "")
+    role_row = role_row if role_row is not None else ctx.theme_role(code, theme)
+    if strength_row is None:
+        strength_row = ctx.theme_strength_row(theme)
+    tokens = _identity_tokens(ctx, code, theme, role_row)
+    has_core = bool(CORE_TOKENS.intersection(tokens))
+    has_follow = bool(FOLLOW_TOKENS.intersection(tokens))
+    role_rank = int(_num(role_row, "role_rank"))
+    cycle_peak_boards = int(_num(role_row, "cycle_peak_boards"))
+    theme_peak_boards = int(ctx.theme_cycle_peak_boards(theme))
+    incumbent_code = _text(role_row.get("incumbent_code")) or _text(
+        strength_row.get("cycle_leader_code")
+    )
+    incumbent_peak_boards = int(
+        _num(role_row, "incumbent_peak_boards")
+        or _num(strength_row, "cycle_leader_peak_boards")
+    )
+    height_exceeds_incumbent = _flag(role_row, "height_exceeds_incumbent") or (
+        incumbent_peak_boards > 0 and cycle_peak_boards > incumbent_peak_boards
+    )
+    is_launch_leader = _flag(role_row, "is_launch_leader")
+    at_theme_peak = cycle_peak_boards > 0 and cycle_peak_boards == theme_peak_boards
+    # 「首板打板/一进二」只认真正的连板周期最高板：全题材均为 1 板时不算龙头高度
+    strict_peak = at_theme_peak and cycle_peak_boards >= 2
+    dragon_level = bool(
+        (0 < role_rank <= 3)
+        or cycle_peak_boards >= 3
+        or is_launch_leader
+        or height_exceeds_incumbent
+        or at_theme_peak
+    )
+    # 真正的周期龙头：启动龙头/高度反超/题材最高板/原龙头本人/龙头级 token
+    leader_tokens = {"总龙", "题材龙", "板块龙", "情绪龙", "先于"}
+    leader_level = bool(
+        is_launch_leader
+        or height_exceeds_incumbent
+        or strict_peak
+        or (incumbent_code and incumbent_code == code)
+        or (leader_tokens & set(tokens))
+    )
+    member_ok = ctx.is_core_member(code, theme)
+    if member_ok is None:
+        member_ok = has_core
+    strict_leader_ok = (not strict_leader) or (leader_level and member_ok)
+    follow_only = bool(has_follow and not has_core)
+    return {
+        "tokens": tokens,
+        "has_core": has_core,
+        "has_follow": has_follow,
+        "follow_only": follow_only,
+        "role_rank": role_rank,
+        "cycle_peak_boards": cycle_peak_boards,
+        "theme_peak_boards": theme_peak_boards,
+        "incumbent_code": incumbent_code,
+        "incumbent_peak_boards": incumbent_peak_boards,
+        "height_exceeds_incumbent": bool(height_exceeds_incumbent),
+        "is_launch_leader": is_launch_leader,
+        "at_theme_peak": bool(at_theme_peak),
+        "dragon_level": dragon_level,
+        "leader_level": leader_level,
+        "member_ok": bool(member_ok),
+        "strict_leader_ok": bool(strict_leader_ok),
+        "is_core": bool(
+            has_core and dragon_level and not follow_only and strict_leader_ok
+        ),
+    }
 
 
 def _as_bool(value) -> bool:
@@ -250,41 +383,32 @@ def detect_dragon_reflux(
     incumbent_gain = (
         _cycle_gain(incumbent_hist, cycle_start) if incumbent_code else 0.0
     )
+
+    # 11. 当前周期核心资格：跟风-only 直接拒绝，含核心 token 且达龙头级才放行
+    qualification = core_qualification(
+        ctx, code, theme, role_row=role_row, strength_row=strength_row
+    )
+    if not qualification["is_core"]:
+        return None
+    tokens = qualification["tokens"]
+    role_rank = qualification["role_rank"]
+    is_launch_leader = qualification["is_launch_leader"]
+    at_theme_peak = qualification["at_theme_peak"]
+    cycle_peak_boards = int(qualification["cycle_peak_boards"])
+    theme_peak_boards = int(qualification["theme_peak_boards"])
+    incumbent_peak_boards = int(qualification["incumbent_peak_boards"])
+    height_exceeds_incumbent = bool(qualification["height_exceeds_incumbent"])
+
+    # 原龙头缺失/累计涨幅为 0：不再默认 first_wave_ratio=1.0
     if incumbent_gain > 0:
         first_wave_ratio = candidate_gain / incumbent_gain
     else:
-        first_wave_ratio = 1.0
+        if not (0 < role_rank <= 2 or at_theme_peak or is_launch_leader):
+            return None
+        first_wave_ratio = 0.0
 
-    cycle_peak_boards = int(_num(role_row, "cycle_peak_boards"))
-    incumbent_peak_boards = int(
-        _num(role_row, "incumbent_peak_boards")
-        or _num(strength_row, "cycle_leader_peak_boards")
-    )
-    height_exceeds_incumbent = _flag(role_row, "height_exceeds_incumbent") or (
-        incumbent_peak_boards > 0 and cycle_peak_boards > incumbent_peak_boards
-    )
-
-    # 11. 龙头资格与高低切判定
-    labels = ctx.identity_labels(code, theme)
-    is_core = bool(
-        CORE_LABELS.intersection(labels)
-        or first_wave_ratio >= float(p["min_first_wave_ratio"])
-        or height_exceeds_incumbent
-        or _flag(role_row, "is_launch_leader")
-    )
-    appear_lag = _num(role_row, "appear_lag")
-    is_low_high_switch = (
-        any(any(token in label for token in FOLLOW_LABELS) for label in labels)
-        and not is_core
-    ) or (
-        appear_lag > 2 and first_wave_ratio < float(p["min_first_wave_ratio"])
-    )
-    dragon_reflux_only = bool(p["dragon_reflux_only"])
-    allow_low_high_switch = bool(p["allow_low_high_switch"])
-    if not is_core and (dragon_reflux_only or not allow_low_high_switch):
-        return None
-    if is_low_high_switch and dragon_reflux_only:
-        return None
+    # 跟风-only 已在核心资格拒绝；含核心 token 的票不再按高低切降权
+    is_low_high_switch = False
 
     # 12. 必选抗跌：同题材成员中位数 + 原龙头同期
     peer = ctx.theme_pullback_stats(theme, window=window)
@@ -381,6 +505,14 @@ def detect_dragon_reflux(
             pullback_low = float(lows.min())
 
     theme_tier = ctx.theme_tier(theme)
+    headroom = ctx.anomaly_headroom(code, theme)
+    is_anomaly_second_wave = bool(
+        peak_board in (5, 6, 7)
+        and (
+            "绕异动" in tokens
+            or (headroom is not None and headroom >= 10)
+        )
+    )
 
     # 17. 理由
     reasons = [
@@ -398,7 +530,7 @@ def detect_dragon_reflux(
         reasons.append(
             f"候选累计高度已反超原龙头（{candidate_gain:.0%} vs {incumbent_gain:.0%}）"
         )
-    elif is_core:
+    elif qualification["is_core"]:
         reasons.append(f"核心资格：累计高度为首波龙头的{first_wave_ratio:.0%}")
     if is_low_high_switch:
         reasons.append("高低切频繁，降低仓位")
@@ -409,6 +541,7 @@ def detect_dragon_reflux(
 
     return {
         "mode": mode,
+        "setup_family": "龙头二波",
         "quality": quality,
         "size_mult": size_mult,
         "peak_board": peak_board,
@@ -438,5 +571,6 @@ def detect_dragon_reflux(
         "theme_tier": theme_tier,
         "launch": launch,
         "take_profit_mode": take_profit_mode,
+        "is_anomaly_second_wave": is_anomaly_second_wave,
         "reasons": reasons[:4],
     }

@@ -170,3 +170,72 @@ def test_repair_day_gaps_includes_bj_and_is_idempotent(tmp_db, monkeypatch):
 
     # 再次执行只剩上游永久无数据的 830799，不重复写库
     assert repair_day_gaps(tmp_db, D2) == {"missing": 1, "written": 0, "empty": 1}
+
+
+def test_sync_history_writes_each_batch_and_resumes(tmp_db, monkeypatch):
+    """按 batch_codes 分批写库：第一批成功后立即落库，第二批失败可下次续传。"""
+    _seed(tmp_db, with_second_day=False)
+    calls: list[list[str]] = []
+    responses = {"600000": True, "600001": False}
+
+    def fake_gap_many(gaps, workers=6, on_progress=None, is_st=None, timeout=None):
+        calls.append(list(gaps))
+        rows = []
+        for code in gaps:
+            if responses.get(code):
+                rows.append(make_bar(D2, code, "A" if code == "600000" else "B", 10.0, 10.0))
+        return pd.DataFrame(rows)
+
+    monkeypatch.setattr(history_sync.akshare_history, "daily_gap_many", fake_gap_many)
+    monkeypatch.setattr(history_sync.baostock_daily, "daily_many", lambda *a, **k: pd.DataFrame())
+
+    first = sync_history(tmp_db, D1, D2, batch_codes=1)
+    assert first == 1
+    assert len(calls) == 2
+    assert int(tmp_db.query(
+        "SELECT COUNT(*) AS n FROM daily_bars WHERE date = ?", (D2,)
+    ).iloc[0]["n"]) == 1
+    state = json.loads(tmp_db.get_state("history_sync:akshare:2024-01-02:2024-01-03:2"))
+    assert state["missing_codes"] == 1
+
+    responses["600001"] = True
+    second = sync_history(tmp_db, D1, D2, batch_codes=1)
+    assert second == 1
+    assert int(tmp_db.query(
+        "SELECT COUNT(*) AS n FROM daily_bars WHERE date = ?", (D2,)
+    ).iloc[0]["n"]) == 2
+    resumed = json.loads(tmp_db.get_state("history_sync:akshare:2024-01-02:2024-01-03:2"))
+    assert resumed["missing_codes"] == 0
+
+
+def test_bj_sina_normalization_uses_shares_and_percent_turnover():
+    from qd.providers import akshare_history
+
+    raw = pd.DataFrame({
+        "date": ["2026-11-11", "2026-11-12"],
+        "open": [4.60, 4.58],
+        "high": [4.65, 4.61],
+        "low": [4.55, 4.52],
+        "close": [4.60, 4.52],
+        "volume": [100000.0, 1541111.0],
+        "amount": [460000.0, 7031422.0],
+        "outstanding_share": [1e8, 1e8],
+        "turnover": [0.0100, 0.0154],
+    })
+    out = akshare_history._normalize_sina(raw, "920964", False)
+    assert list(out.columns) == BARS_COLS
+    assert out.iloc[-1]["code"] == "920964"
+    assert out.iloc[-1]["pct_chg"] == pytest.approx(-1.7391, rel=1e-4)
+    assert out.iloc[-1]["turnover"] == pytest.approx(1.54)
+    assert out.iloc[-1]["source"] == "akshare_sina"
+
+
+def test_merge_nearby_gap_ranges_reduces_requests():
+    from qd.providers import akshare_history
+
+    merged = akshare_history._merge_ranges([
+        ("2024-01-02", "2024-01-03"),
+        ("2024-01-05", "2024-01-06"),
+        ("2024-03-01", "2024-03-02"),
+    ])
+    assert merged == [("2024-01-02", "2024-01-06"), ("2024-03-01", "2024-03-02")]

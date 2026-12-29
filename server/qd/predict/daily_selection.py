@@ -22,6 +22,9 @@ from qd.features.theme_view import parse_json
 from qd.predict.plan_rules import board_trigger_cap, pick_entry_mode, trigger_range
 from qd.strategies.base import StrategyContext, _flag, _num, _text, grade_of
 from qd.strategies.dragon_reflux import detect_dragon_reflux
+from qd.strategies.emotion_gate import evaluate_emotion
+from qd.strategies.first_board_seal import detect_first_board_seal
+from qd.strategies.first_board_to_second import detect_first_board_to_second
 from qd.strategies.registry import collect
 from qd.strategies.resonance import amplitude_10d, index_ret as resonance_index_ret
 from qd.strategies.scoring import ret_over
@@ -44,6 +47,16 @@ DEFAULT_STOPS = {
     "none": (0.0, 0.0, 0),
 }
 FORBIDDEN_TIERS = ("退潮", "冰点")
+# 子镜头 → 镜头族：选强白名单与回测归因共用
+SETUP_FAMILY_MAP = {
+    "龙头二波·分歧回流": "龙头二波",
+    "龙头让位二波": "龙头二波",
+    "二波真龙": "龙头二波",
+    "绕异动二波": "龙头二波",
+    "首板打板": "首板打板",
+    "低位1进2": "一进二",
+}
+DEFAULT_SETUP_FAMILIES = ("龙头二波", "首板打板", "一进二")
 # 行业兜底题材：IND_ 前缀，或证监会行业代码命名的板块（如 C38电气机械和器材制造业）
 _INDUSTRY_THEME_RE = re.compile(r"^[A-Z]\d{2}")
 
@@ -53,6 +66,54 @@ def _is_industry_theme(theme_id: Any, theme_name: Any) -> bool:
     if _text(theme_id).upper().startswith("IND_"):
         return True
     return bool(_INDUSTRY_THEME_RE.match(_text(theme_name)))
+
+
+def _mainline_theme_flags(ctx: StrategyContext, themes: pd.Series) -> pd.Series:
+    """逐题材判断是否属于锁定父题材下的可交易子题材；行业兜底一律为 False。"""
+    normalized = themes.fillna("").astype(str).map(_text)
+    keys = {key for key in normalized.unique() if key}
+    allowed = {
+        key: (not _is_industry_theme("", key)) and ctx.is_theme_in_mainline(key)
+        for key in keys
+    }
+    return normalized.map(lambda key: bool(allowed.get(key, False))).astype(bool)
+
+
+def _trading_dates(ctx: StrategyContext) -> list[str]:
+    """≤T 的交易日列表（取自题材强度历史并去重升序）。"""
+    frame = ctx.theme_strength_history
+    if frame is None or frame.empty or "date" not in frame.columns:
+        return []
+    return sorted(
+        {_text(value)[:10] for value in frame["date"].tolist() if _text(value)[:10]}
+    )
+
+
+def _recent_dates_within_limit(ctx: StrategyContext, dates: pd.Series, max_days: int) -> pd.Series:
+    """涨停主因日期距 T 的交易日数是否在 ``max_days`` 内。"""
+    target = _text(ctx.date)[:10]
+    trading = _trading_dates(ctx)
+    if not trading:
+        return pd.Series(False, index=dates.index, dtype=bool)
+    position = {day: index for index, day in enumerate(trading)}
+    target_pos = position.get(target)
+    if target_pos is None:
+        target_pos = sum(1 for day in trading if day <= target) - 1
+    if target_pos < 0:
+        return pd.Series(False, index=dates.index, dtype=bool)
+
+    def check(value) -> bool:
+        day = _text(value)[:10]
+        if not day or day > target:
+            return False
+        index = position.get(day)
+        if index is not None:
+            distance = target_pos - index
+        else:
+            distance = sum(1 for item in trading if day < item <= target)
+        return 0 <= distance <= max_days
+
+    return dates.map(check).astype(bool)
 
 
 def _settings(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -230,10 +291,24 @@ def _setup_of(entry: str, row: dict, strategy_setup: str) -> str:
     return "主线选强"
 
 
+def _emotion_gate(ctx: StrategyContext) -> dict[str, Any]:
+    """同一交易日内复用情绪闸门结果，避免逐候选重复计算。"""
+    cached = getattr(ctx, "_emotion_gate_cache", None)
+    if cached is None:
+        cached = evaluate_emotion(ctx, getattr(ctx, "config", None))
+        setattr(ctx, "_emotion_gate_cache", cached)
+    return cached
+
+
 def _score_one(
     ctx: StrategyContext, row: dict, theme: str, tier: str, heat: float, strategy,
     identity: dict, role_row: dict, life: dict, settings: dict,
 ) -> dict[str, Any] | None:
+    strict_setups = bool(settings.get("strict_setups", False))
+    if (
+        bool(settings.get("strict_mainline", False)) or strict_setups
+    ) and not ctx.is_theme_in_mainline(theme):
+        return None
     code = normalize_code(_text(row.get("code")))
     name = _text(row.get("name"))
     if not code:
@@ -264,11 +339,44 @@ def _score_one(
     primary = _text((identity or {}).get("primary_identity"))
     role = primary or _text((role_row or {}).get("role"))
 
-    # 买在分歧：T 日必须是龙头二波的分歧回流日；普通回调票不再直接入选
-    strict_divergence = bool(settings.get("buy_on_divergence", True))
-    divergence = detect_dragon_reflux(ctx, row, code, theme) if strict_divergence else None
-    if strict_divergence and divergence is None:
-        return None
+    # 三类镜头白名单：strict_setups 依次尝试龙头二波 / 首板打板 / 一进二
+    first_seal: dict | None = None
+    one_to_two: dict | None = None
+    family = ""
+    if strict_setups:
+        divergence = detect_dragon_reflux(ctx, row, code, theme)
+        if divergence is None:
+            first_seal = detect_first_board_seal(
+                ctx, row, code, theme, params=settings.get("first_board_seal")
+            )
+        if divergence is None and first_seal is None:
+            one_to_two = detect_first_board_to_second(
+                ctx, row, code, theme,
+                params=settings.get("one_to_two"),
+                require_mainline=True,
+                strict_leader=True,
+            )
+        setup_hit = divergence or first_seal or one_to_two
+        if setup_hit is None:
+            return None
+        family = SETUP_FAMILY_MAP.get(str(setup_hit.get("mode") or ""), "")
+        allowed_families = set(
+            settings.get("allowed_setup_families") or DEFAULT_SETUP_FAMILIES
+        )
+        if family not in allowed_families:
+            return None
+    else:
+        # 买在分歧：T 日必须是龙头二波的分歧回流日；普通回调票不再直接入选
+        strict_divergence = bool(settings.get("buy_on_divergence", True))
+        divergence = detect_dragon_reflux(ctx, row, code, theme) if strict_divergence else None
+        if strict_divergence and divergence is None:
+            return None
+    # 绕异动二波双闸门：仅对 is_anomaly_second_wave 候选生效，普通龙头二波不受影响
+    emotion: dict[str, Any] | None = None
+    if divergence is not None and _flag(divergence, "is_anomaly_second_wave"):
+        emotion = _emotion_gate(ctx)
+        if not emotion.get("allowed", True):
+            return None
     small_theme, big_theme = _theme_size_flags(ctx, theme)
     if settings.get("small_mainline_only", False) and not small_theme:
         return None
@@ -374,6 +482,16 @@ def _score_one(
         entry = "open"
         setup = str(divergence["mode"])
         trigger_low, trigger_high = trigger_range(close, setup, limit, is_st)
+    elif first_seal is not None:
+        # 首板打板：T 日未涨停，T+1 盘中封首板时按涨停价成交
+        entry = "limit_seal"
+        setup = "首板打板"
+        trigger_low, trigger_high = trigger_range(close, setup, limit, is_st)
+    elif one_to_two is not None:
+        # 一进二：T+1 竞价按 2%~7% 高开区间接力
+        entry = "auction"
+        setup = "低位1进2"
+        trigger_low, trigger_high = trigger_range(close, setup, limit, is_st)
     else:
         entry = _entry_mode(
             row, role, score, support, one_word,
@@ -391,6 +509,14 @@ def _score_one(
             stop_price = max(stop_price, float(divergence["pullback_low"]) * 0.99)
         target_price = close * (1 + 0.12)
         max_hold = 8
+    elif first_seal is not None:
+        stop_price = close * 0.94
+        target_price = close * 1.10
+        max_hold = 3
+    elif one_to_two is not None:
+        stop_price = close * 0.95
+        target_price = close * 1.10
+        max_hold = 3
     elif strategy is not None and float(getattr(strategy, "stop_price", 0.0) or 0.0) > 0:
         stop_price = float(strategy.stop_price)
         target_price = float(strategy.target_price)
@@ -409,11 +535,21 @@ def _score_one(
         weak_hint = _clamp(weak_hint * size_mult, 0.0, 1.0)
         normal_hint = _clamp(normal_hint * size_mult, 0.0, 1.0)
         position_hint = _clamp(position_hint * size_mult, 0.0, 1.0)
+    elif first_seal is not None or one_to_two is not None:
+        # 新镜头统一试错仓位 15%
+        weak_hint = normal_hint = position_hint = 0.15
     take_profit_mode = str(divergence.get("take_profit_mode") or "") if divergence is not None else ""
+    if strict_setups and divergence is not None:
+        # 三类镜头内所有龙头二波统一移动止盈，不设固定目标
+        take_profit_mode = "trailing"
 
     reasons: list[str] = []
     if divergence is not None:
         reasons.extend(str(item) for item in (divergence.get("reasons") or []))
+    elif first_seal is not None:
+        reasons.extend(str(item) for item in (first_seal.get("reasons") or []))
+    elif one_to_two is not None:
+        reasons.extend(str(item) for item in (one_to_two.get("reasons") or []))
     reasons.extend([
         f"主线题材「{theme}」强度 {heat:.0f}，层级「{tier or '未评级'}」",
         f"个股地位：{role or '未标注'}{' / ' + ' / '.join(labels) if labels else ''}",
@@ -455,6 +591,10 @@ def _score_one(
             risks.append("同题材有效成员不足3只，抗跌校验降级")
         if _flag(divergence, "is_relay"):
             risks.append("原龙头进监管，需观察资金是否持续让位")
+    elif first_seal is not None:
+        risks.extend(str(item) for item in (first_seal.get("risks") or []))
+    elif one_to_two is not None:
+        risks.extend(str(item) for item in (one_to_two.get("risks") or []))
     if big_theme:
         risks.append("大主线题材，分歧转一致速度快，按一致信号及时离场")
 
@@ -466,6 +606,9 @@ def _score_one(
     }.get(entry, "")
 
     reflux = divergence or {}
+    family = SETUP_FAMILY_MAP.get(setup, family)
+    # 主线锁定标记：验收口径按候选入场时是否属于锁定父题材统计
+    mainline_locked = bool(ctx.is_theme_in_mainline(theme))
     return {
         "code": code,
         "name": name,
@@ -474,11 +617,13 @@ def _score_one(
         "grade": grade,
         "theme": theme,
         "theme_tier": tier,
+        "mainline_locked": mainline_locked,
         "role": role,
         "identities": labels,
         "identity_labels": labels,
         "primary_identity": role,
         "setup": setup,
+        "setup_family": family,
         "entry_mode": entry,
         "take_profit_mode": take_profit_mode,
         "trigger_low": trigger_low,
@@ -510,6 +655,7 @@ def _score_one(
             "boards": boards,
             "executable": entry != "none",
             "theme_tier": tier,
+            "mainline_locked": mainline_locked,
             "support": round(support, 1),
             "quadrant": quadrant,
             "lifecycle_state": lifecycle,
@@ -521,6 +667,15 @@ def _score_one(
             "divergence": bool(divergence),
             "divergence_setup": reflux,
             "dragon_reflux_quality": str(reflux.get("quality") or ""),
+            "emotion_gate": (
+                {
+                    "level": emotion.get("level"),
+                    "signals": dict(emotion.get("signals") or {}),
+                    "reasons": list(emotion.get("reasons") or []),
+                }
+                if emotion is not None
+                else {}
+            ),
             "size_mult": round(size_mult, 4),
             "incumbent_code": str(reflux.get("incumbent_code") or ""),
             "incumbent_regulated": _flag(reflux, "incumbent_regulated"),
@@ -530,12 +685,32 @@ def _score_one(
             "peer_degraded": _flag(reflux, "peer_degraded"),
             "theme_health": dict(reflux.get("theme_health") or {}),
             "setup": setup,
+            "setup_family": family,
             "take_profit_mode": take_profit_mode,
+            **(
+                {"first_board_only": True, "stop_pct": -0.06, "target_pct": 0.10}
+                if first_seal is not None
+                else {}
+            ),
             "theme_confidence": _text(
                 (ctx._theme_hit(ctx.mainline, theme) if ctx.mainline is not None else {}).get("confidence")
             ),
         },
         "amount": amount,
+    }
+
+
+def _empty_result(
+    date: str, stage: str, index_ret: float, threshold: float, weak_market: bool,
+    position_cap: float, single_cap: float, limit_top: int, include_gem: bool, reason: str,
+) -> dict[str, Any]:
+    return {
+        "date": str(date)[:10], "stage": stage, "index_ret": round(index_ret, 4),
+        "resonance_threshold": threshold, "weak_market": weak_market,
+        "position_cap": position_cap, "single_cap": single_cap, "top_n": limit_top,
+        "include_gem_star": include_gem,
+        "candidates": [], "summary": {"count": 0, "buyable": 0, "unbuyable": 0},
+        "block_reason": reason,
     }
 
 
@@ -604,6 +779,11 @@ def select_daily_top(
 ) -> dict[str, Any]:
     """返回某交易日收盘后的主线强度 Top N 与弱市仓位约束。"""
     settings = _settings(cfg)
+    strict_mainline = bool(settings.get("strict_mainline", False))
+    strict_setups = bool(settings.get("strict_setups", False))
+    # 三类镜头白名单同样要求主升父题材，且禁止退化到旧策略视图
+    strict_mode = strict_mainline or strict_setups
+    recent_theme_max_days = int(settings.get("recent_theme_max_days", 10) or 10)
     include_gem = bool(settings.get("include_gem_star", False)) if include_gem_star is None else bool(include_gem_star)
     ctx = ctx or StrategyContext.load(db, cfg, date, lookback=45)
     stage = str(ctx.stage or "混沌")
@@ -632,6 +812,12 @@ def select_daily_top(
     if top_n is not None:
         limit_top = int(top_n)
 
+    if strict_mode and (not ctx.mainline_cycle or not ctx.locked_parents()):
+        return _empty_result(
+            date, stage, index_ret, threshold, weak_market,
+            position_cap, single_cap, limit_top, include_gem, "无主升周期锁定题材",
+        )
+
     identity_map, role_map, life_map = _key_maps(ctx)
     try:
         strategy_cands = collect(ctx, cfg)
@@ -644,6 +830,12 @@ def select_daily_top(
             strategy_by_code[cand.code] = cand
 
     if not allowed:
+        if strict_mode:
+            return _empty_result(
+                date, stage, index_ret, threshold, weak_market,
+                position_cap, single_cap, limit_top, include_gem,
+                "主升周期内无可交易题材",
+            )
         # 旧库/测试没有主线层级：退化为策略候选，避免计划与回测直接空仓
         if not include_gem:
             strategy_cands = [cand for cand in strategy_cands if not _is_gem_star(cand.code)]
@@ -654,14 +846,10 @@ def select_daily_top(
 
     features = ctx.features
     if features is None or features.empty:
-        return {
-            "date": str(date)[:10], "stage": stage, "index_ret": round(index_ret, 4),
-            "resonance_threshold": threshold, "weak_market": weak_market,
-            "position_cap": position_cap, "single_cap": single_cap, "top_n": limit_top,
-            "include_gem_star": include_gem,
-            "candidates": [], "summary": {"count": 0, "buyable": 0, "unbuyable": 0},
-            "block_reason": "今日没有个股特征数据",
-        }
+        return _empty_result(
+            date, stage, index_ret, threshold, weak_market,
+            position_cap, single_cap, limit_top, include_gem, "今日没有个股特征数据",
+        )
     frame = features.copy()
     theme_series = frame["theme"] if "theme" in frame.columns else pd.Series("", index=frame.index)
     frame["_theme"] = theme_series.fillna("").astype(str)
@@ -669,28 +857,38 @@ def select_daily_top(
         frame["_theme"] = frame["_theme"].where(
             frame["_theme"] != "", frame["theme_primary"].fillna("").astype(str)
         )
-    # 当日无 v2 归属的个股：用最近一次涨停主因题材，避免行业映射股被误挂主线
+    # 当日无 v2 归属的个股：仅回填属于锁定父题材、且距 T 不超过限流的最近涨停主因
     if "theme_recent" in frame.columns:
         recent = frame["theme_recent"].fillna("").astype(str)
+        recent_dates = (
+            frame["theme_recent_date"].fillna("").astype(str)
+            if "theme_recent_date" in frame.columns
+            else pd.Series("", index=frame.index)
+        )
         v2_id = (
             frame["theme_v2_id"].fillna("").astype(str)
             if "theme_v2_id" in frame.columns
             else pd.Series("", index=frame.index)
         )
-        recent_mask = recent.ne("") & v2_id.eq("")
+        recent_mask = (
+            recent.ne("")
+            & v2_id.eq("")
+            & _mainline_theme_flags(ctx, recent)
+            & _recent_dates_within_limit(ctx, recent_dates, recent_theme_max_days)
+        )
         frame.loc[recent_mask, "_theme"] = recent[recent_mask]
+    if strict_mode:
+        # 主升周期硬过滤：行业兜底与跨父题材子题材一律排除
+        frame = frame[_mainline_theme_flags(ctx, frame["_theme"])]
     frame = frame[frame["_theme"].isin(allowed)]
     if not include_gem:
         frame = frame[~frame["code"].astype(str).str.startswith(GEM_STAR_PREFIXES)]
     if frame.empty:
-        return {
-            "date": str(date)[:10], "stage": stage, "index_ret": round(index_ret, 4),
-            "resonance_threshold": threshold, "weak_market": weak_market,
-            "position_cap": position_cap, "single_cap": single_cap, "top_n": limit_top,
-            "include_gem_star": include_gem,
-            "candidates": [], "summary": {"count": 0, "buyable": 0, "unbuyable": 0},
-            "block_reason": "今日无主线/确认/启动题材",
-        }
+        return _empty_result(
+            date, stage, index_ret, threshold, weak_market,
+            position_cap, single_cap, limit_top, include_gem,
+            "主升周期内无可交易题材" if strict_mode else "今日无主线/确认/启动题材",
+        )
 
     scored: list[dict[str, Any]] = []
     for row in frame.to_dict("records"):

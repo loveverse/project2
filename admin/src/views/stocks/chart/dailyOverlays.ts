@@ -64,6 +64,8 @@ export function buildChanOverlays(input: ChanOverlayInput): { series: any[]; mar
         connectNulls: true,
         symbol: 'none',
         z: 4,
+        silent: true,
+        emphasis: { disabled: true },
         lineStyle: { color: '#60a5fa', width: 1.1, opacity: 0.9 }
       })
     })
@@ -115,6 +117,8 @@ export function buildChanOverlays(input: ChanOverlayInput): { series: any[]; mar
         connectNulls: true,
         symbol: 'none',
         z: 5,
+        silent: true,
+        emphasis: { disabled: true },
         lineStyle: { color, width: 2.2 },
         endLabel: {
           show: true,

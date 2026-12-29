@@ -15,6 +15,7 @@ import pandas as pd
 from qd.features.theme_view import parse_json
 from qd.strategies.base import Candidate, Strategy, StrategyContext, _flag, _num
 from qd.strategies.dragon_reflux import detect_dragon_reflux
+from qd.strategies.emotion_gate import evaluate_emotion
 
 _PEAK_BOARDS = (5, 6, 7)
 _MIN_HEADROOM = 10.0
@@ -30,6 +31,10 @@ class AnomalySecondWave(Strategy):
 
     def generate(self, ctx: StrategyContext) -> list[Candidate]:
         out: list[Candidate] = []
+        # 绕异动二波双闸门：前一只绕异动票反馈 + 全场情绪；任一走弱直接禁用
+        emotion = evaluate_emotion(ctx, ctx.config)
+        if not emotion.get("allowed", True):
+            return out
         if ctx.features is None or ctx.features.empty:
             return out
         # 买在分歧：5/6/7 板首波后回调 2–6 日的分歧日，次日低吸
@@ -66,7 +71,7 @@ class AnomalySecondWave(Strategy):
             if headroom is None or headroom < _MIN_HEADROOM:
                 continue
             support = ctx.support_score(code, theme)
-            out.append(self._score(ctx, row, setup, headroom, support, tier))
+            out.append(self._score(ctx, row, setup, headroom, support, tier, emotion))
 
         live = ctx.features[
             ctx.features["is_zt"].astype(bool) | (ctx.features["pct_chg"].astype(float) >= 5.0)
@@ -93,7 +98,7 @@ class AnomalySecondWave(Strategy):
             support = ctx.support_score(code, theme)
             if support < 60:
                 continue
-            out.append(self._score(ctx, row, setup, headroom, support, tier))
+            out.append(self._score(ctx, row, setup, headroom, support, tier, emotion))
         top_n = int(self.params.get("top_n", 5))
         return sorted(out, key=lambda c: (-c.score, c.code))[:top_n]
 
@@ -170,6 +175,7 @@ class AnomalySecondWave(Strategy):
         headroom: float,
         support: float,
         tier: str,
+        emotion: dict | None = None,
     ) -> Candidate:
         theme = str(row.get("theme") or "")
         code = str(row["code"])
@@ -226,5 +232,14 @@ class AnomalySecondWave(Strategy):
                 "anomaly_headroom": round(headroom, 2),
                 "support_score": round(support, 2),
                 "theme_tier": tier,
+                "emotion_gate": (
+                    {
+                        "level": emotion.get("level"),
+                        "signals": dict(emotion.get("signals") or {}),
+                        "reasons": list(emotion.get("reasons") or []),
+                    }
+                    if isinstance(emotion, dict)
+                    else {}
+                ),
             },
         )

@@ -583,3 +583,74 @@ def test_pinyin_initials_common_stocks(pinyin_client, code, name, initials):
     assert body["items"], (name, initials)
     assert body["items"][0]["code"] == code
     assert body["items"][0]["match_type"] == "pinyin"
+
+
+# ------------------------------------------------------------- 偏离值 / T+1
+INDEX_COLS = ["code", "date", "open", "high", "low", "close", "preclose", "amount", "pct_chg"]
+
+
+def _deviation_days(count: int = 40) -> list[str]:
+    start = date(2026, 9, 1)
+    return [(start + timedelta(days=index)).isoformat() for index in range(count)]
+
+
+def _dense_stock_bars(
+    code: str, days: list[str], close0: float = 100.0, step: float = 0.5
+) -> list[dict]:
+    rows: list[dict] = []
+    prev: float | None = None
+    for index, day in enumerate(days):
+        close = close0 + step * index
+        rows.append(_bar(code, day, prev if prev is not None else close, close))
+        prev = close
+    return rows
+
+
+def _flat_index_rows(code: str, days: list[str], close: float = 3000.0) -> list[dict]:
+    return [
+        {
+            "code": code, "date": day, "open": close, "high": close, "low": close,
+            "close": close, "preclose": close, "amount": 1e9, "pct_chg": 0.0,
+        }
+        for day in days
+    ]
+
+
+def test_deviation_normal(client, tmp_db):
+    days = _deviation_days()
+    tmp_db.upsert("daily_bars", pd.DataFrame(_dense_stock_bars("600519", days)), BAR_COLS)
+    tmp_db.upsert(
+        "index_bars", pd.DataFrame(_flat_index_rows("sh000002", days)), INDEX_COLS
+    )
+
+    body = client.get("/api/stocks/600519/deviation", params={"next_pct": 10}).json()
+    assert body["code"] == "600519"
+    assert body["supported"] is True
+    assert body["benchmark"]["code"] == "sh000002"
+    assert body["benchmark"]["available"] is True
+    assert body["benchmark"]["close"] == pytest.approx(3000.0)
+    assert body["series"]
+    assert body["latest"]["date"] == days[-1]
+    assert body["latest"]["dev10"] is not None
+    assert body["simulation"]["dev10"] is not None
+    assert body["thresholds"]["dev3"] == 20.0
+    assert body["thresholds"]["limit_pct"] == 10.0
+
+
+def test_deviation_benchmark_missing(client):
+    # client 预置了 600519 稀疏日线，但没有写入 sh000002 基准指数
+    body = client.get("/api/stocks/600519/deviation").json()
+    assert body["benchmark"]["available"] is False
+    assert body["latest"] is None
+    assert body["series"] == []
+    assert body["simulation"] is None
+    assert "基准指数数据缺失" in body["reason"]
+
+
+def test_deviation_beijing_unsupported(client):
+    body = client.get("/api/stocks/830799/deviation").json()
+    assert body["supported"] is False
+    assert body["benchmark"]["available"] is False
+    assert body["latest"] is None
+    assert body["simulation"] is None
+    assert "北交所" in body["reason"]

@@ -17,7 +17,7 @@ from typing import Any
 import pandas as pd
 import yaml
 
-from qd.config import ROOT
+from qd.config import CONFIG_DIR
 from qd.features.ladder import classify_theme_state
 from qd.features.theme_review import FALLBACK, classify_frame, classify_row, fold_categories
 from qd.features.theme_taxonomy import load_taxonomy
@@ -52,7 +52,7 @@ def _load_parents() -> dict[str, str]:
     global _PARENT_CACHE
     if _PARENT_CACHE is not None:
         return _PARENT_CACHE
-    path = Path(ROOT) / "config" / "theme_parent.yaml"
+    path = CONFIG_DIR / "theme_parent.yaml"
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except Exception:  # noqa: BLE001 - 配置缺失时退回分类体系

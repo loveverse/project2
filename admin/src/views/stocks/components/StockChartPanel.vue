@@ -184,7 +184,7 @@ const emit = defineEmits<{ (e: 'chart-click', params: any): void }>()
 <style scoped lang="less">
 .terminal-chart {
   flex: 1 1 0; min-height: 0; position: relative; padding: 4px 6px 0;
-  display: flex; flex-direction: column;
+  display: flex; flex-direction: column; overflow: hidden;
 
   > .chart { flex: 1 1 0; min-height: 0; }
 }

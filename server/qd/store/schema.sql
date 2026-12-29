@@ -215,7 +215,8 @@ CREATE TABLE IF NOT EXISTS backtest_trades (
   buy_date VARCHAR, sell_date VARCHAR, buy_price DOUBLE, sell_price DOUBLE, shares INTEGER,
   ret DOUBLE, hold_days INTEGER, auction_quality VARCHAR, param_version VARCHAR,
   risk_amount DOUBLE, reason VARCHAR, theme_tier VARCHAR, role VARCHAR,
-  theme_confidence VARCHAR, setup VARCHAR, identities VARCHAR,
+  theme_confidence VARCHAR, setup VARCHAR, setup_family VARCHAR, mainline_locked BOOLEAN,
+  identities VARCHAR,
   dragon_state VARCHAR, exit_hint VARCHAR, buy_reason VARCHAR, PRIMARY KEY (run_id, seq)
 );
 CREATE TABLE IF NOT EXISTS backtest_equity (

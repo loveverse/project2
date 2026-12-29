@@ -915,7 +915,7 @@ def serve(
     reload: bool = typer.Option(False, "--reload/--no-reload", help="开发热重载"),
     scheduler: bool = typer.Option(False, "--scheduler/--no-scheduler", help="随 API 启动调度器"),
 ) -> None:
-    """启动 FastAPI（默认同时托管 web/dist）。"""
+    """启动 FastAPI（默认同时托管 admin/dist）。"""
     import os
 
     import uvicorn

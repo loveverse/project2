@@ -271,6 +271,22 @@ def _auction_entry(
     }
 
 
+_SETUP_FAMILY_BY_SETUP = {
+    "龙头二波·分歧回流": "龙头二波",
+    "龙头让位二波": "龙头二波",
+    "二波真龙": "龙头二波",
+    "绕异动二波": "龙头二波",
+    "首板打板": "首板打板",
+    "低位1进2": "一进二",
+}
+
+
+def _setup_family_of(cand: dict, meta: dict, setup: str) -> str:
+    """镜头族归因：优先候选/meta，缺失时按子镜头映射兜底。"""
+    family = str(cand.get("setup_family") or meta.get("setup_family") or "").strip()
+    return family or _SETUP_FAMILY_BY_SETUP.get(str(setup or "").strip(), "")
+
+
 def _limit_seal_entry(bar: dict, cfg: dict) -> dict:
     """日线近似打板：一字板买不到；盘中触及涨停按涨停价成交。
 
@@ -365,6 +381,9 @@ def _execute_buys(
                 if setup in ("先于", "绕异动二波") and gap > 0.07:
                     continue
         if entry_mode == "limit_seal":
+            # 首板打板只吃 T+1 封首板：板高已是二板及以上则不成交
+            if meta.get("first_board_only") and int(bar.get("boards") or 0) > 1:
+                continue
             entry = _limit_seal_entry(bar, cfg)
         else:
             if not broker.can_buy(bar):
@@ -449,6 +468,8 @@ def _execute_buys(
         take_profit_mode = str(meta.get("take_profit_mode") or cand.get("take_profit_mode") or "").strip()
         theme_ended = bool(meta.get("theme_ended") or bar.get("theme_ended"))
         setup = str(cand.get("setup") or meta.get("setup") or "").strip()
+        setup_family = _setup_family_of(cand, meta, setup)
+        mainline_locked = bool(meta.get("mainline_locked") or cand.get("mainline_locked"))
         identities = str(meta.get("identities") or "")
         if isinstance(meta.get("identities"), (list, tuple)):
             identities = json.dumps(list(meta["identities"]), ensure_ascii=False)
@@ -485,6 +506,8 @@ def _execute_buys(
             take_profit_mode=take_profit_mode,
             theme_ended=theme_ended,
             setup=setup,
+            setup_family=setup_family,
+            mainline_locked=mainline_locked,
             identities=identities,
             dragon_state=dragon_state,
             exit_hint=exit_hint,

@@ -10,6 +10,8 @@ from typing import Any
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
+SERVER_DIR = Path(__file__).resolve().parents[1]
+CONFIG_DIR = SERVER_DIR / "config"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "app": {
@@ -98,6 +100,48 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 "theme": 0.25, "role": 0.25, "board": 0.15,
                 "seal": 0.15, "money": 0.10, "momentum": 0.10,
             },
+            "strict_mainline": False,
+            "recent_theme_max_days": 10,
+            # 三类镜头白名单：只做龙头二波 / 首板打板 / 一进二
+            "strict_setups": False,
+            "allowed_setup_families": ["龙头二波", "首板打板", "一进二"],
+            "first_board_seal": {
+                "min_amount": 50000000,
+                "max_ret5": 0.30,
+                "ma10_tolerance": 0.97,
+                "min_support": 50,
+            },
+            "one_to_two": {
+                "min_seal_ratio": 0.005,
+                "latest_seal": "10:30",
+                "max_float_cap": 10000000000,
+                "max_float_cap_20cm": 15000000000,
+            },
+        },
+        "mainline_cycle": {
+            "window_days": 10,
+            "weights": {
+                "day_height": 0.30, "day_breadth": 0.30, "window_height": 0.15,
+                "window_breadth": 0.15, "persistence": 0.10,
+            },
+            "umbrella_parents": ["科技", "高端制造", "消费", "新能源"],
+            "min_breadth_zt": 3,
+            "min_breadth_zt3": 8,
+            "second_ratio": 0.85,
+            "min_score": 40,
+            "end_days": 5,
+            "switch_days": 3,
+            "switch_ratio": 1.20,
+            "subtheme_top_k": 2,
+        },
+        # 绕异动二波双闸门：前一只绕异动票反馈 + 全场情绪周期
+        "emotion_gate": {
+            "enabled": True,
+            "anomaly_feedback_min": -0.02,
+            "height_window": 20,
+            "promotion_window": 5,
+            "weak_stages": ["冰点", "退潮"],
+            "strong_min_conditions": 2,
         },
         "resonance": {
             "enabled": True,
@@ -111,8 +155,34 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "amplitude_size_mult": 0.5,
         },
     },
-    # 策略注册表：无 strategies.yaml 时仍可使用默认短线连板策略
+    # 策略注册表：无 strategies.yaml 时仍可使用默认主线核心三招策略
     "strategy_profiles": {
+        "mainline_core_three": {
+            "label": "主线核心三招",
+            "enabled_strategies": ["anomaly_second_wave", "first_board_to_second"],
+            "selection": {
+                "allowed_tiers": ["主线", "确认", "启动", "观察", "退潮", "轮动"],
+                "include_gem_star": False,
+                "top_n": 5,
+                "weak_top_n": 2,
+                "min_score": 45,
+                "allow_weak_trade": True,
+                "buy_on_divergence": True,
+                "strict_mainline": True,
+                "strict_setups": True,
+                "allowed_setup_families": ["龙头二波", "首板打板", "一进二"],
+                "recent_theme_max_days": 10,
+                "small_mainline_only": False,
+            },
+            "calibration": {
+                "enabled": True,
+                "max_param_change": 0.10,
+                "height_break_aggression": 1.10,
+                "promotion_break_extra": 1.05,
+                "anomaly_break_extra": 1.10,
+                "weak_contraction": 0.90,
+            },
+        },
         "short_term_limitup": {
             "label": "短线连板",
             "enabled_strategies": [
@@ -252,7 +322,8 @@ def _merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
 
 def load_config(base_dir: str | Path | None = None) -> dict[str, Any]:
     """读取全部配置并合并默认值。环境变量 QD_DB_PATH 可覆盖数据库路径。"""
-    root = Path(base_dir) if base_dir else ROOT
+    # 数据根为 server/（config、data 都在其下）；app.root 仍指向仓库根，用于定位 admin/dist
+    root = Path(base_dir) if base_dir else SERVER_DIR
     cfg_dir = root / "config"
     merged = copy.deepcopy(DEFAULT_CONFIG)
     for name in ("settings", "risk", "learn", "strategies"):
@@ -277,5 +348,5 @@ def load_config(base_dir: str | Path | None = None) -> dict[str, Any]:
         p = Path(concept["cache_dir"])
         if not p.is_absolute():
             concept["cache_dir"] = str(root / p)
-    merged["app"]["root"] = str(root)
+    merged["app"]["root"] = str(Path(base_dir) if base_dir else ROOT)
     return merged

@@ -222,7 +222,7 @@ def _ctx(
         features=_features(history),
         history=history,
         anchor_codes=set(),
-        # 单测锁定代码默认口径，避免 config/strategies.yaml 的回测校准值影响边界用例
+        # 单测锁定代码默认口径，避免 server/config/strategies.yaml 的回测校准值影响边界用例
         config={"strategies": {}},
         theme_roles=pd.DataFrame() if roles is None else roles,
         identity=pd.DataFrame() if identity is None else identity,
@@ -370,12 +370,137 @@ def test_reject_negative_feedback_from_trend_leader():
     assert detect_dragon_reflux(ctx, row, CODE, THEME) is None
 
 
+def _history_without_incumbent(**kwargs) -> dict[str, pd.DataFrame]:
+    history = _base_history(**kwargs)
+    history.pop(INC, None)
+    return history
+
+
+def _strength_without_leader() -> pd.DataFrame:
+    strength = _strength()
+    strength["cycle_leader_code"] = ""
+    strength["leader_code"] = ""
+    return strength
+
+
+def test_reject_follower_only_when_incumbent_missing():
+    """高德红外/红豆股份类：仅跟风身份且原龙头缺失，直接拒绝。"""
+    ctx = _ctx(
+        _history_without_incumbent(),
+        roles=pd.DataFrame(
+            [_role(role="跟风", role_rank=1, incumbent_code="", incumbent_peak_boards=0)]
+        ),
+        identity=_identity(labels=("跟风",)),
+        strength=_strength_without_leader(),
+    )
+
+    setup = detect_dragon_reflux(
+        ctx, ctx.features[ctx.features["code"] == CODE].iloc[0], CODE, THEME
+    )
+
+    assert setup is None
+
+
+def test_reject_follower_only_even_with_high_first_wave_ratio():
+    """跟风-only 即使累计高度比很高也被拒绝，不再按高低切兜底。"""
+    history = _base_history()
+    history[INC] = _incumbent_hist([10.0] * 10 + [10.2, 10.4, 10.3, 10.1])
+    ctx = _ctx(
+        history,
+        roles=pd.DataFrame(
+            [_role(role="跟风/补涨", role_rank=1, incumbent_peak_boards=5)]
+        ),
+        identity=_identity(labels=("跟风", "补涨")),
+        strength=_strength(),
+    )
+
+    setup = detect_dragon_reflux(
+        ctx, ctx.features[ctx.features["code"] == CODE].iloc[0], CODE, THEME
+    )
+
+    assert setup is None
+
+
+def test_current_cycle_core_passes_on_valid_structure_day():
+    """题材龙 role_rank<=3 属于当前周期核心，结构日可通过。"""
+    history = _base_history()
+    history[INC] = _incumbent_hist(
+        [10.0] * 5 + [10.5, 11.0, 11.6, 12.2, 13.0, 14.2, 15.2, 16.0, 13.9]
+    )
+    ctx = _ctx(
+        history,
+        roles=pd.DataFrame([_role(role="题材龙", role_rank=3)]),
+        identity=_identity(labels=("题材龙",)),
+        strength=_strength(),
+    )
+
+    setup = detect_dragon_reflux(
+        ctx, ctx.features[ctx.features["code"] == CODE].iloc[0], CODE, THEME
+    )
+
+    assert setup is not None
+    assert setup["setup_family"] == "龙头二波"
+    assert setup["quality"] in ("S", "A", "B")
+    assert setup["take_profit_mode"] == "trailing"
+    assert setup["first_wave_ratio"] > 0
+
+
+def test_missing_incumbent_no_longer_defaults_to_full_first_wave_ratio():
+    """原龙头缺失时 ratio 用 0.0，不再伪装成 100%。"""
+    ctx = _ctx(
+        _history_without_incumbent(),
+        roles=pd.DataFrame(
+            [_role(role="前排", role_rank=2, incumbent_code="", incumbent_peak_boards=0)]
+        ),
+        identity=_identity(labels=("前排",)),
+        strength=_strength_without_leader(),
+    )
+
+    setup = detect_dragon_reflux(
+        ctx, ctx.features[ctx.features["code"] == CODE].iloc[0], CODE, THEME
+    )
+
+    assert setup is not None
+    assert setup["first_wave_ratio"] == 0.0
+    assert setup["incumbent_gain"] == 0.0
+    assert setup["is_relay"] is False
+
+
+def test_missing_incumbent_rejects_core_without_rank_or_peak():
+    """原龙头缺失且 role_rank>2、未达题材周期最高板，不再默认放行。"""
+    ctx = _ctx(
+        _history_without_incumbent(),
+        roles=pd.DataFrame(
+            [
+                _role(
+                    role="前排", role_rank=4, cycle_peak_boards=2,
+                    incumbent_code="", incumbent_peak_boards=0,
+                ),
+                _role(
+                    PEERS[0], role="总龙", role_rank=1, cycle_peak_boards=5,
+                    incumbent_code="", incumbent_peak_boards=0,
+                ),
+            ]
+        ),
+        identity=_identity(labels=("前排",)),
+        strength=_strength_without_leader(),
+    )
+
+    setup = detect_dragon_reflux(
+        ctx, ctx.features[ctx.features["code"] == CODE].iloc[0], CODE, THEME
+    )
+
+    assert setup is None
+
+
 def test_old_db_without_strength_history_falls_back_to_daily_strength_row():
     """旧库无 theme_strength_history 时，用当日强度行兜底启动判定与涨停家数门槛。"""
     history = _base_history(peer_builder=_zt_peer_hist)
     ctx = _ctx(
         history,
         themes=_themes(zt_count=6, max_board=4),
+        roles=pd.DataFrame([_role(incumbent_code="", incumbent_peak_boards=0)]),
+        identity=_identity(),
     )
     assert ctx.theme_strength_history.empty
     assert ctx.theme_strength_row(THEME) == {}

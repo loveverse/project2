@@ -8,7 +8,10 @@ import pandas as pd
 
 from qd.config import load_config
 from qd.strategies.base import StrategyContext
-from qd.strategies.first_board_to_second import FirstBoardToSecond
+from qd.strategies.first_board_to_second import (
+    FirstBoardToSecond,
+    detect_first_board_to_second,
+)
 
 DATE = "2024-03-01"
 THEME = "算力"
@@ -84,6 +87,7 @@ def _ctx(
     roles: list[dict] | None = None,
     identity: list[dict] | None = None,
     theme_end: list[dict] | None = None,
+    cycle: dict | None = None,
 ) -> StrategyContext:
     member = member or _bar()
     themes = pd.DataFrame(
@@ -118,6 +122,7 @@ def _ctx(
         mainline=mainline,
         identity=pd.DataFrame(identity or []),
         theme_end=pd.DataFrame(theme_end or []),
+        mainline_cycle=cycle or {},
     )
 
 
@@ -191,3 +196,45 @@ def test_first_board_to_second_skips_exit_only_theme():
         ]
     )
     assert _run(ended) == []
+
+
+def _cycle(locked: tuple[str, ...] = ("高端制造",), eligible: tuple[str, ...] = (THEME,)) -> dict:
+    return {
+        "date": DATE,
+        "locked_parents": json.dumps(list(locked), ensure_ascii=False),
+        "eligible_themes_json": json.dumps(list(eligible), ensure_ascii=False),
+        "theme_parent_json": json.dumps(
+            {THEME: "高端制造", THEME_ID: "高端制造"}, ensure_ascii=False
+        ),
+    }
+
+
+def test_detector_returns_one_to_two_in_mainline_with_core():
+    member = _bar()
+    ctx = _ctx(member, tier="主线", cycle=_cycle())
+
+    setup = detect_first_board_to_second(
+        ctx, pd.Series(member), require_mainline=True
+    )
+
+    assert setup is not None
+    assert setup["mode"] == "低位1进2"
+    assert setup["setup_family"] == "一进二"
+    assert setup["first_seal"] == "09:40"
+    assert setup["seal_ratio"] == 4.8e7 / 60e8
+    assert setup["float_market_cap"] == 60e8
+    assert setup["gap_low"] == 0.02
+    assert setup["gap_high"] == 0.07
+
+
+def test_detector_rejects_theme_outside_mainline():
+    member = _bar()
+    ctx = _ctx(
+        member,
+        tier="主线",
+        cycle=_cycle(locked=("医药",), eligible=("创新药",)),
+    )
+
+    assert detect_first_board_to_second(
+        ctx, pd.Series(member), require_mainline=True
+    ) is None

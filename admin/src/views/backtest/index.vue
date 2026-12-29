@@ -13,8 +13,8 @@ const auctionMode = ref('archive_first')
 const maxPositions = ref<number | undefined>(4)
 const maxPerTheme = ref<number | undefined>(2)
 const slippageBps = ref<number | undefined>(10)
-// 顶层策略：短线连板为默认策略，版本为空表示沿用当前配置
-const strategyProfile = ref('short_term_limitup')
+// 顶层策略：主线核心三招为默认策略，版本为空表示沿用当前配置
+const strategyProfile = ref('mainline_core_three')
 const strategyVersion = ref('')
 const allowWeak = ref(true)
 const includeGemStar = ref(false)
@@ -55,6 +55,19 @@ const strategyDate = computed(() => end.value || start.value || '')
 
 const running = computed(() => runs.value.some((r) => r.status === 'running' || r.job?.status === 'running'))
 const metrics = computed(() => report.value.metrics || run.value.metrics || {})
+
+// 三镜头族归因：只展示后端 metrics.setup_family_split 的白名单镜头族
+const setupFamilyRows = computed(() => {
+  const split = metrics.value?.setup_family_split || {}
+  const order = ['龙头二波', '首板打板', '一进二']
+  return Object.keys(split)
+    .sort((a: string, b: string) => {
+      const ia = order.indexOf(a)
+      const ib = order.indexOf(b)
+      return (ia < 0 ? order.length : ia) - (ib < 0 ? order.length : ib)
+    })
+    .map((name: string) => ({ name, ...(split[name] || {}) }))
+})
 
 // 成交明细按交易笔数展示：一笔买入不管卖出多少次都只算 1 笔
 const trades = ref<any[]>([])
@@ -207,10 +220,15 @@ function signedMoney(value: any) {
   return `${sign}¥${num(Math.abs(n), 0)}`
 }
 
-// 策略下拉：接口未返回时回退到内置短线连板
+// 策略下拉：接口未返回时回退到内置档案
 const profileOptions = computed(() => {
   const list = strategyStatus.value.profiles || []
-  return list.length ? list : [{ name: 'short_term_limitup', label: '短线连板' }]
+  return list.length
+    ? list
+    : [
+        { name: 'mainline_core_three', label: '主线核心三招' },
+        { name: 'short_term_limitup', label: '短线连板' }
+      ]
 })
 const currentProfileLabel = computed(() => {
   const active = strategyVersions.value.find((v: any) => v.version === strategyStatus.value.active_strategy_version)
@@ -906,6 +924,30 @@ onBeforeUnmount(() => {
         <MetricCard label="胜率 / 盈亏比" :value="`${pct(metrics.win_rate)} / ${num(metrics.profit_factor, 2)}`" :foot="`期望 ${pct(metrics.expectancy, 2)} · ${num(metrics.trades)} 笔`" />
         <MetricCard label="最大回撤" :value="pct(metrics.max_drawdown)" :tone="metrics.target_mdd_ok ? 'up' : 'down'" :foot="metrics.target_mdd_ok ? '满足 ≤25% 目标' : '超过 25% 目标'" />
         <MetricCard label="Sharpe / Calmar" :value="`${num(metrics.sharpe, 2)} / ${num(metrics.calmar, 2)}`" :foot="`平均暴露 ${pct(metrics.avg_exposure)} · 持有 ${num(metrics.avg_hold_days, 1)} 日`" />
+      </div>
+
+      <div class="panel" style="margin-top:16px">
+        <div class="panel-head">
+          <div class="panel-title">三镜头族胜率</div>
+          <span class="tiny muted">龙头二波 · 首板打板 · 一进二</span>
+        </div>
+        <div class="panel-body tight">
+          <div class="scroll-x">
+            <table class="tbl" v-if="setupFamilyRows.length">
+              <thead><tr><th>镜头族</th><th class="num">笔数</th><th class="num">胜率</th><th class="num">期望</th><th class="num">平均持有</th></tr></thead>
+              <tbody>
+                <tr v-for="row in setupFamilyRows" :key="row.name">
+                  <td class="nowrap">{{ row.name }}</td>
+                  <td class="num">{{ num(row.trades) }}</td>
+                  <td class="num">{{ pct(row.win_rate) }}</td>
+                  <td class="num" :class="trendClass(row.expectancy)">{{ pct(row.expectancy, 2) }}</td>
+                  <td class="num">{{ num(row.avg_hold, 1) }} 日</td>
+                </tr>
+              </tbody>
+            </table>
+            <div class="empty" v-else>暂无镜头族归因</div>
+          </div>
+        </div>
       </div>
 
       <div class="panel" style="margin-top:16px">

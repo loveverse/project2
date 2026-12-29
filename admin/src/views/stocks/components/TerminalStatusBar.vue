@@ -31,6 +31,7 @@ const props = withDefaults(
     minuteRows?: any[]
     minutesLoading?: boolean
     minutesError?: string
+    deviation?: any
   }>(),
   {
     selected: null,
@@ -59,13 +60,17 @@ const props = withDefaults(
     minutePeriod: 0,
     minuteRows: () => [],
     minutesLoading: false,
-    minutesError: ''
+    minutesError: '',
+    deviation: null
   }
 )
 
 // profile 缺失监管/周期对象时整块不渲染
 const regulation = computed(() => props.profile?.regulation || null)
 const cycle = computed(() => props.profile?.cycle || null)
+const deviationLatest = computed(() => props.deviation?.latest || null)
+const deviationSimulation = computed(() => props.deviation?.simulation || null)
+const deviationBenchmark = computed(() => props.deviation?.benchmark || null)
 const regulationTitle = computed(() => {
   const info = regulation.value || {}
   const parts: string[] = []
@@ -129,14 +134,27 @@ const regulationTitle = computed(() => {
         <span v-if="regulation.is_black_room" class="reg-flag reg-blackroom" :title="regulationTitle">重点监控</span>
         <span v-if="regulation.is_black_room && regulation.trade_forbidden" class="reg-flag reg-blackroom">仅锚定</span>
         <span v-if="regulation.monitor_until">监控至 {{ regulation.monitor_until }}</span>
-        <span v-if="regulation.next_zt_severe" class="zt-severe-flag" :title="regulation.next_zt_reason || '次日涨停将触发严重异动'">
+        <span v-if="regulation.next_zt_severe && !deviationLatest" class="zt-severe-flag" :title="regulation.next_zt_reason || '次日涨停将触发严重异动'">
           次日涨停触异动
         </span>
-        <span v-if="regulation.next_zt_severe && regulation.next_zt_reason" class="zt-severe-reason">
+        <span v-if="regulation.next_zt_severe && regulation.next_zt_reason && !deviationLatest" class="zt-severe-reason">
           {{ regulation.next_zt_reason }}
         </span>
-        <span v-if="regulation.dev10 != null">10日偏离 {{ num(regulation.dev10, 1) }}%</span>
-        <span v-if="regulation.dev30 != null">30日偏离 {{ num(regulation.dev30, 1) }}%</span>
+        <span v-if="regulation.dev10 != null && !deviationLatest">10日偏离 {{ num(regulation.dev10, 1) }}%</span>
+        <span v-if="regulation.dev30 != null && !deviationLatest">30日偏离 {{ num(regulation.dev30, 1) }}%</span>
+      </template>
+      <template v-if="deviationLatest">
+        <span v-if="deviationBenchmark?.name">基准 {{ deviationBenchmark.name }}</span>
+        <span v-if="deviationLatest.dev3 != null">3日偏离 {{ num(deviationLatest.dev3, 1) }}%</span>
+        <span v-if="deviationLatest.dev10 != null">10日偏离 {{ num(deviationLatest.dev10, 1) }}%</span>
+        <span v-if="deviationLatest.dev30 != null">30日偏离 {{ num(deviationLatest.dev30, 1) }}%</span>
+        <template v-if="deviationSimulation">
+          <span v-if="deviationSimulation.severe" class="zt-severe-flag">T+1触发严重异动</span>
+          <span v-else-if="deviationSimulation.severe_down" class="zt-severe-flag down-severe-flag">
+            T+1下跌严重异动
+          </span>
+          <span v-else class="safe-flag">T+1安全</span>
+        </template>
       </template>
       <template v-if="cycle && cycle.cycle_peak_boards != null">
         <span>周期峰值 {{ cycle.cycle_peak_boards }}板</span>
@@ -178,4 +196,14 @@ const regulationTitle = computed(() => {
   border: 1px solid rgba(248, 113, 113, 0.85);
 }
 .zt-severe-reason { color: #fecaca; }
+.zt-severe-flag.down-severe-flag {
+  color: #ffedd5;
+  background: rgba(249, 115, 22, 0.20);
+  border-color: rgba(251, 146, 60, 0.7);
+}
+.safe-flag {
+  padding: 1px 7px; border-radius: 999px; font-weight: 700;
+  color: #dcfce7; background: rgba(34, 197, 94, 0.16);
+  border: 1px solid rgba(34, 197, 94, 0.55);
+}
 </style>

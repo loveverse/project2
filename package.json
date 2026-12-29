@@ -1,0 +1,17 @@
+{
+  "name": "qd-stock",
+  "private": true,
+  "version": "0.1.0",
+  "description": "QD 短线工作台：Python 后端 + Vue 管理前端",
+  "packageManager": "pnpm@10.33.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "pwsh -NoProfile -File dev.ps1",
+    "dev:stop": "pwsh -NoProfile -File dev.ps1 -Stop",
+    "dev:backend": "pwsh -NoProfile -File dev.ps1 -BackendOnly",
+    "dev:frontend": "pwsh -NoProfile -File dev.ps1 -FrontendOnly",
+    "build": "pnpm --filter @qd/admin build"
+  }
+}

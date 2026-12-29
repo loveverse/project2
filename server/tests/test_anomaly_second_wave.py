@@ -92,6 +92,7 @@ def _ctx(
     headroom: float | None = 12.0,
     tier: str = "启动",
     theme_end: list[dict] | None = None,
+    market_stage: str = "启动",
 ) -> StrategyContext:
     themes = pd.DataFrame(
         [
@@ -126,7 +127,7 @@ def _ctx(
     )
     return StrategyContext(
         date=DATE,
-        market={"date": DATE, "stage": "启动", "anchor_code": ""},
+        market={"date": DATE, "stage": market_stage, "anchor_code": ""},
         regime={},
         themes=themes,
         features=pd.DataFrame([today]),
@@ -158,7 +159,12 @@ def test_anomaly_second_wave_generates_after_six_board_pullback():
     assert cand.meta["peak_board"] == 6
     assert cand.meta["pullback_days"] == 4
     assert cand.meta["anomaly_headroom"] == 12.0
+    assert cand.meta["emotion_gate"]["level"] == "neutral"
     assert cand.score >= 60
+
+
+def test_anomaly_second_wave_blocked_by_weak_emotion():
+    assert _run(_ctx(_today(), market_stage="冰点")) == []
 
 
 def test_anomaly_second_wave_rejects_zero_headroom():

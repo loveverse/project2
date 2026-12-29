@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Query
 
 from qd.api.deps import get_database, resolve_date, resolve_live_date
 from qd.api.serializers import loads, records, row_dict
+from qd.chan import analyze_chan
 from qd.features.theme_bars import build_theme_bars
 from qd.learn.regime import compute_regime
 from qd.store.repository import Repository
@@ -23,6 +24,9 @@ INDEX_NAMES = {
     "sz399001": "深证成指",
     "sz399006": "创业板指",
     "sh000688": "科创50",
+    "sh000002": "上证A指",
+    "sz399107": "深证A指",
+    "sz399102": "创业板综指",
 }
 
 CYCLE_FIELDS = [
@@ -101,6 +105,272 @@ def _index_rows(db, target: str) -> list[dict]:
     if rows:
         return rows
     return _bar_index_rows(bars)
+
+
+_INDEX_CODE_RE = re.compile(r"^(sh|sz|bj)\d{6}$")
+
+
+def _round4(value) -> float | None:
+    number = _num(value)
+    return None if number is None else round(number, 4)
+
+
+def _max_index_date(db, table: str, code: str) -> str:
+    """指定指数在某表的最大日期；缺表或无数据返回空串。"""
+    try:
+        frame = db.query(f"SELECT MAX(date) AS d FROM {table} WHERE code = ?", (code,))
+    except Exception:  # noqa: BLE001 - 表缺失视为无数据
+        return ""
+    if frame is None or frame.empty:
+        return ""
+    value = frame.iloc[0]["d"]
+    return "" if value is None or pd.isna(value) else str(value)[:10]
+
+
+def _index_bar_row(
+    day, open_value, high_value, low_value, close_value,
+    preclose_value, pct_value, amount_value,
+) -> dict:
+    """单根指数 K 线；pct_chg 缺失时按 close/preclose 兜底，数值统一保留 4 位。"""
+    close_num = _round4(close_value)
+    preclose_num = _round4(preclose_value)
+    pct_num = _round4(pct_value)
+    if pct_num is None and close_num is not None and preclose_num:
+        pct_num = round((close_num / preclose_num - 1) * 100, 4)
+    return {
+        "date": str(day)[:10],
+        "open": _round4(open_value),
+        "high": _round4(high_value),
+        "low": _round4(low_value),
+        "close": close_num,
+        "preclose": preclose_num,
+        "pct_chg": pct_num,
+        "amount": _round4(amount_value),
+    }
+
+
+@router.get("/market/index/{code}/bars")
+def index_bars_api(
+    code: str,
+    start: str | None = Query(default=None),
+    end: str | None = Query(default=None),
+    limit: int = Query(default=120, ge=1, le=500),
+) -> dict:
+    """单个指数日 K 序列；收盘前当日日线未落库时用盘中最新 tick 补一根。"""
+    db = get_database()
+    code = str(code or "").strip().lower()
+    empty = {
+        "code": code,
+        "name": INDEX_NAMES.get(code, ""),
+        "available": False,
+        "start": "",
+        "end": "",
+        "source": "",
+        "rows": [],
+    }
+    if not _INDEX_CODE_RE.match(code):
+        return {**empty, "data_note": "指数代码格式应为 sh/sz/bj + 6 位数字"}
+
+    if end:
+        # 显式传入时严格按调用方区间，不被当日盘中数据替换
+        end_day = _safe_day(end)
+    else:
+        # 默认取日线与盘中数据的最大日期，收盘前当日日线未落库也能看到盘中 K
+        end_day = _safe_day(max(
+            _max_index_date(db, "index_bars", code),
+            _max_index_date(db, "intraday_index", code),
+        ))
+    if end and end_day is None:
+        return {**empty, "data_note": "end 日期格式应为 YYYY-MM-DD"}
+    if end_day is None:
+        return {**empty, "data_note": "暂无该指数的日线或盘中数据"}
+    end_text = end_day.isoformat()
+
+    start_day = None
+    if start:
+        start_day = _safe_day(start)
+        if start_day is None:
+            return {**empty, "end": end_text, "data_note": "start 日期格式应为 YYYY-MM-DD"}
+
+    cols = "date, open, high, low, close, preclose, pct_chg, amount"
+    if start_day is not None:
+        frame = db.query(
+            f"SELECT {cols} FROM index_bars WHERE code = ? AND date BETWEEN ? AND ? "
+            f"ORDER BY date",
+            (code, start_day.isoformat(), end_text),
+        )
+    else:
+        frame = db.query(
+            f"SELECT {cols} FROM index_bars WHERE code = ? AND date <= ? "
+            f"ORDER BY date DESC LIMIT ?",
+            (code, end_text, int(limit)),
+        )
+        if not frame.empty:
+            frame = frame.sort_values("date", kind="stable")
+
+    rows = [
+        _index_bar_row(
+            r["date"], r["open"], r["high"], r["low"], r["close"],
+            r["preclose"], r["pct_chg"], r["amount"],
+        )
+        for _, r in frame.iterrows()
+    ]
+
+    source = "official"
+    today = now_cn().date().isoformat()
+    if end_text == today and (start_day is None or start_day.isoformat() <= today):
+        if not any(row["date"] == today for row in rows):
+            tick = db.query(
+                "SELECT open, close, preclose, pct_chg FROM intraday_index "
+                "WHERE date = ? AND code = ? ORDER BY ts DESC LIMIT 1",
+                (today, code),
+            )
+            if not tick.empty:
+                last = tick.iloc[0]
+                close_num = _num(last["close"])
+                open_num = _num(last["open"])
+                if open_num is None:
+                    open_num = close_num
+                if close_num is not None:
+                    rows.append(_index_bar_row(
+                        today, open_num,
+                        max(open_num, close_num), min(open_num, close_num),
+                        close_num, last["preclose"], last["pct_chg"], 0,
+                    ))
+                    source = "intraday"
+
+    if not rows:
+        return {
+            **empty,
+            "start": start_day.isoformat() if start_day else "",
+            "end": end_text,
+            "data_note": "该区间暂无指数日线数据",
+        }
+
+    return {
+        "code": code,
+        "name": INDEX_NAMES.get(code, ""),
+        "available": True,
+        "start": start_day.isoformat() if start_day else rows[0]["date"],
+        "end": end_text,
+        "source": source,
+        "rows": rows,
+    }
+
+
+_INDEX_CHAN_SINCE = "2023-01-03"
+
+
+@router.get("/market/index/{code}/chan")
+def index_chan_api(
+    code: str,
+    end: str | None = Query(default=None),
+) -> dict:
+    """单个指数缠论全景：分型 → 笔 → 段 → 中枢/背驰/买卖点；异常统一降级。"""
+    db = get_database()
+    code = str(code or "").strip().lower()
+    name = INDEX_NAMES.get(code, "")
+    empty = {
+        "code": code,
+        "name": name,
+        "start": "",
+        "end": "",
+        "available": False,
+        "bar_count": 0,
+        "algorithm": "chan_simplified",
+        "version": "v2",
+        "fractals": [],
+        "strokes": [],
+        "segments": [],
+        "zhongshu": [],
+        "trend": {},
+        "divergences": [],
+        "signals": [],
+        "summary": {},
+    }
+    if not _INDEX_CODE_RE.match(code):
+        return {**empty, "data_note": "指数代码格式应为 sh/sz/bj + 6 位数字"}
+
+    try:
+        if end:
+            end_day = _safe_day(end)
+            if end_day is None:
+                return {**empty, "data_note": "end 日期格式应为 YYYY-MM-DD"}
+        else:
+            end_day = _safe_day(max(
+                _max_index_date(db, "index_bars", code),
+                _max_index_date(db, "intraday_index", code),
+            ))
+        if end_day is None:
+            return {**empty, "data_note": "暂无该指数的日线或盘中数据"}
+        end_text = end_day.isoformat()
+
+        frame = db.query(
+            "SELECT date, open, high, low, close FROM index_bars "
+            "WHERE code = ? AND date >= ? AND date <= ? ORDER BY date",
+            (code, _INDEX_CHAN_SINCE, end_text),
+        )
+        rows = [
+            {
+                "date": str(r["date"])[:10],
+                "open": _num(r["open"]),
+                "high": _num(r["high"]),
+                "low": _num(r["low"]),
+                "close": _num(r["close"]),
+            }
+            for _, r in frame.iterrows()
+        ]
+
+        # 收盘前当日日线未落库时，用盘中最新 tick 补一根，保证缠论看到当日
+        today = now_cn().date().isoformat()
+        if end_text == today and not any(row["date"] == today for row in rows):
+            tick = db.query(
+                "SELECT open, close FROM intraday_index "
+                "WHERE date = ? AND code = ? ORDER BY ts DESC LIMIT 1",
+                (today, code),
+            )
+            if not tick.empty:
+                last = tick.iloc[0]
+                close_num = _num(last["close"])
+                open_num = _num(last["open"])
+                if open_num is None:
+                    open_num = close_num
+                if close_num is not None and open_num is not None:
+                    rows.append({
+                        "date": today,
+                        "open": open_num,
+                        "high": max(open_num, close_num),
+                        "low": min(open_num, close_num),
+                        "close": close_num,
+                    })
+
+        if not rows:
+            return {**empty, "end": end_text, "data_note": "该区间暂无指数日线数据"}
+
+        analysis = analyze_chan(
+            pd.DataFrame(rows),
+            latest_context={"code": code, "name": name},
+        )
+        return {
+            "code": code,
+            "name": name,
+            "start": rows[0]["date"],
+            "end": rows[-1]["date"],
+            "available": bool(analysis.get("available")),
+            "bar_count": len(rows),
+            "algorithm": "chan_simplified",
+            "version": "v2",
+            "fractals": analysis.get("fractals") or [],
+            "strokes": analysis.get("strokes") or [],
+            "segments": analysis.get("segments") or [],
+            "zhongshu": analysis.get("zhongshu") or [],
+            "trend": analysis.get("trend") or {},
+            "divergences": analysis.get("divergences") or [],
+            "signals": analysis.get("signals") or [],
+            "summary": analysis.get("summary") or {},
+        }
+    except Exception:  # noqa: BLE001 - 接口约定：任何异常都降级为空结构
+        return {**empty, "data_note": "指数缠论分析失败，暂不可用"}
 
 
 @router.get("/market/cycle")

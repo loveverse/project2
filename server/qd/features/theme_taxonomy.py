@@ -7,7 +7,7 @@
 - 风格 / 指数 / 资金属性（``HS300_``、``融资融券``、``基金重仓`` 等）只作为
   个股属性展示，不进入 L2 题材池。
 
-本模块为纯计算，不联网、不写库；配置来自 ``config/theme_taxonomy.yaml``。
+本模块为纯计算，不联网、不写库；配置来自 ``server/config/theme_taxonomy.yaml``。
 """
 
 from __future__ import annotations
@@ -23,8 +23,9 @@ from typing import Any
 import pandas as pd
 import yaml
 
-ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_PATH = ROOT / "config" / "theme_taxonomy.yaml"
+from qd.config import CONFIG_DIR
+
+DEFAULT_PATH = CONFIG_DIR / "theme_taxonomy.yaml"
 
 UNCLASSIFIED = "未归类"
 LEVEL_PRIORITY = {"L2": 3, "L1": 1, "L3": 0}
@@ -459,7 +460,7 @@ class Taxonomy:
 
 
 # ---------------------------------------------------------------------------
-# 模块级入口（默认读取 config/theme_taxonomy.yaml）
+# 模块级入口（默认读取 server/config/theme_taxonomy.yaml）
 # ---------------------------------------------------------------------------
 def load_taxonomy(path: str | Path | None = None) -> Taxonomy:
     file = Path(path) if path is not None else DEFAULT_PATH

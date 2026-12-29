@@ -273,7 +273,10 @@ def _quality_checks(db, start: str | None = None, end: str | None = None) -> dic
         except Exception:  # noqa: BLE001 - 旧表缺列时返回空分布
             pool_quality[table] = []
     index_quality = {}
-    for code in ("sh000001", "sz399001", "sz399006", "sh000688", "bj899050"):
+    for code in (
+        "sh000001", "sz399001", "sz399006", "sh000688",
+        "sh000002", "sz399107", "sz399102", "bj899050",
+    ):
         index_quality[code] = db.get_state(f"index_quality:{code}") or "unknown"
     return {
         "window": {"start": start, "end": end},

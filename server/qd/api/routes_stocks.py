@@ -19,6 +19,7 @@ from pypinyin import Style, lazy_pinyin
 
 from qd.api.deps import get_database
 from qd.chan import analyze_chan
+from qd.features.deviation import benchmark_info, compute_deviation, simulate_next_day
 from qd.logging import get_logger
 from qd.sync.minute_cache import load_intraday, load_minutes
 from qd.utils.calendar import now_cn
@@ -41,6 +42,9 @@ INDEX_NAMES = {
     "sz399001": "深证成指",
     "sz399006": "创业板指",
     "sh000688": "科创50",
+    "sh000002": "上证A指",
+    "sz399107": "深证A指",
+    "sz399102": "创业板综指",
 }
 MAX_PICKS_LIMIT = 50
 NO_PICKS_REASON = "当日暂无符合条件的强势股"
@@ -1066,6 +1070,155 @@ def stock_profile(code: str) -> dict:
         "adjust_available": adj_count > 0,
         "regulation": _stock_regulation(db, stock_code, last_bar),
         "cycle": _stock_cycle(db, stock_code),
+    }
+
+
+# ------------------------------------------------------- 偏离值 / T+1 测算
+def _deviation_latest(row) -> dict:
+    return {
+        "date": _text(row.get("date")),
+        "dev1": _num(row.get("dev1")),
+        "dev3": _num(row.get("dev3")),
+        "dev10": _num(row.get("dev10")),
+        "dev30": _num(row.get("dev30")),
+        "abn_up_count_10d": _int(row.get("abn_up_count_10d")),
+        "abn_down_count_10d": _int(row.get("abn_down_count_10d")),
+        "severe_up": _flag(row.get("severe_up")),
+        "severe_down": _flag(row.get("severe_down")),
+        "severe_direction": _raw(row.get("severe_direction")),
+        "severe_reasons": [str(item) for item in (row.get("severe_reasons") or [])],
+    }
+
+
+def _deviation_point(row) -> dict:
+    return {
+        "date": _text(row.get("date")),
+        "dev3": _num(row.get("dev3")),
+        "dev10": _num(row.get("dev10")),
+        "dev30": _num(row.get("dev30")),
+        "hit_dev3_up": _flag(row.get("hit_dev3_up")),
+        "hit_dev3_down": _flag(row.get("hit_dev3_down")),
+        "hit_dev10_up": _flag(row.get("hit_dev10_up")),
+        "hit_dev10_down": _flag(row.get("hit_dev10_down")),
+        "hit_dev30_up": _flag(row.get("hit_dev30_up")),
+        "hit_dev30_down": _flag(row.get("hit_dev30_down")),
+    }
+
+
+def _simulation_payload(simulation: dict) -> dict:
+    payload = dict(simulation)
+    for key in ("next_pct", "next_index_pct", "dev3", "dev10", "dev30", "headroom_dev10", "headroom_dev30"):
+        payload[key] = _num(payload.get(key))
+    payload["abn_up_count_10d"] = _int(payload.get("abn_up_count_10d"))
+    payload["abn_down_count_10d"] = _int(payload.get("abn_down_count_10d"))
+    payload["severe"] = _flag(payload.get("severe"))
+    payload["severe_down"] = _flag(payload.get("severe_down"))
+    payload["reasons"] = [str(item) for item in (payload.get("reasons") or [])]
+    return payload
+
+
+@router.get("/stocks/{code}/deviation")
+def stock_deviation(
+    code: str,
+    next_pct: float | None = Query(default=None, ge=-100, le=1000),
+    next_index_pct: float = Query(default=0.0, ge=-100, le=1000),
+    days: int = Query(default=250, ge=30, le=750),
+) -> dict:
+    """个股相对板块基准的 3/10/30 日复利偏离与 T+1 严重异动测算。"""
+    db = get_database()
+    stock = _find_stock(db, code)
+    stock_code = normalize_code(str(stock["code"]))
+    name = str(stock["name"] or "")
+    info = benchmark_info(stock_code, name)
+    bench = info["benchmark"]
+
+    first_day = _first_bar_date(db, stock_code)
+    start_day = max(SINCE_2023, first_day) if first_day else SINCE_2023
+    bars = db.query(
+        "SELECT date, close, pct_chg FROM daily_bars "
+        "WHERE code = ? AND date >= ? ORDER BY date",
+        (stock_code, start_day.isoformat()),
+    )
+    index_frame = pd.DataFrame(columns=["date", "code", "close", "pct_chg"])
+    if bench["code"]:
+        index_frame = db.query(
+            "SELECT date, code, close, pct_chg FROM index_bars "
+            "WHERE code = ? AND date >= ? ORDER BY date",
+            (bench["code"], SINCE_2023.isoformat()),
+        )
+
+    threshold_payload = info["thresholds"]
+    base_payload = {
+        "code": stock_code,
+        "name": name,
+        "board": info["board"],
+        "board_label": info["board_label"],
+        "supported": bool(info["supported"]),
+    }
+    benchmark_missing = not bench["code"] or index_frame.empty
+    if not info["supported"] or benchmark_missing:
+        reason = (
+            "本工具暂不支持北交所标的"
+            if not info["supported"]
+            else "基准指数数据缺失，请先同步 sh000002/sz399107/sz399102"
+        )
+        return {
+            **base_payload,
+            "benchmark": {
+                "code": bench["code"],
+                "name": bench["name"],
+                "available": False,
+                "close": None,
+            },
+            "thresholds": threshold_payload,
+            "latest": None,
+            "series": [],
+            "simulation": None,
+            "reason": reason,
+        }
+
+    series_frame = compute_deviation(bars, index_frame, stock_code, name)
+    if series_frame.empty:
+        return {
+            **base_payload,
+            "benchmark": {
+                "code": bench["code"],
+                "name": bench["name"],
+                "available": True,
+                "close": _num(index_frame.iloc[-1].get("close")),
+            },
+            "thresholds": threshold_payload,
+            "latest": None,
+            "series": [],
+            "simulation": None,
+            "reason": "个股日线数据缺失",
+        }
+
+    latest = _deviation_latest(series_frame.iloc[-1])
+    series = [
+        _deviation_point(row)
+        for row in series_frame.tail(int(days)).to_dict("records")
+    ]
+    simulation = simulate_next_day(
+        series_frame,
+        stock_code,
+        name,
+        next_pct=next_pct,
+        next_index_pct=next_index_pct,
+    )
+    return {
+        **base_payload,
+        "benchmark": {
+            "code": bench["code"],
+            "name": bench["name"],
+            "available": True,
+            "close": _num(index_frame.iloc[-1].get("close")),
+        },
+        "thresholds": threshold_payload,
+        "latest": latest,
+        "series": series,
+        "simulation": _simulation_payload(simulation),
+        "reason": "",
     }
 
 

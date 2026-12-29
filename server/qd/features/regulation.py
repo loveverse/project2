@@ -1,6 +1,6 @@
 """监管状态引擎：异常波动事件、严重异常、停牌核查与重点监控。
 
-口径为可配置近似规则（见 ``config/anomaly_rules.yaml``）：
+口径为可配置近似规则（见 ``server/config/anomaly_rules.yaml``）：
 - 3 日累计偏离达到板块阈值记为一次同向异常波动事件；
 - 同一轮 3 日窗口只计一次：事件后固定间隔 2 个交易日再起算，避免重叠窗口重复计数；
 - 上涨方向 10 日同向独立事件次数达标（主板 4 次、创业板/科创板 3 次）或 10/30 日
@@ -10,7 +10,7 @@
 - 绕异动近似（watch）：未达官方严重异常，但同向独立事件次数与 10 日偏离同时达到
   可配置 watch 阈值时，只标记为“异常波动”预警（``is_watch``/``reg_reason``），
   不设置小黑屋与禁止交易，避免把“接近异动”误判为监管；
-- 人工确认的实际严重事件（``config/regulation_events.yaml``）按区间写入严重异常/
+- 人工确认的实际严重事件（``server/config/regulation_events.yaml``）按区间写入严重异常/
   重点监控，可覆盖 watch 与正常状态，但不降级官方严重异常；
 - 交易日无行情且近 2 个交易日触发过严重异常 → 停牌核查，复牌后继续剩余监控期；
 - 每日额外预计算“次日涨停”后的 10/30 日偏离与同向事件次数，判断是否触发严重异动
@@ -30,6 +30,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from qd.config import CONFIG_DIR
 from qd.features.anomaly import board_key, load_rules
 from qd.logging import get_logger
 from qd.utils.calendar import to_date
@@ -62,8 +63,7 @@ HEALTH_NEGATIVE = "强负反馈"
 
 _BAR_COLS = ["date", "code", "close", "pct_chg"]
 
-ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_EVENTS_PATH = ROOT / "config" / "regulation_events.yaml"
+DEFAULT_EVENTS_PATH = CONFIG_DIR / "regulation_events.yaml"
 
 
 def load_regulation_events(path=None) -> list[dict]:

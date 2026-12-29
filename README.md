@@ -20,30 +20,32 @@ Phase 2 已交付的能力：
 ## 快速开始
 
 ```powershell
-# 1. 安装后端
-python -m venv .venv
-.\.venv\Scripts\pip install -e .
+# 1. 安装后端（后端是自足子项目，venv 与代码都在 server/）
+python -m venv server\.venv
+server\.venv\Scripts\pip install -e server
 
-# 2. 安装并构建前端
-cd web
-npm install
-npm run build
-cd ..
+# 2. 安装前端依赖（pnpm workspace，admin 为唯一前端包）
+pnpm install
 
-# 3. 一键启动（严格先后端、后 Web 前端；后端会自动启用盘中调度）
-.\start.ps1
+# 3. 一键启动（先起后端并等待健康检查通过，再起前端；后端自动启用盘中调度）
+pnpm run dev
 
-# 4. 一键停止（先 Web 前端，后后端 API）
-.\stop.ps1
-# Git Bash 可用：./stop.sh
+# 4. 一键停止
+pnpm run dev:stop
 ```
 
 手动启动：
 
 ```powershell
-.\.venv\Scripts\python.exe -m qd.cli serve --port 8000
-cd web
-npm run dev
+pnpm run dev:backend   # 只起后端（前台）
+pnpm run dev:frontend  # 只起前端（前台）
+```
+
+也可以直接调用各自命令：
+
+```powershell
+server\.venv\Scripts\python.exe -m qd.cli serve --port 8000
+pnpm --filter @qd/admin dev
 ```
 
 主要页面：
@@ -59,6 +61,23 @@ npm run dev
 | 股票库 | `/#/stocks` | 全屏个股终端、缠论、数据状态 |
 
 ## 架构概览
+
+```text
+/
+├── package.json            # pnpm 入口：dev / dev:stop / dev:backend / dev:frontend
+├── pnpm-workspace.yaml     # workspace：admin
+├── dev.ps1                 # 本地开发编排（先后端就绪，再起前端）
+├── server/                 # Python 后端（自足：配置、数据、测试都在内）
+│   ├── qd/                 # providers / sync / store / features / strategies / api
+│   ├── config/             # 策略与风控 yaml
+│   ├── data/               # DuckDB + Parquet 数据
+│   ├── tests/              # pytest 用例
+│   ├── pyproject.toml      # 打包与 pytest/ruff 配置
+│   └── requirements.txt
+├── admin/                  # Vue3 + ECharts 前端（@qd/admin）
+├── docs/                   # agent/领域文档
+└── AGENTS.md
+```
 
 ```text
 providers（Baostock / AkShare / 新浪 / 东财概念）
@@ -103,48 +122,50 @@ Vue3 + ECharts 工作台
 
 ```powershell
 # 每日收盘同步 + 特征 + 次日计划
-.\.venv\Scripts\python.exe -m qd.cli daily
+server\.venv\Scripts\python.exe -m qd.cli daily
 
 # 只同步当日收盘快照与涨停池
-.\.venv\Scripts\python.exe -m qd.cli sync-daily
+server\.venv\Scripts\python.exe -m qd.cli sync-daily
 
 # 同步概念板块注册表与当前成分
-.\.venv\Scripts\python.exe -m qd.cli sync-themes
+server\.venv\Scripts\python.exe -m qd.cli sync-themes
 
 # 同步概念板块指数（仅活跃板块）
-.\.venv\Scripts\python.exe -m qd.cli sync-theme-index
+server\.venv\Scripts\python.exe -m qd.cli sync-theme-index
 
 # 构建特征（全量重建建议按年分块，避免内存峰值）
-.\.venv\Scripts\python.exe -m qd.cli build-features --start 2025-01-01 --end 2025-12-31
+server\.venv\Scripts\python.exe -m qd.cli build-features --start 2025-01-01 --end 2025-12-31
 
 # 只刷新板块周期（调整黑名单/阈值后使用，不重跑个股特征）
-.\.venv\Scripts\python.exe -m qd.cli refresh-theme-cycle
+server\.venv\Scripts\python.exe -m qd.cli refresh-theme-cycle
 
-# 一键停止（只停后端或只停前端）
-.\stop.ps1 -BackendOnly
-.\stop.ps1 -FrontendOnly
+# 只起后端或只起前端
+pnpm run dev:backend
+pnpm run dev:frontend
 
 # 盘中数据：只启动调度器（每 3 分钟快照 + 15:00 定稿 + 15:40 校验）
-.\.venv\Scripts\python.exe -m qd.cli schedule
+server\.venv\Scripts\python.exe -m qd.cli schedule
 
 # 查询盘中状态（status / history / themes / stocks）
 $r = Invoke-RestMethod http://127.0.0.1:8000/api/intraday/status; $r.market
 Invoke-RestMethod "http://127.0.0.1:8000/api/intraday/themes?limit=10"
 
 # 最近一年回测
-.\.venv\Scripts\python.exe -m qd.cli backtest --start 2025-11-03 --end 2026-11-02
+server\.venv\Scripts\python.exe -m qd.cli backtest --start 2025-11-03 --end 2026-11-02
 
-# 测试与前端构建
+# 测试（在 server/ 下执行，pytest 配置在 server/pyproject.toml）
+cd server
 # 全量测试
-.\.venv\Scripts\python.exe -m pytest -q
+.venv\Scripts\python.exe -m pytest -q
 # 日常增量（只跑受改动影响的用例）
-.\.venv\Scripts\python.exe -m pytest -q --testmon
+.venv\Scripts\python.exe -m pytest -q --testmon
 # 发布前全量（不使用增量缓存）
-.\.venv\Scripts\python.exe -m pytest -q --no-testmon
-cd web; npm run build
+.venv\Scripts\python.exe -m pytest -q --no-testmon
+cd ..
+pnpm --filter @qd/admin build
 ```
 
-> 增量说明：首次运行或删除 `.testmondata`（testmon 数据文件）后会全量建立基线；修改 `config/*.yaml`、`data/` 或新增文件不会被增量识别，因此发布前必须执行全量测试。
+> 增量说明：首次运行或删除 `server/.testmondata`（testmon 数据文件）后会全量建立基线；修改 `server/config/*.yaml`、`server/data/` 或新增文件不会被增量识别，因此发布前必须执行全量测试。
 
 ## 文档索引
 

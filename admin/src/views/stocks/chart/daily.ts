@@ -34,10 +34,12 @@ export interface DailyChartInput {
   compareOpen: boolean
   compareData: any
   compareIndexOn: boolean
+  showVolume?: boolean
 }
 
 export function dailyChartOption(input: DailyChartInput) {
   const data = input.rows
+  const showVolume = input.showVolume !== false
   const dates = data.map((r) => String(r.date))
   const closes = data.map((r) => cleanNum(r.close))
   const ma5 = sma(closes, 5)
@@ -112,62 +114,94 @@ export function dailyChartOption(input: DailyChartInput) {
       top: 2,
       textStyle: { color: '#93a4bd', fontSize: 11 }
     },
-    grid: [
-      { left: 56, right: 16, top: 26, height: '60%' },
-      { left: 56, right: 16, top: '72%', height: '15%' }
-    ],
-    xAxis: [
-      {
-        type: 'category',
-        data: dates,
-        gridIndex: 0,
-        axisLabel: { show: false },
-        axisLine: { lineStyle: { color: 'rgba(148,163,184,0.2)' } }
-      },
-      {
-        type: 'category',
-        data: dates,
-        gridIndex: 1,
-        axisLabel: {
-          color: '#93a4bd',
-          fontSize: 10,
-          formatter: (v: string) => formatMonthDay(v)
-        },
-        axisLine: { lineStyle: { color: 'rgba(148,163,184,0.2)' } }
-      }
-    ],
-    yAxis: [
-      {
-        type: 'value',
-        scale: true,
-        gridIndex: 0,
-        max: (value: any) => {
-          const min = Number(value?.min)
-          const max = Number(value?.max)
-          if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) return max
-          return max + (max - min) * 0.08
-        },
-        axisLabel: { color: '#93a4bd', fontSize: 10 },
-        splitLine: { lineStyle: { color: 'rgba(148,163,184,0.10)' } }
-      },
-      {
-        type: 'value',
-        scale: true,
-        gridIndex: 1,
-        axisLabel: { color: '#93a4bd', fontSize: 10, formatter: (v: number) => money(v) },
-        splitLine: { show: false }
-      }
-    ],
+    grid: showVolume
+      ? [
+          { left: 56, right: 16, top: 26, height: '60%' },
+          { left: 56, right: 16, top: '72%', height: '15%' }
+        ]
+      : [{ left: 56, right: 16, top: 26, height: '85%' }],
+    xAxis: showVolume
+      ? [
+          {
+            type: 'category',
+            data: dates,
+            gridIndex: 0,
+            axisLabel: { show: false },
+            axisLine: { lineStyle: { color: 'rgba(148,163,184,0.2)' } }
+          },
+          {
+            type: 'category',
+            data: dates,
+            gridIndex: 1,
+            axisLabel: {
+              color: '#93a4bd',
+              fontSize: 10,
+              formatter: (v: string) => formatMonthDay(v)
+            },
+            axisLine: { lineStyle: { color: 'rgba(148,163,184,0.2)' } }
+          }
+        ]
+      : [
+          {
+            type: 'category',
+            data: dates,
+            gridIndex: 0,
+            axisLabel: {
+              color: '#93a4bd',
+              fontSize: 10,
+              formatter: (v: string) => formatMonthDay(v)
+            },
+            axisLine: { lineStyle: { color: 'rgba(148,163,184,0.2)' } }
+          }
+        ],
+    yAxis: showVolume
+      ? [
+          {
+            type: 'value',
+            scale: true,
+            gridIndex: 0,
+            max: (value: any) => {
+              const min = Number(value?.min)
+              const max = Number(value?.max)
+              if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) return max
+              return max + (max - min) * 0.08
+            },
+            axisLabel: { color: '#93a4bd', fontSize: 10 },
+            splitLine: { lineStyle: { color: 'rgba(148,163,184,0.10)' } }
+          },
+          {
+            type: 'value',
+            scale: true,
+            gridIndex: 1,
+            axisLabel: { color: '#93a4bd', fontSize: 10, formatter: (v: number) => money(v) },
+            splitLine: { show: false }
+          }
+        ]
+      : [
+          {
+            type: 'value',
+            scale: true,
+            gridIndex: 0,
+            max: (value: any) => {
+              const min = Number(value?.min)
+              const max = Number(value?.max)
+              if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) return max
+              return max + (max - min) * 0.08
+            },
+            axisLabel: { color: '#93a4bd', fontSize: 10 },
+            splitLine: { lineStyle: { color: 'rgba(148,163,184,0.10)' } }
+          }
+        ],
     dataZoom: [
       {
         type: 'inside',
-        xAxisIndex: [0, 1],
+        xAxisIndex: showVolume ? [0, 1] : [0],
         startValue: zoomStart,
         endValue: zoomEnd
       },
       {
         type: 'slider',
-        xAxisIndex: [0, 1],
+        xAxisIndex: showVolume ? [0, 1] : [0],
         startValue: zoomStart,
         endValue: zoomEnd,
         bottom: 4,
@@ -194,14 +228,18 @@ export function dailyChartOption(input: DailyChartInput) {
           : undefined,
         markArea: chan.markArea.length ? { silent: true, data: chan.markArea } : undefined
       },
-      {
-        name: '成交量',
-        type: 'bar',
-        xAxisIndex: 1,
-        yAxisIndex: 1,
-        data: volumes,
-        barMaxWidth: 8
-      },
+      ...(showVolume
+        ? [
+            {
+              name: '成交量',
+              type: 'bar',
+              xAxisIndex: 1,
+              yAxisIndex: 1,
+              data: volumes,
+              barMaxWidth: 8
+            }
+          ]
+        : []),
       {
         name: 'MA5',
         type: 'line',

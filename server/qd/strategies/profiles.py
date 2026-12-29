@@ -1,7 +1,7 @@
 """策略注册表：解析 strategy_profiles 并应用到配置副本。
 
 只做纯配置合并，不导入 API / 回测 / 策略实现，避免循环导入。
-新增策略时只需在 config/strategies.yaml 增加 profile 与对应选股实现，
+新增策略时只需在 server/config/strategies.yaml 增加 profile 与对应选股实现，
 回测主流程无需修改。
 """
 
@@ -10,10 +10,39 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
-DEFAULT_PROFILE = "short_term_limitup"
+DEFAULT_PROFILE = "mainline_core_three"
 
 # 内置默认：无 strategies.yaml 或旧配置缺字段时兜底
 DEFAULT_PROFILES: dict[str, dict[str, Any]] = {
+    "mainline_core_three": {
+        "label": "主线核心三招",
+        "enabled_strategies": [
+            "anomaly_second_wave",
+            "first_board_to_second",
+        ],
+        "selection": {
+            "allowed_tiers": ["主线", "确认", "启动", "观察", "退潮", "轮动"],
+            "include_gem_star": False,
+            "top_n": 5,
+            "weak_top_n": 2,
+            "min_score": 45,
+            "allow_weak_trade": True,
+            "buy_on_divergence": True,
+            "strict_mainline": True,
+            "strict_setups": True,
+            "allowed_setup_families": ["龙头二波", "首板打板", "一进二"],
+            "recent_theme_max_days": 10,
+            "small_mainline_only": False,
+        },
+        "calibration": {
+            "enabled": True,
+            "max_param_change": 0.10,
+            "height_break_aggression": 1.10,
+            "promotion_break_extra": 1.05,
+            "anomaly_break_extra": 1.10,
+            "weak_contraction": 0.90,
+        },
+    },
     "short_term_limitup": {
         "label": "短线连板",
         "enabled_strategies": [
@@ -76,7 +105,7 @@ def _profiles(cfg: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
 def resolve_strategy_profile(
     cfg: dict[str, Any] | None, name: str | None = None
 ) -> tuple[str, dict[str, Any]]:
-    """返回 (策略名, 策略档案)；未指定或不存在时回退默认 short_term_limitup。"""
+    """返回 (策略名, 策略档案)；未指定或不存在时回退默认 mainline_core_three。"""
     profiles = _profiles(cfg)
     requested = str(name or "").strip()
     chosen = requested if requested in profiles else DEFAULT_PROFILE

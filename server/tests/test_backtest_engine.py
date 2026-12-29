@@ -9,7 +9,7 @@ from qd.backtest import engine
 from qd.backtest.book import Book, Position
 from qd.backtest.broker import can_buy, limit_prices_of
 from qd.backtest.data import MarketData
-from qd.backtest.metrics import _setup_split
+from qd.backtest.metrics import _setup_family_split, _setup_split
 from qd.config import load_config
 from qd.predict import daily_selection
 
@@ -31,22 +31,26 @@ def _seed(
     stage: str = "启动",
     amounts: list[float] | None = None,
     turnovers: list[float] | None = None,
+    highs: list[float] | None = None,
+    boards: list[int] | None = None,
 ) -> None:
     opens = opens or list(closes)
     db.upsert("trade_calendar", pd.DataFrame({"date": DATES}), ["date"])
     bars = []
     for i, date in enumerate(DATES):
         preclose = closes[i - 1] if i > 0 else closes[0]
+        high = highs[i] if highs else max(opens[i], closes[i]) + 0.2
         bars.append(
             {
                 "date": date, "code": "600000", "name": "测试股",
                 "close": closes[i], "open": opens[i],
-                "high": max(opens[i], closes[i]) + 0.2,
+                "high": high,
                 "low": min(opens[i], closes[i]) - 0.2,
                 "preclose": preclose,
                 "pct_chg": round((closes[i] / preclose - 1) * 100, 4),
                 "amount": amounts[i] if amounts else 1e8,
-                "turnover": turnovers[i] if turnovers else 1.0, "boards": 0,
+                "turnover": turnovers[i] if turnovers else 1.0,
+                "boards": boards[i] if boards else 0,
                 "is_zt": False, "is_dt": False, "is_broken": False, "is_one_word": False,
                 "theme": "半导体", "industry": "半导体", "is_st": False,
             }
@@ -59,19 +63,19 @@ def _seed(
     db.upsert("market_daily", market, MARKET_COLS)
 
 
-def _candidate(date_stage: str = "启动") -> dict:
+def _candidate(date_stage: str = "启动", entry_mode: str = "open", setup: str = "", meta: dict | None = None) -> dict:
     return {
         "code": "600000", "name": "测试股", "strategy": "dragon_capture",
         "score": 80.0, "grade": "核心", "stage": date_stage, "theme": "半导体",
         "anchor_relation": "none", "buy_condition": "", "ref_price": 10.0,
         "stop_price": 9.5, "target_price": 10.8, "max_hold": 5,
-        "priority": 1, "reasons": [], "risks": [], "position_hint": 0.2, "meta": {},
-        "entry_mode": "open",
+        "priority": 1, "reasons": [], "risks": [], "position_hint": 0.2,
+        "meta": dict(meta or {}), "entry_mode": entry_mode, "setup": setup,
     }
 
 
-def _run(db, monkeypatch, first_only: bool = True, **kw):
-    cand = _candidate()
+def _run(db, monkeypatch, first_only: bool = True, entry_mode: str = "open", setup: str = "", meta: dict | None = None, **kw):
+    cand = _candidate(entry_mode=entry_mode, setup=setup, meta=meta)
     calls = {"n": 0}
 
     def fake_collect(ctx, cfg=None):
@@ -209,6 +213,92 @@ def test_run_exits_staged_reduction(tmp_db):
     assert pos.shares == 300
     assert pos.broken_half_done is True
     assert book.closed == []
+
+
+_FIRST_BOARD_META = {
+    "first_board_only": True, "stop_pct": -0.06, "target_pct": 0.10,
+    "setup_family": "首板打板", "setup": "首板打板",
+}
+
+
+def test_first_board_limit_seal_fills_only_on_t1_first_board(tmp_db, monkeypatch):
+    # T+1（DATES[1]）开盘 10.2、最高触及涨停 11.0、封首板（boards=1）→ 按涨停价成交
+    _seed(
+        tmp_db,
+        closes=[10.0, 11.0, 11.0, 11.0, 11.0],
+        opens=[10.0, 10.2, 11.0, 11.0, 11.0],
+        highs=[10.2, 11.0, 11.0, 11.0, 11.0],
+        boards=[0, 1, 1, 1, 1],
+    )
+    result = _run(tmp_db, monkeypatch, entry_mode="limit_seal", setup="首板打板", meta=_FIRST_BOARD_META)
+
+    assert len(result["trades"]) == 1
+    trade = result["trades"][0]
+    assert trade["buy_date"] == DATES[1]
+    assert trade["buy_price"] == pytest.approx(11.0)
+    assert trade["setup_family"] == "首板打板"
+    split = result["metrics"]["setup_family_split"]
+    assert set(split) <= {"龙头二波", "首板打板", "一进二"}
+    assert split["首板打板"]["trades"] == 1
+
+
+def test_first_board_limit_seal_skips_second_board(tmp_db, monkeypatch):
+    # T+1 已是二板（boards=2），首板打板不成交
+    _seed(
+        tmp_db,
+        closes=[10.0] * 5,
+        opens=[10.0, 10.2, 10.0, 10.0, 10.0],
+        highs=[10.2, 11.0, 10.2, 10.2, 10.2],
+        boards=[0, 2, 2, 2, 2],
+    )
+    result = _run(tmp_db, monkeypatch, entry_mode="limit_seal", setup="首板打板", meta=_FIRST_BOARD_META)
+
+    assert result["trades"] == []
+    assert result["equity"]["equity"].iloc[-1] == pytest.approx(100000.0, abs=0.01)
+
+
+def test_first_board_limit_seal_skips_one_word_and_no_touch(tmp_db, monkeypatch):
+    # 一字板：开盘即涨停，买不到
+    _seed(
+        tmp_db,
+        closes=[10.0] * 5,
+        opens=[10.0, 11.0, 10.0, 10.0, 10.0],
+        highs=[10.2, 11.0, 10.2, 10.2, 10.2],
+        boards=[0, 1, 1, 1, 1],
+    )
+    one_word = _run(tmp_db, monkeypatch, entry_mode="limit_seal", setup="首板打板", meta=_FIRST_BOARD_META)
+    assert one_word["trades"] == []
+
+    # 全日未触板
+    tmp_db.execute("DELETE FROM stock_daily_features")
+    _seed(
+        tmp_db,
+        closes=[10.0] * 5,
+        opens=[10.0, 10.1, 10.0, 10.0, 10.0],
+        highs=[10.2, 10.8, 10.2, 10.2, 10.2],
+        boards=[0, 1, 1, 1, 1],
+    )
+    no_touch = _run(tmp_db, monkeypatch, entry_mode="limit_seal", setup="首板打板", meta=_FIRST_BOARD_META)
+    assert no_touch["trades"] == []
+
+
+def test_setup_family_split_only_three_families():
+    trades = [
+        {"setup": "龙头二波·分歧回流", "ret": 0.05, "hold_days": 2},
+        {"setup": "首板打板", "ret": -0.02, "hold_days": 1},
+        {"setup": "低位1进2", "ret": 0.10, "hold_days": 3},
+        {"setup": "启动最强", "ret": 0.12, "hold_days": 1},
+        {"setup": "首板打板", "setup_family": "首板打板", "ret": 0.02, "hold_days": 2},
+    ]
+
+    split = _setup_family_split(trades)
+
+    assert list(split) == ["龙头二波", "首板打板", "一进二"]
+    assert split["龙头二波"]["trades"] == 1
+    assert split["首板打板"]["trades"] == 2
+    assert split["首板打板"]["win_rate"] == pytest.approx(0.5)
+    assert split["首板打板"]["avg_hold"] == pytest.approx(1.5)
+    assert split["一进二"]["trades"] == 1
 
 
 def test_setup_split_covers_dragon_reflux_lenses():

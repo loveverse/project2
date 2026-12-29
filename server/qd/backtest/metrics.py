@@ -20,6 +20,16 @@ SETUP_ORDER = (
     "高低切",
     "未标注",
 )
+# 回测归因只保留三类镜头族，子镜头明细另由 setup_split 输出
+SETUP_FAMILY_ORDER = ("龙头二波", "首板打板", "一进二")
+SETUP_FAMILY_BY_SETUP = {
+    "龙头二波·分歧回流": "龙头二波",
+    "龙头让位二波": "龙头二波",
+    "二波真龙": "龙头二波",
+    "绕异动二波": "龙头二波",
+    "首板打板": "首板打板",
+    "低位1进2": "一进二",
+}
 DRAGON_IDENTITY = "总龙"
 DRAGON_STATES = ("候选", "确认", "公认总龙", "锚定/监管")
 
@@ -117,6 +127,24 @@ def _setup_split(trades: list[dict]) -> dict:
     ordered = [label for label in SETUP_ORDER if label in groups]
     ordered += [label for label in groups if label not in SETUP_ORDER]
     return {label: _full_stats(groups[label]) for label in ordered}
+
+
+def _setup_family_of(trade: dict) -> str:
+    """镜头族：优先成交上的 setup_family，缺失时按子镜头 setup 映射兜底。"""
+    family = str(trade.get("setup_family") or "").strip()
+    if family:
+        return family
+    return SETUP_FAMILY_BY_SETUP.get(str(trade.get("setup") or "").strip(), "")
+
+
+def _setup_family_split(trades: list[dict]) -> dict:
+    """按三镜头族统计交易数、胜率、期望与平均持有天数，只输出白名单族。"""
+    groups: dict[str, list[dict]] = {}
+    for trade in trades:
+        family = _setup_family_of(trade)
+        if family in SETUP_FAMILY_ORDER:
+            groups.setdefault(family, []).append(trade)
+    return {family: _full_stats(groups[family]) for family in SETUP_FAMILY_ORDER if family in groups}
 
 
 def _identity_split(trades: list[dict]) -> dict:
@@ -331,6 +359,7 @@ def compute_metrics(
             "one_day_misjudgment_rate": 0.0,
             "lifecycle_attribution": {},
             "setup_split": {},
+            "setup_family_split": {},
             "identity_split": {},
             "exit_reason_split": {},
             "ended_theme_trades": 0,
@@ -357,10 +386,15 @@ def compute_metrics(
     max_single_loss = float(min([float(t.get("ret", 0)) for t in trades], default=0.0))
     max_consec = _max_consecutive_losses(trades)
 
-    # 主线命中率：核心票（前排/先锋/真中军）落在真主线的占比；无角色字段时退回全样本
+    # 主线命中率：成交带 mainline_locked 时按入场时锁定标记统计；
+    # 旧数据无该字段时保留原口径（核心票落在真主线的占比）
     core_roles = ("前排/空间龙", "情绪先锋", "中军/容量核心")
     core_trades = [t for t in trades if str(t.get("role") or "") in core_roles]
-    if core_trades:
+    if trades and any("mainline_locked" in t for t in trades):
+        mainline_hit_rate = sum(
+            1 for t in trades if bool(t.get("mainline_locked"))
+        ) / len(trades)
+    elif core_trades:
         mainline_hit_rate = (
             sum(1 for t in core_trades if str(t.get("theme_tier") or "") == "主线")
             / len(core_trades)
@@ -422,6 +456,7 @@ def compute_metrics(
         "one_day_misjudgment_rate": round(one_day_misjudgment_rate, 4),
         "lifecycle_attribution": _group_stats(trades, "lifecycle_state"),
         "setup_split": _setup_split(trades),
+        "setup_family_split": _setup_family_split(trades),
         "identity_split": _identity_split(trades),
         "exit_reason_split": _exit_reason_split(trades),
         "ended_theme_trades": int(ended_theme_trades),

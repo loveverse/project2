@@ -7,6 +7,7 @@ from typing import Any
 
 import pandas as pd
 
+from qd.features.mainline_cycle import build_mainline_cycle, load_theme_taxonomy
 from qd.features.theme_view import attach_primary_theme, attach_recent_theme, strength_view
 from qd.store.db import Database
 from qd.strategies.base import StrategyContext
@@ -200,6 +201,12 @@ class MarketData:
     theme_end_by_date: dict[str, pd.DataFrame] = field(default_factory=dict)
     # 题材强度历史（≤当日切片后传给策略上下文，供启动判定与原龙头识别）
     theme_strength_history: pd.DataFrame = field(default_factory=pd.DataFrame)
+    # 情绪闸门历史：整段 market_daily 与监管日表，context 按 date<=T 切片
+    market_history: pd.DataFrame = field(default_factory=pd.DataFrame)
+    regulation_history: pd.DataFrame = field(default_factory=pd.DataFrame)
+    # 父题材主升周期：整段历史 + 按日索引，供 strategy 判断主线归属
+    mainline_cycle_history: pd.DataFrame = field(default_factory=pd.DataFrame)
+    mainline_cycle_by_date: dict[str, dict] = field(default_factory=dict)
     v2_active: bool = False
     theme_end_by_id: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     theme_end_by_name: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
@@ -311,8 +318,9 @@ class MarketData:
             identity = pd.DataFrame()
         try:
             # Task 8：按 as-of 读取监管日表，供候选过滤与指标统计
+            # dev10/dev30 同时供绕异动情绪闸门计算 T-1 突破票反馈
             regulation = db.query(
-                "SELECT date, code, reg_state, is_black_room, trade_forbidden, "
+                "SELECT date, code, dev10, dev30, reg_state, is_black_room, trade_forbidden, "
                 "black_room_until, anchor_health FROM stock_regulation_daily "
                 "WHERE date BETWEEN ? AND ? ORDER BY date",
                 (window_start, end),
@@ -328,6 +336,8 @@ class MarketData:
                 frame["date"] = frame["date"].astype(str).str[:10]
 
         v2_active = not legacy_industry and not v2_strength.empty
+        mainline_cycle_history = pd.DataFrame()
+        mainline_cycle_by_date: dict[str, dict] = {}
         if v2_active:
             strength = v2_strength.copy()
             if not v2_mainline.empty and "tier" not in strength.columns:
@@ -344,6 +354,14 @@ class MarketData:
             features = _apply_reason_theme(features, v2_reasons)
             features = attach_recent_theme(features, v2_reasons)
             features = _enrich_features(features, v2_roles, v2_lifecycle, v2_mainline)
+            # 父题材主升周期：分类表缺失时由 load_theme_taxonomy 用配置兜底
+            taxonomy = load_theme_taxonomy(db, cfg)
+            mainline_cycle_history = build_mainline_cycle(strength, taxonomy, cfg or {})
+            if not mainline_cycle_history.empty:
+                mainline_cycle_by_date = {
+                    str(record["date"])[:10]: record
+                    for record in mainline_cycle_history.to_dict("records")
+                }
         else:
             # 旧口径：只读行业题材行，概念题材行不进入旧策略候选。
             themes = db.query(_LEGACY_THEMES_SQL, (window_start, end))
@@ -465,6 +483,10 @@ class MarketData:
             regulation_by_date=regulation_by_date,
             theme_end_by_date=theme_end_by_date,
             theme_strength_history=v2_strength.copy() if v2_active else _EMPTY,
+            market_history=market_raw.copy(),
+            regulation_history=regulation_clean,
+            mainline_cycle_history=mainline_cycle_history,
+            mainline_cycle_by_date=mainline_cycle_by_date,
             v2_active=v2_active,
             theme_end_by_id=theme_end_by_id,
             theme_end_by_name=theme_end_by_name,
@@ -549,6 +571,37 @@ class MarketData:
             ]
         else:
             strength_history = _EMPTY
+        mainline_cycle = self.mainline_cycle_by_date.get(date, {})
+        mainline_cycle_history = self.mainline_cycle_history
+        if mainline_cycle_history is not None and not mainline_cycle_history.empty:
+            mainline_cycle_history = mainline_cycle_history[
+                mainline_cycle_history["date"].astype(str).str[:10] <= date
+            ]
+        else:
+            mainline_cycle_history = _EMPTY
+        # 情绪闸门：market 只保留最近 21 个交易日，监管历史保留 date<=T 全段
+        market_history = self.market_history
+        if (
+            market_history is not None
+            and not market_history.empty
+            and "date" in market_history.columns
+        ):
+            market_history = market_history[
+                market_history["date"].astype(str).str[:10] <= date
+            ].tail(21)
+        else:
+            market_history = _EMPTY
+        regulation_history = self.regulation_history
+        if (
+            regulation_history is not None
+            and not regulation_history.empty
+            and "date" in regulation_history.columns
+        ):
+            regulation_history = regulation_history[
+                regulation_history["date"].astype(str).str[:10] <= date
+            ]
+        else:
+            regulation_history = _EMPTY
         return StrategyContext(
             date=date,
             market=self.market.get(date, {}),
@@ -571,4 +624,8 @@ class MarketData:
             theme_end=self.theme_end_by_date.get(date, _EMPTY),
             regulation=self.regulation_by_date.get(date, _EMPTY),
             theme_strength_history=strength_history,
+            market_history=market_history,
+            regulation_history=regulation_history,
+            mainline_cycle=mainline_cycle,
+            mainline_cycle_history=mainline_cycle_history,
         )

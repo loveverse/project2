@@ -253,6 +253,7 @@ def attach_recent_theme(
     out = features.copy()
     out["theme_recent"] = ""
     out["theme_recent_id"] = ""
+    out["theme_recent_date"] = ""
     if (
         reasons is None
         or reasons.empty
@@ -276,11 +277,12 @@ def attach_recent_theme(
         if "primary_theme_id" in right.columns
         else ""
     )
+    right["_reason_date"] = right["_asof_date"].dt.strftime("%Y-%m-%d")
     right = right[right["_recent"].ne("") & right["_asof_date"].notna()]
     if right.empty:
         return out
     right = right.sort_values("_asof_date", kind="stable")[
-        ["_asof_date", "_asof_code", "_recent", "_recent_id"]
+        ["_asof_date", "_asof_code", "_recent", "_recent_id", "_reason_date"]
     ]
     merged = pd.merge_asof(
         left.sort_values("_asof_date", kind="stable"),
@@ -307,7 +309,12 @@ def attach_recent_theme(
     )
     merged.loc[mask, "theme_recent"] = merged.loc[mask, "_recent"]
     merged.loc[mask, "theme_recent_id"] = merged.loc[mask, "_recent_id"]
-    merged = merged.drop(columns=["_asof_date", "_asof_code", "_recent", "_recent_id"])
+    merged.loc[mask, "theme_recent_date"] = (
+        merged.loc[mask, "_reason_date"].fillna("").astype(str)
+    )
+    merged = merged.drop(
+        columns=["_asof_date", "_asof_code", "_recent", "_recent_id", "_reason_date"]
+    )
     return merged.sort_values(["date", "code"], kind="stable").reset_index(drop=True)
 
 
