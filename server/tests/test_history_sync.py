@@ -65,6 +65,33 @@ def test_sync_history_resets_state_when_coverage_missing(tmp_db, monkeypatch):
     assert sync_history(tmp_db, START, END) == 0
 
 
+def test_sync_history_retries_batch_once_on_failure(tmp_db, monkeypatch):
+    """上游偶发断连时整批丢失：批次失败要立即重试一次，而不是等下一轮自检。"""
+    codes = ["600000", "600001"]
+    basic = basic_frame({c: (f"股票{c[-2:]}", "半导体") for c in codes})
+    tmp_db.upsert(
+        "stock_basic", basic,
+        ["code", "name", "board", "industry", "list_date", "out_date", "is_st", "source"],
+    )
+    frame = _bars(codes)
+    calls = {"n": 0}
+
+    def flaky_gap_many(gaps, workers=6, on_progress=None, is_st=None, timeout=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ConnectionError("remote closed")
+        return frame[frame["code"].isin(gaps)].reset_index(drop=True)
+
+    monkeypatch.setattr(history_sync.akshare_history, "daily_gap_many", flaky_gap_many)
+    monkeypatch.setattr(history_sync.baostock_daily, "daily_many", lambda *a, **k: pd.DataFrame())
+
+    written = sync_history(tmp_db, START, END)
+
+    assert calls["n"] == 2
+    assert written > 0
+    assert tmp_db.query("SELECT COUNT(DISTINCT code) AS n FROM daily_bars").iloc[0]["n"] == 2
+
+
 def test_sync_calendar_prefers_akshare_and_cleans_old_range(tmp_db, monkeypatch):
     cal_start, cal_end = "2026-09-28", "2026-10-09"
     real_days = ["2026-09-28", "2026-09-29", "2026-09-30", "2026-10-08", "2026-10-09"]

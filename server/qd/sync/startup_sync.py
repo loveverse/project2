@@ -110,11 +110,17 @@ def _table_days(
 
 
 def _missing_factor_stats(db: Database, start: str, end: str) -> tuple[int, str]:
-    """复权因子缺失对计数与最早缺失日期；口径与 sync_adj_factors 的“已完成”一致。"""
+    """复权因子缺失对计数与最早缺失日期；口径与 sync_adj_factors 的“已完成”一致。
+
+    只统计交易日历内的日期：偶尔会有非交易日脏日线（如周末），上游不可能给出
+    复权因子，若算作缺口会让每轮自检永远以 partial 收尾。
+    """
     try:
         df = db.query(
             "SELECT COUNT(*) AS n, MIN(b.date) AS first_date "
-            "FROM daily_bars b LEFT JOIN adj_factors a ON a.code = b.code AND a.date = b.date "
+            "FROM daily_bars b "
+            "JOIN trade_calendar c ON c.date = b.date "
+            "LEFT JOIN adj_factors a ON a.code = b.code AND a.date = b.date "
             "WHERE b.date BETWEEN ? AND ? "
             "AND (a.code IS NULL OR a.quality = 'failed' OR a.factor IS NULL)",
             (start, end),

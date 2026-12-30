@@ -105,6 +105,34 @@ def test_sync_adj_factors_baostock_fallback(tmp_db, monkeypatch):
     assert set(tmp_db.query("SELECT source FROM adj_factors")["source"]) == {"baostock"}
 
 
+def test_sync_adj_factors_retries_batch_once(tmp_db, monkeypatch):
+    """复权因子批次整体失败要立即重试一次，避免整轮跑到最后只留 failed 标记。"""
+    _seed_basic(tmp_db, {"600000": "沪深"})
+    _seed_bars(tmp_db, {"600000": [10.0, 11.0]})
+    calls = {"n": 0}
+
+    def flaky_akshare(codes, start, end, workers=6, on_progress=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ConnectionError("remote closed")
+        return pd.DataFrame(
+            [
+                {"code": code, "date": day, "factor": factor, "source": "akshare", "quality": "official"}
+                for code in codes
+                for day, factor in ((D1, 1.0), (D2, 1.1))
+            ]
+        )
+
+    monkeypatch.setattr(history_sync.akshare_history, "adj_factors", flaky_akshare)
+    monkeypatch.setattr(history_sync.baostock_daily, "adj_factors", lambda *a, **k: pd.DataFrame())
+
+    result = sync_adj_factors(tmp_db, D1, D2)
+
+    assert calls["n"] == 2
+    assert result["written"] == 2
+    assert result["failed"] == 0
+
+
 def test_sync_adj_factors_marks_failures(tmp_db, monkeypatch):
     _seed_basic(tmp_db, {"600001": "沪深"})
     _seed_bars(tmp_db, {"600001": [10.0, 11.0]})

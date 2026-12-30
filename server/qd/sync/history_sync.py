@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import bisect
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
@@ -193,6 +194,34 @@ def _latest_closed_day(db: Database) -> str:
 def default_history_range(db: Database) -> tuple[str, str]:
     """默认回补区间：2023-01-01 至最新已收盘交易日。"""
     return DEFAULT_START, _latest_closed_day(db)
+
+
+def _fetch_with_retry(pull, label: str, retry_empty: bool = False):
+    """批次式拉取失败时立即重试一次，仍失败则返回空表并记日志。
+
+    上游偶发断连会让一整批（默认 100 只）全部丢失，若不留一次立即重试，
+    就要等下一轮自检/收盘任务才补，实测曾出现整轮 13 小时跑成 partial。
+    ``retry_empty`` 仅用于复权因子：新浪复权接口偶发整批返回空而无异常，
+    日线整批为空多为停牌，重试无意义。
+    """
+    for attempt in (1, 2):
+        try:
+            frame = pull()
+        except Exception as exc:  # noqa: BLE001 - 单批失败最多重试一次，保留缺口给下次
+            if attempt == 1:
+                log.warning("%s 第 1 次拉取失败，立即重试: %s", label, exc)
+                time.sleep(1.0)
+                continue
+            log.warning("%s 重试仍失败: %s", label, exc)
+            return pd.DataFrame()
+        if frame is not None and not frame.empty:
+            return frame
+        if attempt == 1 and retry_empty:
+            log.info("%s 返回空，重试一次", label)
+            time.sleep(0.5)
+            continue
+        return pd.DataFrame()
+    return pd.DataFrame()
 
 
 def _clean_date(value) -> str:
@@ -466,20 +495,18 @@ def sync_history(
             })
             _emit(persist=(done % 20 == 0 or done == pull_total))
 
-        try:
+        def _pull_batch(batch_gaps=batch_gaps, idx=batch_idx):
             if provider == "baostock":
-                df = baostock_daily.daily_many(
+                frame = baostock_daily.daily_many(
                     list(batch_gaps), start, end, on_progress=_on_progress
                 )
-                df = _filter_to_gaps(df, batch_gaps)
-            else:
-                df = akshare_history.daily_gap_many(
-                    batch_gaps, workers=workers, is_st=st_map,
-                    on_progress=_on_progress, timeout=timeout,
-                )
-        except Exception as exc:  # noqa: BLE001 - 单批失败保留剩余缺口供下次重跑
-            log.warning("历史缺口批次 %s/%s 拉取失败: %s", batch_idx, len(batches), exc)
-            df = pd.DataFrame()
+                return _filter_to_gaps(frame, batch_gaps)
+            return akshare_history.daily_gap_many(
+                batch_gaps, workers=workers, is_st=st_map,
+                on_progress=_on_progress, timeout=timeout,
+            )
+
+        df = _fetch_with_retry(_pull_batch, f"历史缺口批次 {batch_idx}/{len(batches)}")
 
         if df is not None and not df.empty:
             written += db.upsert("daily_bars", df, BARS_COLS)
@@ -510,13 +537,16 @@ def sync_history(
                 log.info("Baostock 兜底批次 %s/%s 前收到停止请求", idx, len(fallback_batches))
                 break
             chunk_gaps = {code: remaining[code] for code in chunk}
-            try:
-                fallback_df = baostock_daily.daily_many(chunk, start, end)
-                fallback_df = _filter_to_gaps(fallback_df, chunk_gaps)
-                if not fallback_df.empty:
-                    written += db.upsert("daily_bars", fallback_df, BARS_COLS)
-            except Exception as exc:  # noqa: BLE001 - 兜底失败不阻塞已写入数据
-                log.warning("Baostock 历史缺口兜底失败（第 %s 批）: %s", idx, exc)
+
+            def _pull_fallback(chunk=chunk, chunk_gaps=chunk_gaps):
+                frame = baostock_daily.daily_many(chunk, start, end)
+                return _filter_to_gaps(frame, chunk_gaps)
+
+            fallback_df = _fetch_with_retry(
+                _pull_fallback, f"Baostock 历史缺口兜底第 {idx}/{len(fallback_batches)} 批"
+            )
+            if not fallback_df.empty:
+                written += db.upsert("daily_bars", fallback_df, BARS_COLS)
             state.update({
                 "stage": "baostock",
                 "done": len(gaps),
@@ -731,14 +761,14 @@ def sync_adj_factors(
             })
             _emit(persist=(done % 50 == 0 or done == total_codes))
 
-        try:
-            factors_batch = akshare_history.adj_factors(
+        factors_batch = _fetch_with_retry(
+            lambda batch=batch: akshare_history.adj_factors(
                 batch, fetch_start, fetch_end, workers=workers,
                 on_progress=_on_progress,
-            )
-        except Exception as exc:  # noqa: BLE001 - 单批失败保留缺口给兜底/标记
-            log.warning("AkShare 复权因子批次 %s/%s 失败: %s", batch_idx, len(batches), exc)
-            factors_batch = pd.DataFrame(columns=ADJ_COLS)
+            ),
+            f"AkShare 复权因子批次 {batch_idx}/{len(batches)}",
+            retry_empty=True,
+        )
 
         factors_batch = _prepare(factors_batch)
         if not factors_batch.empty:
@@ -789,13 +819,12 @@ def sync_adj_factors(
             })
             _emit(persist=(done % 20 == 0 or done == total_codes))
 
-        try:
-            fallback = baostock_daily.adj_factors(
+        fallback = _fetch_with_retry(
+            lambda chunk=chunk: baostock_daily.adj_factors(
                 chunk, fetch_start, fetch_end, on_progress=_fallback_progress,
-            )
-        except Exception as exc:  # noqa: BLE001 - 兜底失败留下 failed 标记
-            log.warning("Baostock 复权因子批次 %s/%s 失败: %s", idx, len(fallback_batches), exc)
-            fallback = pd.DataFrame(columns=ADJ_COLS)
+            ),
+            f"Baostock 复权因子批次 {idx}/{len(fallback_batches)}",
+        )
         fallback = _prepare(fallback)
         if not fallback.empty:
             written += db.upsert("adj_factors", fallback, ADJ_COLS)

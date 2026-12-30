@@ -223,6 +223,23 @@ def test_detect_gaps_factor_gap_does_not_drag_span_start(tmp_db):
     assert gap["min_date"] == later
 
 
+def test_detect_gaps_ignores_factor_gap_on_non_trading_day(tmp_db):
+    """非交易日脏日线（如周末）上游不可能有复权因子，不能算作缺口。"""
+    codes = _codes(2)
+    _seed_basic(tmp_db, codes)
+    trading_day, weekend = "2024-01-02", "2023-12-31"
+    _seed_calendar(tmp_db, [trading_day])
+    _seed_bars(tmp_db, trading_day, codes)
+    _seed_adj(tmp_db, trading_day, codes)
+    _seed_bars(tmp_db, weekend, codes[:1])
+    _seed_features(tmp_db, [trading_day])
+
+    gap = startup_sync.detect_gaps(tmp_db, {})
+
+    assert gap["factor_missing_pairs"] == 0
+    assert gap["has_gap"] is False
+
+
 def test_detect_gaps_empty_db_asks_for_full_window(tmp_db):
     gap = startup_sync.detect_gaps(tmp_db, {})
 
