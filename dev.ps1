@@ -35,6 +35,48 @@ function Stop-ProcessTree {
   }
 }
 
+function Get-ProcessInfo {
+  param([int]$ProcessId)
+  try {
+    return (Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction Stop)
+  } catch {
+    return $null
+  }
+}
+
+# 判断进程是否源自本仓库（含其父进程链），避免误杀端口上的其它应用
+function Test-RepoProcess {
+  param($ProcessInfo)
+  $depth = 0
+  while ($ProcessInfo -and $depth -lt 4) {
+    $exePath = $ProcessInfo.ExecutablePath
+    $cmdLine = $ProcessInfo.CommandLine
+    if ($exePath -and $exePath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    if ($cmdLine -and $cmdLine.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    if (-not $ProcessInfo.ParentProcessId) { break }
+    $ProcessInfo = Get-ProcessInfo -ProcessId ([int]$ProcessInfo.ParentProcessId)
+    $depth++
+  }
+  return $false
+}
+
+function Stop-PortOwners {
+  $killed = @()
+  foreach ($port in @($BackendPort, $AdminPort)) {
+    $owner = Get-PortOwner -Port $port
+    if (-not $owner) { continue }
+    $info = Get-ProcessInfo -ProcessId ([int]$owner)
+    if (Test-RepoProcess -ProcessInfo $info) {
+      Stop-ProcessTree -ProcessId ([int]$owner)
+      $killed += "端口 $port (PID $owner)"
+    } else {
+      $name = if ($info) { $info.Name } else { '未知进程' }
+      Write-Host "端口 $port 被非本项目进程 PID $owner ($name) 占用，已跳过。" -ForegroundColor Yellow
+    }
+  }
+  return $killed
+}
+
 function Test-BackendReady {
   try {
     $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$BackendPort/api/health" -UseBasicParsing -TimeoutSec 2
@@ -75,6 +117,12 @@ function Stop-DevServices {
     } catch { }
     Remove-Item $pidFile -ErrorAction SilentlyContinue
   }
+  # pids.json 丢失或被覆盖时，端口上的残留进程仍需清理
+  $killed = Stop-PortOwners
+  if ($killed.Count -gt 0) {
+    Write-Host "已释放：$($killed -join '、')" -ForegroundColor DarkGray
+    $stopped = $true
+  }
   if ($stopped) {
     Write-Host '本地开发服务已停止。' -ForegroundColor Green
   } else {
@@ -108,7 +156,9 @@ New-Item -ItemType Directory -Force $devDir | Out-Null
 if (-not $FrontendOnly) {
   $owner = Get-PortOwner -Port $BackendPort
   if ($owner) {
-    throw "后端端口 $BackendPort 已被 PID $owner 占用。请先执行 pnpm run dev:stop，或通过 -BackendPort 更换端口。"
+    $info = Get-ProcessInfo -ProcessId ([int]$owner)
+    $ownerName = if ($info) { $info.Name } else { '未知进程' }
+    throw "后端端口 $BackendPort 已被 PID $owner ($ownerName) 占用。请先执行 pnpm run dev:stop，或通过 -BackendPort 更换端口。"
   }
 }
 
