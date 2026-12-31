@@ -99,9 +99,9 @@ def _concept_labels(tax, values) -> list[str]:
     return out
 
 
-def _membership_labels(membership: pd.DataFrame | None, tax) -> dict[str, list[str]]:
+def _membership_labels(membership: pd.DataFrame | None, tax) -> dict[str, dict[str, str]]:
     """``code -> 概念标签``；同一股票的重复标签与别名归并。"""
-    out: dict[str, list[str]] = {}
+    out: dict[str, dict[str, str]] = {}
     if membership is None or membership.empty or "code" not in membership.columns:
         return out
     names = (
@@ -109,14 +109,15 @@ def _membership_labels(membership: pd.DataFrame | None, tax) -> dict[str, list[s
         if "theme_name" in membership.columns
         else pd.Series("", index=membership.index)
     )
-    for code, name in zip(membership["code"], names):
+    dates = membership.get("as_of", pd.Series("", index=membership.index))
+    for code, name, as_of in zip(membership["code"], names, dates):
         code_text = _norm_code(code)
         if not code_text:
             continue
-        bucket = out.setdefault(code_text, [])
+        bucket = out.setdefault(code_text, {})
         for label in _concept_labels(tax, [name]):
-            if label not in bucket:
-                bucket.append(label)
+            day = _date_text(as_of)
+            bucket[label] = min(day, bucket.get(label, day))
     return out
 
 
@@ -244,7 +245,7 @@ def infer_reason_rows(
     mem_labels = _membership_labels(membership, tax)
     row_concepts: dict[tuple[str, str], list[str]] = {}
     for date, code, theme in zip(zt["date"], zt["code"], zt["_theme"]):
-        labels = list(mem_labels.get(code, []))
+        labels = [name for name, since in mem_labels.get(code, {}).items() if since <= date]
         for label in _concept_labels(tax, [theme]):
             if label not in labels:
                 labels.append(label)
@@ -439,7 +440,7 @@ def backfill_reasons(
             (start_s, end_s),
         )
         membership = db.query(
-            "SELECT code, theme_code, theme_name, source, is_primary FROM stock_theme_membership"
+            "SELECT code, theme_code, theme_name, source, is_primary, as_of FROM stock_theme_membership"
         )
     except Exception as exc:  # noqa: BLE001 - 记录错误而不是让命令整体失败
         log.warning("读取特征/概念成分失败: %s", exc)

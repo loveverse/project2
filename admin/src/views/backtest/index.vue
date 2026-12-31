@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { api, qs } from '../../api'
 import EChart from '../../components/EChart.vue'
 import MetricCard from '../../components/MetricCard.vue'
 import { daysAgoIso, formatDate, formatDateTime, num, pct, strategyLabel, trendClass } from '../../format'
 
+const route = useRoute()
 const start = ref('')
 const end = ref('')
 const capital = ref<number | undefined>(100000)
@@ -13,8 +15,11 @@ const auctionMode = ref('archive_first')
 const maxPositions = ref<number | undefined>(4)
 const maxPerTheme = ref<number | undefined>(2)
 const slippageBps = ref<number | undefined>(10)
+const riskBudget = ref<number | null>(null)
 // 顶层策略：主线核心三招为默认策略，版本为空表示沿用当前配置
 const strategyProfile = ref('mainline_core_three')
+const isRelay = computed(() => ['ultra_relay', 'dragon_leader', 'dragon_cycle', 'anchor_relay', 'anchor_divergence', 'mainline_focus', 'mainline_attack', 'mainline_only', 'mainline_handover'].includes(strategyProfile.value))
+const relayLabels: Record<string, string> = { dragon_capture: '主线连板', second_wave: '二波连板', catch_up: '主线补涨' }
 const strategyVersion = ref('')
 const allowWeak = ref(true)
 const includeGemStar = ref(false)
@@ -29,6 +34,7 @@ const strategyFlags = ref<Record<string, boolean>>({
   front_row_limit_up: true
 })
 
+const visibleStrategies = computed(() => Object.keys(isRelay.value ? relayLabels : strategyFlags.value))
 const runs = ref<any[]>([])
 const selected = ref('')
 const page = ref(1)
@@ -56,10 +62,21 @@ const strategyDate = computed(() => end.value || start.value || '')
 const running = computed(() => runs.value.some((r) => r.status === 'running' || r.job?.status === 'running'))
 const metrics = computed(() => report.value.metrics || run.value.metrics || {})
 
-// 三镜头族归因：只展示后端 metrics.setup_family_split 的白名单镜头族
+// 按实际成交形态归因
+const splitKey = ref('setup_family_split')
+const splitOptions = computed(() => [
+  { key: 'setup_family_split', title: '交易形态' },
+  { key: 'relay_anchor_split', title: '锚定反馈' },
+  { key: 'relay_rotation_split', title: '主线切换' },
+  { key: 'setup_split', title: '具体战法' },
+  { key: 'stage_split', title: '大盘阶段' },
+  { key: 'relay_phase_split', title: '超短情绪' },
+  { key: 'relay_mode_split', title: '量能模式' }
+].filter(item => item.key === 'setup_family_split' || Object.keys(metrics.value[item.key] || {}).length))
+watch(selected, () => { splitKey.value = 'setup_family_split' })
 const setupFamilyRows = computed(() => {
-  const split = metrics.value?.setup_family_split || {}
-  const order = ['龙头二波', '首板打板', '一进二']
+  const split = metrics.value[splitKey.value] || {}
+  const order = ['主线连板', '二波连板', '主线补涨', '龙头二波', '首板打板', '一进二']
   return Object.keys(split)
     .sort((a: string, b: string) => {
       const ia = order.indexOf(a)
@@ -227,7 +244,14 @@ const profileOptions = computed(() => {
     ? list
     : [
         { name: 'mainline_core_three', label: '主线核心三招' },
-        { name: 'short_term_limitup', label: '短线连板' }
+        { name: 'short_term_limitup', label: '短线连板' },
+        { name: 'mainline_handover', label: '主线交接 · 连续领强', enabled_strategies: Object.keys(relayLabels) },
+        { name: 'mainline_only', label: '单主线 · 仅首选', enabled_strategies: Object.keys(relayLabels) },
+        { name: 'mainline_focus', label: '主线核心 · 竞价看锚', enabled_strategies: Object.keys(relayLabels) },
+        { name: 'mainline_attack', label: '主线进攻 · 同题材递补', enabled_strategies: Object.keys(relayLabels) },
+        { name: 'dragon_cycle', label: '龙头周期 · 分歧与二波', enabled_strategies: Object.keys(relayLabels) },
+        { name: 'dragon_leader', label: '龙头战法 · 主线领涨', enabled_strategies: Object.keys(relayLabels) },
+        { name: 'ultra_relay', label: '主线超短 · 连板与二波', enabled_strategies: Object.keys(relayLabels) }
       ]
 })
 const currentProfileLabel = computed(() => {
@@ -235,6 +259,16 @@ const currentProfileLabel = computed(() => {
   return profileLabel(strategyStatus.value.profile || active?.profile || strategyProfile.value)
 })
 const sentimentReady = computed(() => Boolean(sentimentSnapshot.value?.date))
+
+function savedProfile(row: any) {
+  if (row.strategy_profile === 'mainline_handover') return '主线交接 · 连续领强'
+  if (row.strategy_profile === 'mainline_only') return '单主线 · 仅首选'
+  if (row.strategy_profile === 'mainline_focus') return '主线核心 · 竞价看锚'
+  if (row.strategy_profile === 'mainline_attack') return '主线进攻 · 同题材递补'
+  if (row.strategy_profile === 'anchor_relay') return '主线锚定 · 高标与成交额'
+  if (row.strategy_profile === 'anchor_divergence') return '分歧选强 · 一致限价'
+  return row.strategy_label || row.strategy_profile || '—'
+}
 
 function profileLabel(name?: string) {
   const hit = profileOptions.value.find((p: any) => p.name === name)
@@ -360,8 +394,11 @@ async function loadRuns() {
     runs.value = data.runs || []
     total.value = Number(data.total ?? runs.value.length)
     if (!selected.value && runs.value.length) {
-      await selectRun(runs.value[0].run_id)
-    } else if (running.value) {
+      const matching = route.query.profile && runs.value.find(r => r.strategy_profile === route.query.profile &&
+        (!route.query.run || route.query.run === r.run_id))
+      if (matching) await selectRun(matching.run_id)
+      else if (!route.query.profile) await selectRun(runs.value[0].run_id)
+    } else {
       const current = runs.value.find((r) => r.run_id === selected.value)
       if (current?.status === 'done' && report.value.run_id !== selected.value) {
         await selectRun(selected.value)
@@ -385,6 +422,7 @@ async function selectRun(runId: string) {
       api.get(`/api/backtest/runs/${runId}/report`),
       api.get(`/api/backtest/runs/${runId}/trades`)
     ])
+    if (selected.value !== runId) return
     run.value = detail
     report.value = rep
     // 成交明细按交易笔展示；fills 仅用于汇总与详情
@@ -420,7 +458,9 @@ async function createRun() {
       max_positions: toNumber(maxPositions.value),
       max_per_theme: toNumber(maxPerTheme.value),
       slippage_bps: toNumber(slippageBps.value),
-      allow_weak_trade: allowWeak.value,
+      overrides: isRelay.value && riskBudget.value != null
+        ? { risk_override: { risk_per_trade: riskBudget.value } } : {},
+      allow_weak_trade: isRelay.value ? false : allowWeak.value,
       include_gem_star: includeGemStar.value,
       strategies: strategyFlags.value,
       strategy_profile: strategyProfile.value || null,
@@ -670,7 +710,19 @@ watch([start, end], () => {
 
 onMounted(async () => {
   await initDates()
+  if (typeof route.query.end === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(route.query.end)) {
+    end.value = route.query.end
+    start.value = daysAgoIso(end.value, 182)
+  }
   await Promise.all([loadRuns(), loadStrategy()])
+  const requested = String(route.query.profile || '')
+  if (requested && strategyStatus.value.profiles?.some((p: any) => p.name === requested)) {
+    strategyProfile.value = requested
+    includeGemStar.value = route.query.gem === '1'
+    syncProfileFlags(requested)
+  } else if (requested) {
+    error.value = '后端尚未加载所选策略，请在同步完成后重启后端。'
+  }
   strategyReady = true
   startPolling()
 })
@@ -739,6 +791,12 @@ onBeforeUnmount(() => {
             <el-form-item label="滑点（bps）">
               <el-input-number v-model="slippageBps" :min="0" :max="200" controls-position="right" />
             </el-form-item>
+            <el-form-item v-if="isRelay" label="单笔风险预算（仅回测）">
+              <el-select v-model="riskBudget" clearable placeholder="沿用配置">
+                <el-option label="0.5%" :value="0.005" />
+                <el-option label="1% · 压力对照" :value="0.01" />
+              </el-select>
+            </el-form-item>
             <el-form-item label="自适应参数">
               <el-radio-group v-model="adaptive">
                 <el-radio-button :value="false">关闭</el-radio-button>
@@ -747,12 +805,36 @@ onBeforeUnmount(() => {
             </el-form-item>
           </div>
         </el-form>
-        <div class="tiny muted" style="margin-top:4px">选股与一键选强同源：主线强度 Top N；策略开关只影响加分项。</div>
+        <div v-if="isRelay" class="tiny muted" style="margin-top:4px">
+          <div v-if="strategyProfile === 'mainline_handover'">
+            沿用单主线首选。新方向连续两日领强、至少两股连板且高度不降，原主线高度和涨停家数都未增加时，允许提前切换。切换只调整新开仓方向。
+          </div>
+          <div v-if="strategyProfile === 'mainline_only'">
+            只做一条确认主线，沿用主线锚定的竞价区间，只取首选，未成交则放弃。
+          </div>
+          <div v-if="['mainline_focus','mainline_attack'].includes(strategyProfile)">
+            只做一条确认主线，日榜换位不追轮动。顺序递补，每天最多新开一只。
+            {{ strategyProfile === 'mainline_focus' ? '按板高、首封、成交额选独立锚，次日锚股无高开或缺报价即跳过。' : '允许同题材较低身位的早盘换手板递补。' }}
+          </div>
+          <div v-if="strategyProfile.startsWith('anchor_')">
+            同题材昨日涨停股剔除自身后，比对高标、成交额最大股与上涨家数。
+            {{ strategyProfile === 'anchor_divergence' ? '板块共振的主线连板只接受平开至高开 3%。' : '发酵或修复时，板块共振且梯队扩散的主线连板允许平开。' }}
+            分时叠图仅用于观察。
+          </div>
+          <div v-if="strategyProfile === 'dragon_cycle'">
+            每个题材最多选一只。区分首次分歧回封、卡位晋级、断板反包与二波接力。确认主线切换当天暂停旧主线。
+          </div>
+          <div v-if="strategyProfile === 'dragon_leader'">
+            每个题材最多选一只。比较首封顺序、回封强度和昨日高标反馈，二波需验证断板，补涨需一字高标先封。
+          </div>
+          仅用来源涨停归因，按主线连板、二波连板、补涨排序。成交不足万亿时关闭趋势加分，冰点和退潮暂停开仓。
+        </div>
+        <div v-else class="tiny muted" style="margin-top:4px">选股与一键选强同源：主线强度 Top N；策略开关只影响加分项。</div>
         <div class="strategy-flags" style="margin-top:12px">
-          <el-checkbox v-for="(enabled, name) in strategyFlags" :key="name" v-model="strategyFlags[name]" class="strategy-flag">
-            {{ strategyLabel(name) }}
+          <el-checkbox v-for="name in visibleStrategies" :key="name" v-model="strategyFlags[name]" class="strategy-flag">
+            {{ isRelay ? relayLabels[name] : strategyLabel(name) }}
           </el-checkbox>
-          <el-checkbox v-model="allowWeak" class="strategy-flag">弱市试错（Top3 · 总仓≤10%）</el-checkbox>
+          <el-checkbox v-if="!isRelay" v-model="allowWeak" class="strategy-flag">弱市试错（Top3 · 总仓≤10%）</el-checkbox>
           <el-checkbox v-model="includeGemStar" class="strategy-flag">含创业板/科创板</el-checkbox>
         </div>
         <div class="toolbar" style="margin-top:12px">
@@ -770,21 +852,22 @@ onBeforeUnmount(() => {
       <div class="panel-body tight">
         <div class="scroll-x">
           <table class="tbl" v-if="runs.length">
-            <thead><tr><th>Run ID</th><th>创建时间</th><th>区间</th><th>策略</th><th class="num">初始资金</th><th>自适应</th><th>状态</th><th class="num">总收益</th><th class="num">胜率</th><th class="num">笔数</th><th class="num">最大回撤</th><th class="num">Sharpe</th></tr></thead>
+            <thead><tr><th>Run ID</th><th>创建时间</th><th>区间</th><th>策略</th><th class="num">单笔风险预算</th><th class="num">初始资金</th><th>自适应</th><th>状态</th><th class="num">总收益</th><th class="num">胜率</th><th class="num">笔数</th><th class="num">最大回撤</th><th class="num">Sharpe</th></tr></thead>
             <tbody>
               <tr v-for="r in runs" :key="r.run_id" @click="selectRun(r.run_id)" style="cursor:pointer"
                 :class="{ highlight: r.run_id === selected }">
                 <td class="mono tiny nowrap">{{ r.run_id }}</td>
                 <td class="tiny muted nowrap">{{ formatDateTime(r.created_at) }}</td>
                 <td class="tiny nowrap">{{ r.start_date }} ~ {{ r.end_date }}</td>
-                <td class="tiny nowrap">{{ r.strategy_label || r.strategy_profile || '-' }}</td>
+                <td class="tiny nowrap">{{ savedProfile(r) }}</td>
+                <td class="num">{{ r.metrics?.risk_per_trade != null ? pct(r.metrics.risk_per_trade) : '—' }}</td>
                 <td class="num">{{ num(r.capital, 0) }}</td>
                 <td><span class="badge" :class="r.adaptive ? 'info' : 'muted'">{{ r.adaptive ? '开' : '关' }}</span></td>
                 <td><span :class="statusClass(r.status)">{{ r.status }}</span></td>
-                <td class="num" :class="trendClass(r.metrics?.total_return)">{{ pct(r.metrics?.total_return) }}</td>
-                <td class="num">{{ pct(r.metrics?.win_rate) }}</td>
+                <td class="num" :class="trendClass(r.metrics?.total_return)">{{ pct(r.metrics?.total_return, 2) }}</td>
+                <td class="num">{{ pct(r.metrics?.win_rate, 2) }}</td>
                 <td class="num">{{ num(r.metrics?.trades) }}</td>
-                <td class="num down">{{ pct(r.metrics?.max_drawdown) }}</td>
+                <td class="num down">{{ pct(r.metrics?.max_drawdown, 2) }}</td>
                 <td class="num">{{ num(r.metrics?.sharpe, 2) }}</td>
               </tr>
             </tbody>
@@ -918,34 +1001,96 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <template v-if="selected && (report.run_id || run.run_id)">
+    <template v-if="selected && (report.run_id === selected || run.run_id === selected)">
+      <div class="tiny muted" style="margin-top:16px">
+        已选报告 · {{ savedProfile(run) }} · {{ run.start_date }} 至 {{ run.end_date }} · {{ selected }}
+      </div>
       <div class="grid grid-4" style="margin-top:16px">
-        <MetricCard label="总收益" :value="pct(metrics.total_return)" :tone="Number(metrics.total_return) >= 0 ? 'up' : 'down'" :foot="`年化 ${pct(metrics.annual_return)} · 超额 ${pct(metrics.excess_return)}`" />
-        <MetricCard label="胜率 / 盈亏比" :value="`${pct(metrics.win_rate)} / ${num(metrics.profit_factor, 2)}`" :foot="`期望 ${pct(metrics.expectancy, 2)} · ${num(metrics.trades)} 笔`" />
-        <MetricCard label="最大回撤" :value="pct(metrics.max_drawdown)" :tone="metrics.target_mdd_ok ? 'up' : 'down'" :foot="metrics.target_mdd_ok ? '满足 ≤25% 目标' : '超过 25% 目标'" />
-        <MetricCard label="Sharpe / Calmar" :value="`${num(metrics.sharpe, 2)} / ${num(metrics.calmar, 2)}`" :foot="`平均暴露 ${pct(metrics.avg_exposure)} · 持有 ${num(metrics.avg_hold_days, 1)} 日`" />
+        <MetricCard label="总收益" :value="pct(metrics.total_return, 2)" :tone="Number(metrics.total_return) >= 0 ? 'up' : 'down'" :foot="`年化 ${pct(metrics.annual_return)} · 超额 ${pct(metrics.excess_return)}`" />
+        <MetricCard label="已平仓胜率 / 单笔盈亏比"
+          :value="metrics.trades ? pct(metrics.win_rate, 2) + ' / ' + (metrics.payoff_ratio == null ? '—' : num(metrics.payoff_ratio, 2)) : '— / —'"
+          :foot="num(metrics.trades) + ' 笔 · 扣费后期望 ' + (metrics.trades ? pct(metrics.expectancy, 2) : '—')" />
+        <MetricCard label="最大回撤" :value="pct(metrics.max_drawdown, 2)" :foot="'单笔最差 ' + (metrics.trades ? pct(metrics.max_single_loss, 2) : '—')" />
+        <MetricCard label="Sharpe / Calmar" :value="`${num(metrics.sharpe, 2)} / ${num(metrics.calmar, 2)}`" :foot="`平均暴露 ${pct(metrics.avg_exposure, 2)} · 持有 ${num(metrics.avg_hold_days, 1)} 日`" />
       </div>
 
       <div class="panel" style="margin-top:16px">
         <div class="panel-head">
-          <div class="panel-title">三镜头族胜率</div>
-          <span class="tiny muted">龙头二波 · 首板打板 · 一进二</span>
+          <el-radio-group v-model="splitKey" size="small">
+            <el-radio-button v-for="s in splitOptions" :key="s.key" :value="s.key">{{ s.title }}</el-radio-button>
+          </el-radio-group>
+          <span class="tiny muted">胜率研究目标 70% · 未平仓 {{ metrics.open_positions ?? '—' }} 笔</span>
         </div>
         <div class="panel-body tight">
           <div class="scroll-x">
+            <div class="tiny muted" style="padding:8px 12px">
+              <div v-if="metrics.risk_per_trade != null">
+                单笔风险预算 {{ pct(metrics.risk_per_trade) }} · 单边滑点 {{ metrics.slippage_bps }} bp · 平均仓位 {{ pct(metrics.avg_exposure, 2) }}
+              </div>
+              <div v-if="metrics.missing_sessions?.length" class="down">
+                缺 {{ metrics.missing_sessions.length }} 日行情，跨缺口计划已失效，持仓期间净值可能失真。
+              </div>
+              <div v-if="metrics.auction_quality?.proxy">
+                {{ metrics.auction_quality.proxy.trades }} 笔按开盘价代理竞价，未模拟排队。
+              </div>
+              <div v-if="run.strategy_profile === 'mainline_focus'">
+                锚股溢价按次日开盘价测算，看到竞价结果后能否按开盘价成交仍待验证。
+              </div>
+              <div v-if="metrics.relay_days">
+                {{ metrics.days }} 个交易日 · 有候选 {{ metrics.relay_days.with_candidates }} 天 ·
+                缺归因 {{ metrics.relay_days.no_attribution }} 天 · 风控暂停 {{ metrics.relay_days.blocked }} 天 ·
+                无主线 {{ metrics.relay_days.no_mainline }} 天 · 个股未通过 {{ metrics.relay_days.filtered }} 天
+              </div>
+              <div v-if="metrics.taxonomy_version">题材归因版本 {{ metrics.taxonomy_version }}</div>
+              <div v-if="metrics.focus_days">
+                收盘主线判断（含未成交日）<span v-for="(n, state) in metrics.focus_days" :key="state"> · {{ state }} {{ n }} 天</span>
+              </div>
+              <details v-if="metrics.activity">
+                <summary style="cursor:pointer">
+                  收盘持仓 {{ metrics.activity.holding_days }} 天 · 空仓 {{ metrics.activity.flat_days }} 天 ·
+                  持仓变动 {{ metrics.activity.changed_days }} 天 · 同日买卖 {{ metrics.activity.rotation_days }} 天
+                </summary>
+                <div>买入 {{ metrics.activity.buy_days }} 天 · 卖出 {{ metrics.activity.sell_days }} 天 ·
+                  剔除首尾、行情缺口及前日退潮或冰点后，{{ metrics.activity.eligible_days }} 天中有 {{ metrics.activity.active_eligible_days }} 天股数变动（含减仓）</div>
+                <div>收盘空仓原因<span v-for="(n, reason) in metrics.activity.flat_reasons" :key="reason"> · {{ reason }} {{ n }} 天</span></div>
+              </details>
+              <div v-if="metrics.relay_backfill_days">
+                {{ metrics.relay_backfill_days }} 天的有效归因包含事后回填，仅用于历史研究，无法确认信号日已可获取。
+              </div>
+              <div v-if="metrics.relay_signals">
+                收盘候选次数（含未成交）
+                <span v-for="(count, key) in metrics.relay_signals" :key="key"> · {{ key }} {{ count }}</span>
+              </div>
+              <details v-if="metrics.relay_execution && Object.keys(metrics.relay_execution).length">
+                <summary style="cursor:pointer">候选去向 · 成交与放弃原因</summary>
+                <div v-for="(outcomes, family) in metrics.relay_execution" :key="family">
+                  <b>{{ family }}</b>
+                  <span v-for="(count, reason) in outcomes" :key="reason"> · {{ reason }} {{ count }} 次</span>
+                </div>
+                <div>成交按买入次数统计，胜率只计扣费后已平仓交易。</div>
+              </details>
+              <details v-if="metrics.leader_exclusions && Object.keys(metrics.leader_exclusions).length">
+                <summary style="cursor:pointer">龙头战法排除原因 · 按候选次数统计</summary>
+                <div v-for="(count, reason) in metrics.leader_exclusions" :key="reason">{{ reason }} · {{ count }} 次</div>
+              </details>
+              <template v-if="metrics.win_rate_ci95">
+                胜率 95% 区间 {{ pct(metrics.win_rate_ci95[0]) }} – {{ pct(metrics.win_rate_ci95[1]) }}（假设交易独立） ·
+              </template>
+              单笔盈亏比采用平均盈利率除以平均亏损率绝对值，缺少任一类样本时不计算。
+            </div>
             <table class="tbl" v-if="setupFamilyRows.length">
-              <thead><tr><th>镜头族</th><th class="num">笔数</th><th class="num">胜率</th><th class="num">期望</th><th class="num">平均持有</th></tr></thead>
+              <thead><tr><th>信号日分组</th><th class="num">笔数</th><th class="num">胜率</th><th class="num">期望</th><th class="num">平均持有</th></tr></thead>
               <tbody>
                 <tr v-for="row in setupFamilyRows" :key="row.name">
                   <td class="nowrap">{{ row.name }}</td>
                   <td class="num">{{ num(row.trades) }}</td>
-                  <td class="num">{{ pct(row.win_rate) }}</td>
+                  <td class="num">{{ pct(row.win_rate, 2) }}</td>
                   <td class="num" :class="trendClass(row.expectancy)">{{ pct(row.expectancy, 2) }}</td>
                   <td class="num">{{ num(row.avg_hold, 1) }} 日</td>
                 </tr>
               </tbody>
             </table>
-            <div class="empty" v-else>暂无镜头族归因</div>
+            <div class="empty" v-else>暂无已平仓交易分组</div>
           </div>
         </div>
       </div>
@@ -1053,7 +1198,14 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped lang="less">
+.backtest-form { margin-bottom: 16px; }
 .backtest-form :deep(.el-form-item) { margin-bottom: 0; }
+.backtest-form :deep(.el-radio-button.is-active .el-radio-button__inner) {
+  background: var(--selected);
+  color: var(--accent);
+  border-color: var(--accent);
+  box-shadow: none;
+}
 .backtest-form :deep(.el-date-editor),
 .backtest-form :deep(.el-input-number),
 .backtest-form :deep(.el-select) { width: 100%; }
@@ -1063,14 +1215,15 @@ onBeforeUnmount(() => {
 
 .strategy-flags { display: flex; flex-wrap: wrap; gap: 6px; }
 .strategy-flag {
-  --el-checkbox-height: 24px;
+  --el-checkbox-height: 28px;
   margin-right: 0;
   padding: 3px 10px;
-  border: 1px solid rgba(56, 189, 248, 0.22);
+  border: 1px solid var(--border);
   border-radius: 6px;
-  background: rgba(56, 189, 248, 0.10);
+  background: var(--bg-soft);
+  &.is-checked { color: var(--accent); border-color: #34537c; background: var(--selected); }
 }
-.strategy-flag :deep(.el-checkbox__label) { font-size: 11px; color: #bae6fd; }
+.strategy-flag :deep(.el-checkbox__label) { font-size: 12px; color: inherit; }
 
 .pager { display: flex; justify-content: flex-end; margin-top: 12px; }
 

@@ -90,6 +90,7 @@ export function dailyChartOption(input: DailyChartInput) {
     animation: false,
     axisPointer: { link: [{ xAxisIndex: 'all' }] },
     tooltip: {
+      confine: true,
       trigger: 'axis',
       axisPointer: { type: 'cross' },
       backgroundColor: 'rgba(10,17,32,0.95)',
@@ -111,15 +112,20 @@ export function dailyChartOption(input: DailyChartInput) {
     },
     legend: {
       data: ['K线', 'MA5', 'MA10', 'MA20', ...compare.legend],
-      top: 2,
-      textStyle: { color: '#93a4bd', fontSize: 11 }
+      type: 'scroll',
+      top: 5,
+      left: 12,
+      itemWidth: 14,
+      itemHeight: 8,
+      itemGap: 18,
+      textStyle: { color: '#a8b6cb', fontSize: 12 }
     },
     grid: showVolume
       ? [
-          { left: 56, right: 16, top: 26, height: '60%' },
-          { left: 56, right: 16, top: '72%', height: '15%' }
+          { left: 64, right: 28, top: 40, bottom: '35%' },
+          { left: 64, right: 28, top: '71%', bottom: 56 }
         ]
-      : [{ left: 56, right: 16, top: 26, height: '85%' }],
+      : [{ left: 64, right: 28, top: 40, bottom: 56 }],
     xAxis: showVolume
       ? [
           {
@@ -135,7 +141,8 @@ export function dailyChartOption(input: DailyChartInput) {
             gridIndex: 1,
             axisLabel: {
               color: '#93a4bd',
-              fontSize: 10,
+              fontSize: 11,
+              hideOverlap: true,
               formatter: (v: string) => formatMonthDay(v)
             },
             axisLine: { lineStyle: { color: 'rgba(148,163,184,0.2)' } }
@@ -148,7 +155,8 @@ export function dailyChartOption(input: DailyChartInput) {
             gridIndex: 0,
             axisLabel: {
               color: '#93a4bd',
-              fontSize: 10,
+              fontSize: 11,
+              hideOverlap: true,
               formatter: (v: string) => formatMonthDay(v)
             },
             axisLine: { lineStyle: { color: 'rgba(148,163,184,0.2)' } }
@@ -166,14 +174,15 @@ export function dailyChartOption(input: DailyChartInput) {
               if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) return max
               return max + (max - min) * 0.08
             },
-            axisLabel: { color: '#93a4bd', fontSize: 10 },
+            axisLabel: { color: '#99a8bd', fontSize: 11, hideOverlap: true, formatter: (v: number) => num(v, 2) },
             splitLine: { lineStyle: { color: 'rgba(148,163,184,0.10)' } }
           },
           {
             type: 'value',
             scale: true,
             gridIndex: 1,
-            axisLabel: { color: '#93a4bd', fontSize: 10, formatter: (v: number) => money(v) },
+            splitNumber: 2,
+            axisLabel: { color: '#99a8bd', fontSize: 10, hideOverlap: true, formatter: (v: number) => money(v) },
             splitLine: { show: false }
           }
         ]
@@ -188,7 +197,7 @@ export function dailyChartOption(input: DailyChartInput) {
               if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) return max
               return max + (max - min) * 0.08
             },
-            axisLabel: { color: '#93a4bd', fontSize: 10 },
+            axisLabel: { color: '#99a8bd', fontSize: 11, hideOverlap: true, formatter: (v: number) => num(v, 2) },
             splitLine: { lineStyle: { color: 'rgba(148,163,184,0.10)' } }
           }
         ],
@@ -204,11 +213,16 @@ export function dailyChartOption(input: DailyChartInput) {
         xAxisIndex: showVolume ? [0, 1] : [0],
         startValue: zoomStart,
         endValue: zoomEnd,
-        bottom: 4,
-        height: 16,
+        bottom: 8,
+        height: 18,
+        showDetail: false,
+        moveHandleSize: 0,
+        backgroundColor: '#141b26',
+        dataBackground: { lineStyle: { color: '#667a98' }, areaStyle: { color: '#283852' } },
+        selectedDataBackground: { lineStyle: { color: '#70aaff' }, areaStyle: { color: '#345b8c' } },
         borderColor: 'rgba(148,163,184,0.25)',
         fillerColor: 'rgba(56,189,248,0.14)',
-        handleStyle: { color: '#38bdf8' },
+        handleStyle: { color: '#70aaff', borderColor: '#70aaff' },
         textStyle: { color: '#93a4bd', fontSize: 10 }
       }
     ],
@@ -218,10 +232,10 @@ export function dailyChartOption(input: DailyChartInput) {
         type: 'candlestick',
         data: candles,
         itemStyle: {
-          color: '#f87171',
-          color0: '#34d399',
-          borderColor: '#f87171',
-          borderColor0: '#34d399'
+          color: '#ff6878',
+          color0: '#33cf9e',
+          borderColor: '#ff6878',
+          borderColor0: '#33cf9e'
         },
         markPoint: verdict.markPoint.length
           ? { tooltip: verdict.tooltip, clip: false, data: verdict.markPoint }
@@ -242,6 +256,7 @@ export function dailyChartOption(input: DailyChartInput) {
         : []),
       {
         name: 'MA5',
+        itemStyle: { color: '#facc15' },
         type: 'line',
         symbol: 'none',
         data: ma5,
@@ -249,6 +264,7 @@ export function dailyChartOption(input: DailyChartInput) {
       },
       {
         name: 'MA10',
+        itemStyle: { color: '#38bdf8' },
         type: 'line',
         symbol: 'none',
         data: ma10,
@@ -256,10 +272,11 @@ export function dailyChartOption(input: DailyChartInput) {
       },
       {
         name: 'MA20',
+        itemStyle: { color: '#bc90ff' },
         type: 'line',
         symbol: 'none',
         data: ma20,
-        lineStyle: { color: '#a855f7', width: 1 }
+        lineStyle: { color: '#bc90ff', width: 1 }
       },
       ...chan.series,
       ...compare.series

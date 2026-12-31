@@ -194,6 +194,7 @@ class StrategyContext:
     regulation: pd.DataFrame = field(default_factory=pd.DataFrame)
     theme_strength_history: pd.DataFrame = field(default_factory=pd.DataFrame, repr=False)
     # 情绪闸门历史：date<=T 最近 21 个交易日 market_daily 与全部监管日表
+    relay_ladders: dict | None = field(default=None, repr=False)
     market_history: pd.DataFrame = field(default_factory=pd.DataFrame, repr=False)
     regulation_history: pd.DataFrame = field(default_factory=pd.DataFrame, repr=False)
     # 父题材主升周期：当日行为 dict，历史为 date<=T 的整段结果

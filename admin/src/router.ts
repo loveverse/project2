@@ -8,7 +8,7 @@ const routes: RouteRecordRaw[] = [
     component: () => import('./views/stocks/index.vue'),
     meta: {
       title: '一体化工作台',
-      sub: '主线分组 · 行情终端 · 驾驶舱 · 回测 · 知识库',
+      sub: '主线分组 · 行情终端 · 驾驶舱 · 回测',
       fullscreen: true
     }
   },
@@ -16,7 +16,7 @@ const routes: RouteRecordRaw[] = [
   { path: '/cockpit', redirect: { path: '/stocks', query: { view: 'cockpit' } } },
   { path: '/backtest', redirect: { path: '/stocks', query: { view: 'backtest' } } },
   { path: '/learn', redirect: { path: '/stocks', query: { view: 'backtest' } } },
-  { path: '/knowledge', redirect: { path: '/stocks', query: { view: 'knowledge' } } },
+  { path: '/knowledge', redirect: '/stocks' },
   { path: '/review', redirect: { path: '/stocks', query: { view: 'cockpit' } } },
   { path: '/portfolio', redirect: { path: '/stocks', query: { panel: 'position' } } }
 ]

@@ -13,6 +13,8 @@ log = get_logger("providers.baostock")
 _FIELDS = "date,code,open,high,low,close,preclose,volume,amount,turn,pctChg,isST,tradestatus"
 _FACTOR_FIELDS = "date,code,close"
 ADJ_COLS = ["code", "date", "factor", "source", "quality"]
+# baostock 客户端 socket 默认无超时，服务端卡住会永久阻塞（例如启动自检卡在股票列表）
+SOCKET_TIMEOUT = 120
 
 
 def _bs():
@@ -27,6 +29,14 @@ def login() -> bool:
     if result.error_code != "0":
         log.warning("baostock 登录失败: %s %s", result.error_code, result.error_msg)
         return False
+    try:
+        from baostock.common import context as bs_context
+
+        sock = getattr(bs_context, "default_socket", None)
+        if sock is not None:
+            sock.settimeout(SOCKET_TIMEOUT)
+    except Exception:  # noqa: BLE001 - 超时设置失败不影响正常调用
+        log.warning("baostock socket 超时设置失败，沿用默认无超时")
     return True
 
 

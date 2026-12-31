@@ -27,14 +27,12 @@ function onDateChange(value: string | null) {
 </script>
 
 <template>
-  <div class="cockpit-tabbar" v-if="subtitle">
-    <div class="cockpit-tab-sub tiny muted">{{ subtitle }}</div>
-  </div>
   <div class="error-box" v-if="error">{{ error }}</div>
   <div class="page-head">
     <div>
       <h1>情绪周期与次日计划</h1>
-      <div class="desc">数据源：盘后 market_daily / theme_daily / signals；候选股数在持仓页给出，本页只给优先级。</div>
+      <div class="desc" v-if="subtitle">{{ subtitle }}</div>
+      <div class="desc">基于盘后数据排列候选股优先级，股数请查看持仓页。</div>
     </div>
     <div class="toolbar">
       <div class="field">
@@ -44,7 +42,7 @@ function onDateChange(value: string | null) {
           type="date"
           value-format="YYYY-MM-DD"
           format="YYYY-MM-DD"
-          size="small"
+          placeholder="选择交易日"
           class="cockpit-date"
           @update:model-value="onDateChange"
         />
@@ -57,13 +55,5 @@ function onDateChange(value: string | null) {
 </template>
 
 <style scoped lang="less">
-.cockpit-tabbar {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
-}
-.cockpit-tab-sub { line-height: 1.4; }
 .cockpit-date { width: 150px; }
 </style>

@@ -86,6 +86,7 @@ def capture_auction(
     date = str(date or now_cn().date().isoformat())[:10]
     plan_date = str(plan_date or latest_signals_date(db, date))[:10]
     fetch = provider or auction_path
+    prev_date = _prev_date(db, date)
     signals = candidate_signals(db, plan_date, cfg)
     max_candidates = int((cfg.get("auction", {}) or {}).get("max_candidates", 30))
     if codes is not None:
@@ -97,13 +98,25 @@ def capture_auction(
             code = normalize_code(code)
             if code and code not in code_list:
                 code_list.append(code)
+        # 竞价锚只补充行情，不进入信号表，也不挤掉既有候选。
+        if prev_date and len(code_list) < max_candidates and "mainline_focus" in cfg.get("strategy_profiles", {}):
+            from qd.predict.daily_selection import select_daily_top
+            from qd.strategies.profiles import apply_strategy_profile
+
+            try:
+                focus = apply_strategy_profile(cfg, "mainline_focus")
+                plan = select_daily_top(db, focus, prev_date)
+                for item in plan["candidates"]:
+                    peer = item["meta"]["opening_anchor"]
+                    if peer not in code_list:
+                        code_list.append(peer)
+            except Exception:
+                log.exception("跳过独立竞价锚，仍抓取原候选 %s", prev_date)
         code_list = code_list[:max_candidates]
 
     theme_of = {}
     if not signals.empty:
         theme_of = {normalize_code(str(r["code"])): str(r.get("theme") or "") for _, r in signals.iterrows()}
-    prev_date = _prev_date(db, date)
-
     snapshot_rows: list[dict] = []
     daily_rows: list[dict] = []
     captured: list[str] = []
@@ -167,9 +180,10 @@ def capture_auction(
         db.insert("auction_snapshots", pd.DataFrame(snapshot_rows), SNAPSHOT_COLS)
     if write and daily_rows:
         db.upsert("auction_daily", pd.DataFrame(daily_rows), DAILY_COLS)
-        db.execute(
-            "UPDATE signals SET auction_state = 'pending' WHERE date = ?", (plan_date,)
-        )
+        if any(code in theme_of for code in captured):
+            db.execute(
+                "UPDATE signals SET auction_state = 'pending' WHERE date = ?", (plan_date,)
+            )
 
     return {
         "date": date,

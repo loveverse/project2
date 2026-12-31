@@ -3,33 +3,43 @@
 // ============================================
 
 :root {
-  --bg: #0a1120;
-  --bg-soft: #0f172a;
-  --panel: #121d33;
-  --panel-2: #172440;
-  --border: rgba(148, 163, 184, 0.18);
-  --text: #e6edf7;
-  --muted: #93a4bd;
-  --accent: #38bdf8;
-  --accent-2: #22d3ee;
-  --danger: #ef4444;
-  --warn: #f59e0b;
-  --success: #22c55e;
-  --up: #f87171;
-  --down: #34d399;
-  --radius: 12px;
-  --shadow: 0 12px 32px rgba(2, 8, 23, 0.45);
+  --bg: #0b0f16;
+  --bg-soft: #10151f;
+  --panel: #141b26;
+  --panel-2: #1c2635;
+  --border: #283241;
+  --text: #ecf1f8;
+  --muted: #99a8bd;
+  --accent: #70aaff;
+  --accent-2: #62ceea;
+  --primary: #306ee5;
+  --primary-hover: #417ff2;
+  --selected: #1b3050;
+  --danger: #f35f70;
+  --warn: #f6b450;
+  --success: #32c596;
+  --up: #ff6878;
+  --down: #33cf9e;
+  --radius: 10px;
+  --shadow: 0 12px 36px rgb(0 0 0 / 28%);
+  color-scheme: dark;
 }
 
-* { box-sizing: border-box; }
+* {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: #39475e transparent;
+}
+
+button { color: inherit; font: inherit; }
+button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 html, body, #app { height: 100%; }
 
 body {
   margin: 0;
-  background: radial-gradient(1200px 600px at 15% -10%, rgba(56, 189, 248, 0.12), transparent 60%),
-    radial-gradient(900px 500px at 100% 0%, rgba(168, 85, 247, 0.10), transparent 55%),
-    var(--bg);
+  background: var(--bg);
+  font-variant-numeric: tabular-nums;
   color: var(--text);
   font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
   font-size: 14px;
@@ -93,7 +103,7 @@ a { color: var(--accent); text-decoration: none; }
 .page-head {
   display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin: 4px 0 18px; flex-wrap: wrap;
 
-  h1 { margin: 0; font-size: 24px; letter-spacing: 0.5px; }
+  h1 { margin: 0; font-size: 21px; letter-spacing: 0.5px; }
 
-  .desc { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .desc { color: var(--muted); font-size: 12px; margin-top: 6px; line-height: 1.6; }
 }

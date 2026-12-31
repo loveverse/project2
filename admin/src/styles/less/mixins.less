@@ -3,12 +3,11 @@
 // 由 Vite additionalData 自动注入到每个 less 文件
 // ============================================
 
-// 面板：渐变背景 + 边框 + 圆角 + 阴影
+// 面板：背景 + 边框 + 圆角
 .panel-surface() {
-  background: linear-gradient(180deg, rgba(23, 36, 64, 0.55), rgba(18, 29, 51, 0.75));
+  background: @panel;
   border: 1px solid @border;
   border-radius: @radius;
-  box-shadow: @shadow;
 }
 
 // 卡片：深色底 + 边框 + 圆角
@@ -48,8 +47,8 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 9px;
-  border-radius: @radius-pill;
+  padding: 2px 6px;
+  border-radius: 4px;
   font-size: 11px;
   border: 1px solid @border;
   white-space: nowrap;
@@ -62,12 +61,13 @@
   justify-content: center;
   gap: 6px;
   padding: 8px 14px;
-  border-radius: 9px;
+  border-radius: 6px;
   border: 1px solid @border;
-  background: rgba(23, 36, 64, 0.85);
+  background: @panel-2;
   color: @text;
   cursor: pointer;
   font-size: 13px;
-  transition: all 0.15s ease;
+  white-space: nowrap;
+  transition: background-color 0.15s ease;
   font-family: inherit;
 }

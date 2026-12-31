@@ -69,8 +69,6 @@ const props = withDefaults(
 const regulation = computed(() => props.profile?.regulation || null)
 const cycle = computed(() => props.profile?.cycle || null)
 const deviationLatest = computed(() => props.deviation?.latest || null)
-const deviationSimulation = computed(() => props.deviation?.simulation || null)
-const deviationBenchmark = computed(() => props.deviation?.benchmark || null)
 const regulationTitle = computed(() => {
   const info = regulation.value || {}
   const parts: string[] = []
@@ -89,13 +87,13 @@ const regulationTitle = computed(() => {
     <template v-else-if="profile">
       <template v-if="chartMode === 'daily'">
         <span>区间 {{ bars.start || '-' }} ~ {{ bars.end || '-' }}</span>
-        <span class="muted">默认展示近 60 根，拖动底部滑块查看更早</span>
+        <span class="muted">默认近 60 根</span>
         <span>复权口径 {{ barsAdjustLabel }}</span>
-        <span>K线 {{ rows.length }} 根（2023 起 {{ num(chan.bar_count) || rows.length }} 根）</span>
+        <span>K 线 {{ rows.length }} 根</span>
         <span v-if="chanLoading">缠论计算中…</span>
         <template v-else-if="showChan">
           <span>
-            2023 起：笔 {{ strokes.length }} / 段 {{ segments.length }} / 中枢
+            2023 起 {{ num(chan.bar_count) || rows.length }} 根 · 笔 {{ strokes.length }} / 段 {{ segments.length }} / 中枢
             {{ zhongshu.length }} / 信号 {{ signals.length }}
           </span>
           <span v-if="!segments.length && !chanError && rows.length" class="muted">
@@ -143,19 +141,6 @@ const regulationTitle = computed(() => {
         <span v-if="regulation.dev10 != null && !deviationLatest">10日偏离 {{ num(regulation.dev10, 1) }}%</span>
         <span v-if="regulation.dev30 != null && !deviationLatest">30日偏离 {{ num(regulation.dev30, 1) }}%</span>
       </template>
-      <template v-if="deviationLatest">
-        <span v-if="deviationBenchmark?.name">基准 {{ deviationBenchmark.name }}</span>
-        <span v-if="deviationLatest.dev3 != null">3日偏离 {{ num(deviationLatest.dev3, 1) }}%</span>
-        <span v-if="deviationLatest.dev10 != null">10日偏离 {{ num(deviationLatest.dev10, 1) }}%</span>
-        <span v-if="deviationLatest.dev30 != null">30日偏离 {{ num(deviationLatest.dev30, 1) }}%</span>
-        <template v-if="deviationSimulation">
-          <span v-if="deviationSimulation.severe" class="zt-severe-flag">T+1触发严重异动</span>
-          <span v-else-if="deviationSimulation.severe_down" class="zt-severe-flag down-severe-flag">
-            T+1下跌严重异动
-          </span>
-          <span v-else class="safe-flag">T+1安全</span>
-        </template>
-      </template>
       <template v-if="cycle && cycle.cycle_peak_boards != null">
         <span>周期峰值 {{ cycle.cycle_peak_boards }}板</span>
         <span v-if="cycle.cycle_zt_count != null">累计涨停 {{ cycle.cycle_zt_count }}</span>
@@ -171,12 +156,12 @@ const regulationTitle = computed(() => {
 
 <style scoped lang="less">
 .terminal-status {
-  flex: 0 0 auto; display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  flex: 0 0 auto; display: flex; align-items: center; gap: 5px 14px; flex-wrap: wrap;
   padding: 6px 16px; border-top: 1px solid var(--border);
-  background: rgba(10, 17, 32, 0.88); color: var(--muted); font-size: 11px;
+  background: var(--panel); color: var(--muted); font-size: 11px;
 }
 .reg-flag {
-  padding: 1px 7px; border-radius: 999px; font-weight: 700;
+  padding: 1px 7px; border-radius: 5px; font-weight: 700;
   color: #fde68a; background: rgba(245, 158, 11, 0.16);
   border: 1px solid rgba(245, 158, 11, 0.45);
 }
@@ -185,25 +170,15 @@ const regulationTitle = computed(() => {
   border-color: rgba(239, 68, 68, 0.6);
 }
 .arb-flag {
-  padding: 1px 7px; border-radius: 999px; font-weight: 700;
+  padding: 1px 7px; border-radius: 5px; font-weight: 700;
   color: #fed7aa; background: rgba(249, 115, 22, 0.16);
   border: 1px solid rgba(249, 115, 22, 0.48);
 }
 .zt-severe-flag {
-  padding: 1px 7px; border-radius: 999px; font-weight: 700;
+  padding: 1px 7px; border-radius: 5px; font-weight: 700;
   color: #fff1f2;
   background: linear-gradient(90deg, rgba(239, 68, 68, 0.36), rgba(249, 115, 22, 0.36));
   border: 1px solid rgba(248, 113, 113, 0.85);
 }
 .zt-severe-reason { color: #fecaca; }
-.zt-severe-flag.down-severe-flag {
-  color: #ffedd5;
-  background: rgba(249, 115, 22, 0.20);
-  border-color: rgba(251, 146, 60, 0.7);
-}
-.safe-flag {
-  padding: 1px 7px; border-radius: 999px; font-weight: 700;
-  color: #dcfce7; background: rgba(34, 197, 94, 0.16);
-  border: 1px solid rgba(34, 197, 94, 0.55);
-}
 </style>

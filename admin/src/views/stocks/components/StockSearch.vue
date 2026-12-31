@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { num, pctNum, trendClass } from '../../../format'
+import WorkbenchIcon from './WorkbenchIcon.vue'
 import { boardLabel } from '../chart/utils'
 
 withDefaults(
@@ -70,13 +71,16 @@ defineExpose({ rootEl, close })
   <div class="terminal-search" ref="rootEl">
     <el-input
       :model-value="query"
-      size="small"
+      aria-label="搜索股票"
       class="terminal-search-input"
       placeholder="代码 / 名称 / 拼音首字母"
       @input="onInput"
       @focus="onFocus"
       @keydown.enter.prevent="emit('enter')"
-    />
+      @keydown.esc="close"
+    >
+      <template #prefix><WorkbenchIcon name="search" /></template>
+    </el-input>
     <div class="terminal-search-results" v-if="open && query.trim()">
       <div class="loading" v-if="loading">搜索中…</div>
       <div class="error-box" v-else-if="error" style="margin: 8px">{{ error }}</div>
@@ -111,7 +115,7 @@ defineExpose({ rootEl, close })
         >
           包含退市
         </el-checkbox>
-        <span>280ms 防抖 · Enter 选第一条</span>
+        <span>按 Enter 选择第一条</span>
       </div>
     </div>
   </div>
@@ -119,7 +123,9 @@ defineExpose({ rootEl, close })
 
 <style scoped lang="less">
 .terminal-search {
-  position: relative; flex: 0 1 240px; min-width: 170px;
+  position: relative; flex: 0 1 310px; min-width: 0; margin-right: 6px;
+  :deep(.el-input__wrapper) { border-radius: 7px; }
+  :deep(.el-input__inner::placeholder) { color: var(--muted); }
 
   .terminal-search-input { width: 100%; }
 }
@@ -127,7 +133,7 @@ defineExpose({ rootEl, close })
   position: absolute; left: 0; top: calc(100% + 6px);
   width: max(100%, 340px); max-width: calc(100vw - 24px);
   .scroll-area(360px);
-  background: #0e1930; border: 1px solid rgba(148, 163, 184, 0.28);
+  background: var(--panel); border: 1px solid rgba(148, 163, 184, 0.28);
   border-radius: 10px; box-shadow: 0 18px 44px rgba(2, 8, 23, 0.62);
   z-index: 60;
 }
@@ -155,7 +161,7 @@ defineExpose({ rootEl, close })
   .flex-between();
   gap: 8px;
   padding: 6px 10px; border-top: 1px solid rgba(148, 163, 184, 0.14);
-  background: #0e1930; color: var(--muted); font-size: 10px;
+  background: var(--panel); color: var(--muted); font-size: 10px;
 }
 .terminal-search-check {
   margin-right: 0;
@@ -163,8 +169,9 @@ defineExpose({ rootEl, close })
   :deep(.el-checkbox__label) { font-size: 10px; color: var(--muted); }
 }
 
-@media (max-width: 900px) {
+@media (max-width: 940px) {
   .terminal-search { flex: 1 1 100%; min-width: 0; }
+  .terminal-search-results { max-height: min(360px, 60dvh); }
   .terminal-search-item .board { display: none; }
 }
 </style>

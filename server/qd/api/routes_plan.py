@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 
-from qd.api.deps import get_config, get_database, resolve_date
+from qd.predict.ultra_relay import intraday_watch
+from qd.predict.daily_selection import select_daily_top
+from qd.strategies.profiles import FOCUS_PROFILES, RELAY_PROFILES, apply_strategy_profile
+from qd.utils.calendar import now_cn
+
+from qd.api.deps import get_config, get_database, resolve_date, resolve_live_date
 from qd.api.serializers import loads, records, row_dict
 from qd.predict import plan_rules
 from qd.predict.planner import max_positions_of, normal_risk_state, plan_account, plan_risk_state
@@ -101,6 +106,48 @@ def _group_signals(df) -> list[dict]:
     out = list(grouped.values())
     out.sort(key=lambda x: (int(x.get("priority") or 99), -float(x.get("score") or 0)))
     return out
+
+
+@router.get("/plan/anchors")
+def anchor_panel(date: str | None = None, profile: str = "anchor_relay") -> dict:
+    """固定前一交易日的主线与个股，避免用当日收盘反推盘中锚点。"""
+    from qd.features.anchor_relay import intraday_groups
+
+    if profile not in ("anchor_relay", *FOCUS_PROFILES):
+        raise HTTPException(status_code=422, detail="未知锚定档案")
+
+    db = get_database()
+    day = resolve_live_date(db, date)
+    sessions = db.query("SELECT date FROM trade_calendar WHERE date <= ? ORDER BY date DESC LIMIT 2", (day,))
+    if len(sessions) < 2 or str(sessions.date.iloc[0])[:10] != day:
+        raise HTTPException(status_code=404, detail="请选有前一交易日的交易日")
+    ref = str(sessions.date.iloc[1])[:10]
+    if db.query("SELECT date FROM market_daily WHERE date=?", (ref,)).empty:
+        raise HTTPException(status_code=404, detail=f"缺少 {ref} 的收盘行情")
+    cfg = apply_strategy_profile(get_config(), profile)
+    plan = select_daily_top(db, cfg, ref, include_gem_star=False)
+    return dict(date=day, profile=profile, reference=ref, cycle=plan["cycle"], block_reason=plan["block_reason"],
+                groups=intraday_groups(db, day, plan))
+
+
+@router.get("/plan/relay")
+def relay_plan(date: str | None = None, include_gem_star: bool = False, profile: str = "ultra_relay") -> dict:
+    """只读研究视图，和回测共用收盘选股，盘中观察不改写历史计划。"""
+    if profile not in RELAY_PROFILES:
+        raise HTTPException(status_code=422, detail="未知的超短研究档案")
+    db = get_database()
+    cfg = apply_strategy_profile(get_config(), profile)
+    day = resolve_date(db, date)
+    if not day or db.query("SELECT date FROM market_daily WHERE date=?", (day,)).empty:
+        raise HTTPException(status_code=404, detail="该日没有收盘行情，请选择已同步的交易日")
+    plan = select_daily_top(db, cfg, day, include_gem_star=include_gem_star)
+    settings = cfg["strategies"]["daily_selection"]
+    plan["profile"] = profile
+    plan["live"] = None if date else intraday_watch(db, now_cn(), plan, settings)
+    latest = db.query("SELECT date FROM stock_limit_reason WHERE confidence='exact' "
+                      "AND date<=? ORDER BY date DESC LIMIT 1", (day,))
+    plan["last_source_date"] = None if latest.empty else str(latest.iloc[0]["date"])[:10]
+    return plan
 
 
 @router.get("/plan")

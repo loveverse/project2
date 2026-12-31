@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from typing import Any
 
 import pandas as pd
+
+from qd.strategies.profiles import RELAY_PROFILES
 
 from qd.features.mainline_cycle import build_mainline_cycle, load_theme_taxonomy
 from qd.features.theme_view import attach_primary_theme, attach_recent_theme, strength_view
@@ -202,6 +205,7 @@ class MarketData:
     # 题材强度历史（≤当日切片后传给策略上下文，供启动判定与原龙头识别）
     theme_strength_history: pd.DataFrame = field(default_factory=pd.DataFrame)
     # 情绪闸门历史：整段 market_daily 与监管日表，context 按 date<=T 切片
+    relay_ladders: dict | None = field(default=None, repr=False)
     market_history: pd.DataFrame = field(default_factory=pd.DataFrame)
     regulation_history: pd.DataFrame = field(default_factory=pd.DataFrame)
     # 父题材主升周期：整段历史 + 按日索引，供 strategy 判断主线归属
@@ -227,8 +231,7 @@ class MarketData:
         # 回看日历需要更早的日期
         cal_all = db.query("SELECT date FROM trade_calendar WHERE date <= ? ORDER BY date", (end,))
         all_dates = cal_all["date"].astype(str).tolist() if not cal_all.empty else []
-        pos = {d: i for i, d in enumerate(all_dates)}
-        start_idx = max(0, pos.get(str(start)[:10], 0) - lookback - 10)
+        start_idx = max(0, bisect_left(all_dates, str(start)[:10]) - lookback - 10)
         window_start = all_dates[start_idx] if all_dates else str(start)[:10]
 
         market_raw = db.query("SELECT * FROM market_daily WHERE date BETWEEN ? AND ? ORDER BY date", (window_start, end))
@@ -242,13 +245,18 @@ class MarketData:
         market = {str(r["date"]): r for r in market_raw.to_dict("records")}
         decision_dates = set(dates)
 
+        # 超短只会从有来源涨停归因的股票产生计划。仅裁剪加载量，保留这些股票整段日线。
+        # 逐日决策仍只读 T 当日及历史归因。
+        relay = (cfg or {}).get("strategy_profile") in RELAY_PROFILES
+        universe = (" AND code IN (SELECT code FROM stock_limit_reason "
+                    "WHERE confidence='exact' AND date BETWEEN ? AND ?)") if relay else ""
         features = db.query(
             "SELECT date, code, name, close, open, high, low, preclose, pct_chg, amount, turnover, "
             "boards, is_zt, is_dt, is_broken, is_one_word, seal_quality, theme, industry, "
             "theme_source, anchor_relation, anchor_risk, is_st, official_seal_amount, "
             "official_first_seal, official_boards, official_broken_times, pool_quality "
-            "FROM stock_daily_features WHERE date BETWEEN ? AND ? ORDER BY date",
-            (window_start, end),
+            "FROM stock_daily_features WHERE date BETWEEN ? AND ?" + universe + " ORDER BY date",
+            (window_start, end, window_start, end) if relay else (window_start, end),
         )
         # v2 题材表：默认走题材强度/主线/角色/生命周期/核心归属；legacy 或 v2 为空时退回旧表
         v2_strength = pd.DataFrame()
@@ -462,7 +470,12 @@ class MarketData:
             if active:
                 theme_end_by_date[day] = pd.DataFrame(active)
 
+        ladders = None
+        if relay:
+            from qd.features.ultra_cycle import load_ladders
+            ladders = load_ladders(db, window_start, end)
         return cls(
+            relay_ladders=ladders,
             dates=dates,
             calendar=all_dates,
             market=market,
@@ -625,6 +638,8 @@ class MarketData:
             regulation=self.regulation_by_date.get(date, _EMPTY),
             theme_strength_history=strength_history,
             market_history=market_history,
+            relay_ladders=({d: v for d, v in self.relay_ladders.items() if d <= date}
+                           if self.relay_ladders is not None else None),
             regulation_history=regulation_history,
             mainline_cycle=mainline_cycle,
             mainline_cycle_history=mainline_cycle_history,

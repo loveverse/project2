@@ -17,6 +17,8 @@ from typing import Any
 
 import pandas as pd
 
+from qd.strategies.profiles import RELAY_PROFILES
+
 from qd.features.ladder import first_seal_minutes
 from qd.features.theme_view import parse_json
 from qd.predict.plan_rules import board_trigger_cap, pick_entry_mode, trigger_range
@@ -786,6 +788,9 @@ def select_daily_top(
     recent_theme_max_days = int(settings.get("recent_theme_max_days", 10) or 10)
     include_gem = bool(settings.get("include_gem_star", False)) if include_gem_star is None else bool(include_gem_star)
     ctx = ctx or StrategyContext.load(db, cfg, date, lookback=45)
+    if cfg.get("strategy_profile") in RELAY_PROFILES:
+        from qd.predict.ultra_relay import select_relay
+        return select_relay(db, ctx, cfg, settings, include_gem, top_n, weak)
     stage = str(ctx.stage or "混沌")
     index_ret = float(resonance_index_ret(ctx))
     resonance = (cfg.get("strategies", {}) or {}).get("resonance", {}) or {}

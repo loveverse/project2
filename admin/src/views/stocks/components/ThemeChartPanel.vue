@@ -91,7 +91,7 @@ const leaderItems = computed(() => {
 <style scoped lang="less">
 .theme-panel {
   flex: 1 1 0;
-  min-height: 0;
+  min-height: 410px;
   display: flex;
   flex-direction: column;
 }
@@ -101,9 +101,9 @@ const leaderItems = computed(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px 12px;
-  padding: 7px 14px;
+  padding: 12px 16px;
   border-bottom: 1px solid var(--border);
-  background: linear-gradient(180deg, rgba(12, 21, 38, 0.92), rgba(10, 17, 32, 0.72));
+  background: var(--panel);
 }
 .theme-head-main { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .theme-name { font-size: 15px; font-weight: 800; color: #e0f2fe; }

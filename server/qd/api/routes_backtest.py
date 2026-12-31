@@ -116,7 +116,7 @@ def create_run(payload: BacktestRequest) -> dict:
 
         result = run_backtest(
             db, cfg_run, start, end, write=True, run_id=run_id, adaptive=adaptive,
-            strategy_profile=profile_name, strategy_version=strategy_version or None,
+            strategy_version=strategy_version or None,
         )
         if jobs.get(run_id) and jobs.get(run_id).cancel_requested:
             db.execute("UPDATE backtest_runs SET status = 'cancelled' WHERE run_id = ?", (run_id,))

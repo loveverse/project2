@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from qd.utils.numbers import round_price
 from qd.utils.symbols import limit_percent
 
@@ -31,7 +33,7 @@ def slippage(cfg: dict) -> float:
 
 def limit_prices_of(bar: dict) -> tuple[float, float]:
     preclose = float(bar.get("preclose") or 0)
-    if preclose <= 0:
+    if not math.isfinite(preclose) or preclose <= 0:
         return 0.0, 0.0
     pct = limit_percent(str(bar.get("code") or ""), bool(bar.get("is_st")))
     return round_price(preclose * (1 + pct)), round_price(preclose * (1 - pct))
@@ -39,7 +41,7 @@ def limit_prices_of(bar: dict) -> tuple[float, float]:
 
 def can_buy(bar: dict) -> bool:
     open_ = float(bar.get("open") or 0)
-    if open_ <= 0:
+    if not math.isfinite(open_) or open_ <= 0:
         return False
     up, _ = limit_prices_of(bar)
     return not (up > 0 and open_ >= up * 0.995)
@@ -47,7 +49,7 @@ def can_buy(bar: dict) -> bool:
 
 def can_sell(bar: dict) -> bool:
     open_ = float(bar.get("open") or 0)
-    if open_ <= 0:
+    if not math.isfinite(open_) or open_ <= 0:
         return False
     _, down = limit_prices_of(bar)
     return not (down > 0 and open_ <= down * 1.005)

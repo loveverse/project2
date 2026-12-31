@@ -10,7 +10,7 @@ const healthError = ref('')
 let timer: number | undefined
 
 const nav = [
-  { to: '/stocks', label: '工作台', sub: '主线分组 · 行情终端 · 驾驶舱 · 回测 · 知识库' }
+  { to: '/stocks', label: '工作台', sub: '主线分组 · 行情终端 · 驾驶舱 · 回测' }
 ]
 
 const title = computed(() => (route.meta.title as string) || '短线情绪周期')

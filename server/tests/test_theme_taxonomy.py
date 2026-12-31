@@ -119,16 +119,17 @@ def test_select_primary_is_unique_and_not_double_counted():
 
 
 def test_unknown_tag_is_kept_as_pending():
-    item = TAX.resolve("量子计算")
+    unknown = "未收录的测试题材"
+    item = TAX.resolve(unknown)
     assert item["known"] is False
     assert item["level"] == "L2"
     assert item["theme_id"].startswith("R_")
 
     frame = pd.DataFrame(
-        [{"date": "2024-01-02", "code": "600001", "reason_tags": "量子计算", "industry": ""}]
+        [{"date": "2024-01-02", "code": "600001", "reason_tags": unknown, "industry": ""}]
     )
     out = select_primary(frame, TAX)
-    assert out.iloc[0]["primary_theme_name"] == "量子计算"
+    assert out.iloc[0]["primary_theme_name"] == unknown
     assert bool(out.iloc[0]["primary_known"]) is False
 
 

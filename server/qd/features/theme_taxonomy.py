@@ -494,6 +494,11 @@ def theme_id_for(name) -> str:
     return _default_taxonomy().theme_id_for(name)
 
 
+def taxonomy_version() -> str:
+    """与 select_primary 使用同一份已加载的分类表。"""
+    return _default_taxonomy().version
+
+
 def resolve(tag, tax: Taxonomy | None = None) -> dict:
     return (tax or _default_taxonomy()).resolve(tag)
 
@@ -580,6 +585,9 @@ def select_primary(reasons: pd.DataFrame, tax: Taxonomy | None = None) -> pd.Dat
         resolved: list[tuple[str, dict]] = []
         seen_names: set[str] = set()
         for raw in group["tags"]:
+            # 行业只是兜底，同一行业多票涨停不能挤掉共现的具体产业题材。
+            if raw == group["industry"] or re.match(r"^[A-Z]\d{2}[^0-9]", raw):
+                continue
             item = taxonomy.resolve(raw)
             if item["theme_name"] in seen_names:
                 continue

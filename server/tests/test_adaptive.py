@@ -156,7 +156,7 @@ def test_auto_disable_losing_strategy(tmp_db):
 
 def _seed_backtest(db) -> None:
     dates = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-08",
-             "2024-01-09", "2024-01-10", "2024-01-11", "2024-01-12", "2024-01-15"]
+             "2024-01-09", "2024-01-10", "2024-01-11", "2024-01-12", "2024-01-15", "2024-01-16"]
     db.upsert("trade_calendar", pd.DataFrame({"date": dates}), ["date"])
     feature_cols = [
         "date", "code", "name", "close", "open", "high", "low", "preclose", "pct_chg",
@@ -221,7 +221,7 @@ def test_adaptive_backtest_param_versions_and_no_future(tmp_db, monkeypatch):
 
     monkeypatch.setattr(daily_selection, "collect", fake_collect)
     result = engine.run_backtest(
-        tmp_db, cfg, start="2024-01-02", end="2024-01-15", write=False,
+        tmp_db, cfg, start="2024-01-02", end="2024-01-16", write=False,  # 15 日按新版本买入，16 日才可平仓
         adaptive=True, calibrate_fn=fake_calibrate,
     )
 

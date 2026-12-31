@@ -149,8 +149,8 @@ def _compute_hot_theme_map(db, date: str) -> dict[str, str]:
             "FROM stock_theme_membership m "
             "JOIN theme_daily t ON t.theme_code = m.theme_code AND t.date = ? "
             f"WHERE m.code IN ({placeholders}) AND t.theme_source = 'concept' "
-            "AND t.zt_count >= 1",
-            (str(date)[:10], *codes),
+            "AND t.zt_count >= 2 AND (m.as_of IS NULL OR m.as_of <= ?)",
+            (str(date)[:10], *codes, str(date)[:10]),
         )
     except Exception:  # noqa: BLE001 - 缺表降级
         return {}
@@ -308,8 +308,9 @@ def zt_frame(db, date: str) -> pd.DataFrame:
     )
     frame["review_category"] = classify_frame(review_input)
     frame["frame_source"] = source
-    frame["boards"] = pd.to_numeric(frame["ths_boards"], errors="coerce").fillna(
-        pd.to_numeric(frame["boards"], errors="coerce")
+    # 原因源的 N 天 M 板不等于连续板高，优先使用日线逐日计算的连板数。
+    frame["boards"] = pd.to_numeric(frame["boards"], errors="coerce").fillna(
+        pd.to_numeric(frame["ths_boards"], errors="coerce")
     ).fillna(0).astype(int)
     frame["amount"] = pd.to_numeric(frame["amount"], errors="coerce").fillna(0.0)
     frame["float_market_cap"] = pd.to_numeric(frame["float_market_cap"], errors="coerce").fillna(0.0)

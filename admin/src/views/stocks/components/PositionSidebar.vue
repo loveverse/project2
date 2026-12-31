@@ -194,8 +194,10 @@ function onCashInput(value: number | null | undefined) {
 .terminal-side {
   flex: 0 0 340px; width: 340px; height: 100%; min-height: 0;
   display: flex; flex-direction: column; position: relative; z-index: 20;
-  border-left: 1px solid var(--border);
-  background: linear-gradient(180deg, rgba(15, 23, 42, 0.96), rgba(10, 17, 32, 0.96));
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--panel);
 }
 .terminal-side-head {
   flex: none; .flex-between(); gap: 8px; padding: 10px 12px;
@@ -274,13 +276,13 @@ function onCashInput(value: number | null | undefined) {
 .position-foot-error { margin: 6px 0 0; }
 .position-note { margin-top: 6px; color: #bae6fd; font-size: 11px; }
 
-@media (max-width: 900px) {
+@media (max-width: 1499px) {
   .side-backdrop {
     display: block; position: fixed; inset: 0; z-index: 120; background: rgba(2, 8, 23, 0.62);
   }
   .terminal-side {
     position: fixed; right: 0; top: 0; bottom: 0;
-    width: min(340px, 92vw); height: 100vh; z-index: 121;
+    width: min(340px, 92vw); height: 100dvh; z-index: 121; border-radius: 0;
     border-left: 1px solid var(--border); box-shadow: -18px 0 48px rgba(2, 8, 23, 0.62);
   }
 }

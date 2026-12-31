@@ -41,19 +41,20 @@ withDefaults(
 .index-card {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 5px;
   padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: 10px;
-  background: rgba(8, 15, 28, 0.42);
+  background: var(--panel);
 }
-.index-name { color: var(--muted); font-size: 11px; }
+.index-name { color: var(--muted); font-size: 12px; }
 .index-close { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .index-pct { font-size: 12px; font-weight: 700; }
 .index-breadth { justify-content: center; }
 .breadth-line { color: var(--text); font-size: 12px; }
 
 @media (max-width: 860px) {
+  .index-breadth { grid-column: 1 / -1; flex-direction: row; justify-content: space-between; flex-wrap: wrap; }
   .index-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 </style>

@@ -116,6 +116,44 @@ strategies:
 
 # 策略注册表：回测顶层 strategy_profile 按此选择子策略与选股条件
 strategy_profiles:
+  ultra_relay: &relay
+    label: 主线超短 · 连板与二波
+    enabled_strategies: [dragon_capture, second_wave, catch_up]
+    selection:
+      turnover_floor: 1000000000000
+      min_amount: 100000000
+      min_score: 65
+      include_gem_star: false
+      allow_weak_trade: false
+      top_n: 3
+      weak_top_n: 1
+      position_cap: 0.30
+      weak_position_cap: 0.10
+      single_cap: 0.10
+  dragon_leader:
+    <<: *relay
+    label: 龙头战法 · 主线领涨
+  anchor_divergence:
+    <<: *relay
+    label: 分歧选强 · 一致限价
+  mainline_handover:
+    <<: *relay
+    label: 主线交接 · 连续领强
+  mainline_only:
+    <<: *relay
+    label: 单主线 · 仅首选
+  mainline_focus:
+    <<: *relay
+    label: 主线核心 · 竞价看锚
+  mainline_attack:
+    <<: *relay
+    label: 主线进攻 · 同题材递补
+  anchor_relay:
+    <<: *relay
+    label: 主线锚定 · 高标与成交额
+  dragon_cycle:
+    <<: *relay
+    label: 龙头周期 · 分歧与二波
   # 主线核心三招：只做主线龙头二波 / 首板打板 / 一进二，默认档案
   mainline_core_three:
     label: 主线核心三招

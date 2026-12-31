@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import EChart from '../../../components/EChart.vue'
 import { num, pctNum, trendClass } from '../../../format'
 import { dailyChartOption } from '../chart/daily'
 
 const props = withDefaults(
   defineProps<{
+    hasStock?: boolean
     index?: any
     bars?: any
     loading?: boolean
@@ -27,6 +28,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{ (e: 'back'): void }>()
 
+const showChan = ref(true)
 const rows = computed(() => (Array.isArray(props.bars?.rows) ? props.bars.rows : []))
 const hasRows = computed(() => rows.value.length > 0)
 const latest = computed(() => (hasRows.value ? rows.value[rows.value.length - 1] : null))
@@ -44,7 +46,7 @@ const option = computed(() =>
     divergences: props.chan?.divergences || [],
     summary: props.chan?.summary || null,
     confidenceLabel: '',
-    showChan: true,
+    showChan: showChan.value,
     showStrokes: true,
     showSegments: true,
     showZhongshu: true,
@@ -76,21 +78,24 @@ const emptyText = computed(() => String(props.bars?.warnings?.[0] || '暂无指�
   <div class="index-panel">
     <div class="index-panel-head">
       <div class="index-head-main">
-        <span class="index-head-name">{{ indexName }}</span>
-        <span class="index-head-close">{{ num(latestClose, 2) }}</span>
-        <span class="index-head-pct" :class="trendClass(latestPct)">{{ pctNum(latestPct) }}</span>
-        <span class="index-head-source" v-if="sourceText">来源 {{ sourceText }}</span>
-        <span class="index-head-badge">缠论 · MA5/10/20</span>
-        <span class="index-head-chan" v-if="chanReady">
-          笔 {{ chanStrokeCount }} / 段 {{ chanSegmentCount }} / 中枢 {{ chanZhongshuCount }}
-        </span>
-        <span class="index-head-chan-loading" v-if="chanLoading">缠论计算中…</span>
-        <span class="index-head-chan-tip" v-else-if="chanError" :title="chanError">缠论数据暂缺</span>
-        <span class="index-head-chan-empty" v-else-if="chanUnavailable">样本不足</span>
+        <strong>{{ indexName }}</strong>
+        <span class="index-code">{{ index?.code }}</span>
+        <strong :class="trendClass(latestPct)">{{ num(latestClose, 2) }}</strong>
+        <b :class="trendClass(latestPct)">{{ latestPct > 0 ? '+' : '' }}{{ pctNum(latestPct, 2) }}</b>
       </div>
-      <button class="index-back btn btn-sm" @click="emit('back')">返回个股</button>
+      <div class="index-actions">
+        <span class="badge info">日 K</span>
+        <button class="btn btn-sm" :aria-pressed="showChan" @click="showChan = !showChan">缠论</button>
+        <button v-if="hasStock" class="btn btn-sm" @click="emit('back')">返回个股</button>
+      </div>
     </div>
-
+    <div class="index-prices" v-if="latest">
+      <span>今开 <b>{{ num(latest.open, 2) }}</b></span>
+      <span>最高 <b :class="trendClass(latest.high - latest.preclose)">{{ num(latest.high, 2) }}</b></span>
+      <span>最低 <b :class="trendClass(latest.low - latest.preclose)">{{ num(latest.low, 2) }}</b></span>
+      <span>昨收 <b>{{ num(latest.preclose, 2) }}</b></span>
+      <span class="index-date">{{ latest.date }}</span>
+    </div>
     <div class="index-chart">
       <div class="index-state" v-if="error">
         <div class="error-box" style="margin: 0">{{ error }}</div>
@@ -104,99 +109,57 @@ const emptyText = computed(() => String(props.bars?.warnings?.[0] || '暂无指�
       <EChart v-else :option="option" height="100%" :reset-key="resetKey" />
       <div class="index-loading" v-if="loading && hasRows">更新指数 K 线…</div>
     </div>
+    <div class="index-info">
+      <span v-if="sourceText">数据来源 · {{ sourceText }}</span>
+      <span v-if="hasRows">{{ rows[0].date }} 至 {{ latest.date }} · {{ rows.length }} 根 K 线</span>
+      <span v-if="chanReady">笔 {{ chanStrokeCount }} · 段 {{ chanSegmentCount }} · 中枢 {{ chanZhongshuCount }}</span>
+      <span v-if="chanLoading">缠论计算中…</span>
+      <span v-else-if="chanError" :title="chanError">缠论数据暂缺</span>
+      <span v-else-if="chanUnavailable">样本不足</span>
+    </div>
   </div>
 </template>
 
 <style scoped lang="less">
 .index-panel {
-  flex: 1 1 0;
-  min-height: 0;
+  flex: 1 0 auto;
   display: flex;
   flex-direction: column;
 }
-.index-panel-head {
-  flex: none;
+.index-panel-head, .index-head-main, .index-actions, .index-info, .index-prices {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px 12px;
-  padding: 7px 14px;
-  border-bottom: 1px solid var(--border);
-  background: linear-gradient(180deg, rgba(12, 21, 38, 0.92), rgba(10, 17, 32, 0.72));
+  gap: 8px 12px;
 }
-.index-head-main {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 6px 8px;
-  min-width: 0;
+.index-panel-head {
+  justify-content: space-between;
+  background: var(--panel);
+  padding: 12px 16px;
 }
-.index-head-name {
-  font-size: 15px;
-  font-weight: 800;
-  color: #e0f2fe;
+.index-head-main strong { font-size: 19px; }
+.index-code { color: var(--muted); text-transform: uppercase; font-size: 12px; }
+.index-actions {
+  gap: 8px;
+  button[aria-pressed=true] { background: var(--selected); color: var(--accent); border-color: #355380; }
 }
-.index-head-close {
-  font-size: 15px;
-  font-weight: 800;
-  .tabular-nums();
-}
-.index-head-pct {
+.index-info, .index-prices {
+  gap: 6px clamp(14px, 2vw, 32px);
+  background: var(--panel);
+  color: var(--muted);
   font-size: 12px;
-  font-weight: 700;
-  .tabular-nums();
 }
-.index-head-source {
-  flex: none;
-  padding: 1px 6px;
-  border: 1px solid rgba(56, 189, 248, 0.35);
-  border-radius: 4px;
-  background: rgba(56, 189, 248, 0.1);
-  color: #7dd3fc;
-  font-size: 10px;
+.index-prices {
+  padding: 0 16px 12px;
+  border-bottom: 1px solid var(--border);
+  b { margin-left: 4px; font-weight: 600; }
+  b:not(.up, .down) { color: var(--text); }
 }
-.index-head-badge {
-  flex: none;
-  padding: 1px 6px;
-  border: 1px solid rgba(168, 85, 247, 0.4);
-  border-radius: 4px;
-  background: rgba(168, 85, 247, 0.12);
-  color: #d8b4fe;
-  font-size: 10px;
-  white-space: nowrap;
-}
-.index-head-chan {
-  flex: none;
-  color: #c4b5fd;
-  font-size: 10px;
-  .tabular-nums();
-  white-space: nowrap;
-}
-.index-head-chan-loading {
-  flex: none;
-  color: #7dd3fc;
-  font-size: 10px;
-  white-space: nowrap;
-}
-.index-head-chan-tip {
-  flex: none;
-  color: #fca5a5;
-  font-size: 10px;
-  white-space: nowrap;
-}
-.index-head-chan-empty {
-  flex: none;
-  color: #94a3b8;
-  font-size: 10px;
-  white-space: nowrap;
-}
-.index-back {
-  flex: none;
-  margin-left: auto;
-}
+.index-date { margin-left: auto; }
+.index-info { padding: 9px 16px; border-top: 1px solid var(--border); }
 .index-chart {
-  flex: 1 1 0;
-  min-height: 0;
+  flex: 1 0 330px;
+  min-height: 330px;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -231,9 +194,12 @@ const emptyText = computed(() => String(props.bars?.warnings?.[0] || '暂无指�
   pointer-events: none;
 }
 
-@media (max-width: 900px) {
-  .index-back {
-    margin-left: 0;
-  }
+@media (max-width: 620px) {
+  .index-panel-head { padding: 10px 12px; }
+  .index-head-main { gap: 6px; }
+  .index-head-main strong { font-size: 16px; }
+  .index-prices { padding: 0 12px 10px; display: grid; grid-template-columns: 1fr 1fr; }
+  .index-date { margin: 0; }
+  .index-info { padding: 8px 12px; }
 }
 </style>

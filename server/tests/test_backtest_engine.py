@@ -319,3 +319,44 @@ def test_setup_split_covers_dragon_reflux_lenses():
     assert split["二波真龙"]["win_rate"] == pytest.approx(1.0)
     assert split["龙头二波·分歧回流"]["trades"] == 1
     assert split["龙头二波·分歧回流"]["win_rate"] == pytest.approx(0.0)
+
+
+def test_last_mark_includes_slippage_and_all_fees(tmp_db, monkeypatch):
+    _seed(tmp_db, closes=[10.0] * 5)
+    result = _run(tmp_db, monkeypatch)
+    trade, = result["trades"]
+    assert [f["reason"] for f in trade["fills"]] == ["回测结束平仓"]
+    assert trade["sell_price"] == pytest.approx(9.99)
+    last = result["equity"].iloc[-1]
+    assert last.market_value == 0
+    assert last.equity == pytest.approx(result["capital"] + sum(f["pnl"] for f in trade["fills"]), abs=.01)
+
+
+def test_no_last_day_round_trip_or_near_limit_fill(tmp_db, monkeypatch):
+    _seed(tmp_db, closes=[10.] * 5, highs=[10., 10.99, 10., 10., 10.])
+    assert not _run(tmp_db, monkeypatch, entry_mode="limit_seal")["trades"]
+    monkeypatch.setattr(engine, "select_daily_top", lambda db, cfg, date, ctx:
+                        {"candidates": [_candidate()] if date == DATES[-2] else []})
+    assert not engine.run_backtest(tmp_db, load_config(), DATES[0], DATES[-1], write=False)["trades"]
+
+
+def test_closed_trade_rate_and_payoff_are_distinct():
+    from qd.backtest.metrics import compute_metrics
+    equity = pd.DataFrame({"equity": [100000.]})
+    m = compute_metrics(equity, [{"ret": r} for r in [.03, .01, -.01, 0.]])
+    assert m["win_rate"] == .5 and m["payoff_ratio"] == 2.
+    assert m["profit_factor"] == 4.
+    by_phase = compute_metrics(equity, [dict(relay_phase="分歧", stage="混沌", ret=.02),
+                                        dict(relay_phase="分歧", stage="启动", ret=-.01)])
+    assert by_phase["relay_phase_split"]["分歧"]["win_rate"] == .5
+    assert by_phase["stage_split"]["混沌"]["trades"] == 1
+    assert m["win_rate_ci95"][0] < .5 < m["win_rate_ci95"][1]
+    assert compute_metrics(equity, [])["win_rate_ci95"] is None
+
+
+def test_plan_expires_if_next_session_has_no_market_row(tmp_db, monkeypatch):
+    _seed(tmp_db, closes=[10.] * 5)
+    tmp_db.execute("DELETE FROM market_daily WHERE date=?", (DATES[1],))
+    result = _run(tmp_db, monkeypatch)
+    assert result["trades"] == []
+    assert result["metrics"]["missing_sessions"] == [DATES[1]]

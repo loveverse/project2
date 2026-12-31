@@ -11,6 +11,11 @@ from copy import deepcopy
 from typing import Any
 
 DEFAULT_PROFILE = "mainline_core_three"
+SINGLE_CORE_PROFILES = ("mainline_only", "mainline_handover")
+FOCUS_PROFILES = ("mainline_attack", "mainline_focus", *SINGLE_CORE_PROFILES)
+ANCHOR_PROFILES = ("anchor_relay", "anchor_divergence", *FOCUS_PROFILES)
+LEADER_PROFILES = ("dragon_leader", "dragon_cycle", *ANCHOR_PROFILES)
+RELAY_PROFILES = ("ultra_relay", *LEADER_PROFILES)
 
 # 内置默认：无 strategies.yaml 或旧配置缺字段时兜底
 DEFAULT_PROFILES: dict[str, dict[str, Any]] = {

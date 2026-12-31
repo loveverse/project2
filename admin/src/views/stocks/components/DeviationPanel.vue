@@ -22,7 +22,7 @@ const emit = defineEmits<{ (e: 'update:latest', value: any): void }>()
 const data = ref<any>(null)
 const loading = ref(false)
 const error = ref('')
-const expanded = ref(true)
+const expanded = ref(window.matchMedia('(min-height: 940px) and (min-width: 960px)').matches)
 const nextPct = ref(10)
 const nextIndexPct = ref(0)
 
@@ -345,7 +345,8 @@ onBeforeUnmount(() => {
       </span>
       <span v-if="simulation" class="dev-status" :class="resultClass">{{ resultLabel }}</span>
       <span v-if="loading" class="dev-meta">更新中…</span>
-      <button class="dev-toggle" type="button" @click="expanded = !expanded">
+      <span v-if="!expanded && (error || unavailableReason)" class="dev-meta">暂无数据</span>
+      <button :aria-expanded="expanded" class="dev-toggle" type="button" @click="expanded = !expanded">
         {{ expanded ? '收起' : '展开' }}
       </button>
     </div>
@@ -412,9 +413,9 @@ onBeforeUnmount(() => {
   flex-direction: column;
   min-width: 0;
   border-top: 1px solid var(--border);
-  background: rgba(8, 15, 28, 0.72);
+  background: var(--panel);
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 .dev-header {
   flex: 0 0 auto;
@@ -422,11 +423,11 @@ onBeforeUnmount(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px 8px;
-  padding: 5px 12px;
+  padding: 8px 14px;
   border-bottom: 1px solid rgba(148, 163, 184, 0.12);
 }
 .dev-title {
-  color: #c4b5fd;
+  color: var(--text);
   font-size: 11px;
   font-weight: 800;
   letter-spacing: 0.5px;
@@ -437,7 +438,7 @@ onBeforeUnmount(() => {
 }
 .dev-badge {
   padding: 1px 7px;
-  border-radius: 999px;
+  border-radius: 5px;
   font-weight: 700;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
@@ -457,7 +458,7 @@ onBeforeUnmount(() => {
 }
 .dev-status {
   padding: 1px 8px;
-  border-radius: 999px;
+  border-radius: 5px;
   font-weight: 700;
   white-space: nowrap;
 }
@@ -543,7 +544,7 @@ onBeforeUnmount(() => {
 }
 .dev-result-tag {
   padding: 1px 8px;
-  border-radius: 999px;
+  border-radius: 5px;
   font-weight: 700;
   white-space: nowrap;
 }

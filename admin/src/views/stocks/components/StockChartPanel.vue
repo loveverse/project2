@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 import EChart from '../../../components/EChart.vue'
 
 withDefaults(
@@ -66,6 +67,7 @@ withDefaults(
   }
 )
 
+const reasonsOpen = ref(false)
 const emit = defineEmits<{ (e: 'chart-click', params: any): void }>()
 </script>
 
@@ -80,6 +82,8 @@ const emit = defineEmits<{ (e: 'chart-click', params: any): void }>()
       <span class="verdict-meta verdict-zhongshu">{{ verdictSummary.zhongshu_label }}</span>
       <span class="verdict-meta verdict-divergence">{{ verdictSummary.divergence_label }}</span>
       <span class="verdict-score" v-if="verdictSummary.score">评分 {{ verdictSummary.score }}</span>
+      <button v-if="verdictSummary.reasons?.length" class="toggle-reasons" :aria-expanded="reasonsOpen"
+        @click="reasonsOpen = !reasonsOpen">{{ reasonsOpen ? '收起理由' : '研判理由' }}</button>
     </div>
     <div class="verdict-main" v-else>
       <span class="verdict-title">当日研判</span>
@@ -90,7 +94,7 @@ const emit = defineEmits<{ (e: 'chart-click', params: any): void }>()
       <span class="verdict-text down" v-else-if="chanError">{{ chanError }}</span>
       <span class="verdict-text muted" v-else>样本不足，暂无法形成缠论研判</span>
     </div>
-    <div class="verdict-reasons" v-if="verdictSummary">
+    <div class="verdict-reasons" v-if="verdictSummary && reasonsOpen">
       <span class="verdict-reason" v-for="(reason, i) in verdictSummary.reasons" :key="i">{{ reason }}</span>
     </div>
     <div class="verdict-disclaimer" v-if="verdictSummary?.disclaimer">{{ verdictSummary.disclaimer }}</div>
@@ -183,7 +187,7 @@ const emit = defineEmits<{ (e: 'chart-click', params: any): void }>()
 
 <style scoped lang="less">
 .terminal-chart {
-  flex: 1 1 0; min-height: 0; position: relative; padding: 4px 6px 0;
+  flex: 1 0 340px; min-height: 340px; position: relative; padding: 4px 6px 0;
   display: flex; flex-direction: column; overflow: hidden;
 
   > .chart { flex: 1 1 0; min-height: 0; }
@@ -205,15 +209,15 @@ const emit = defineEmits<{ (e: 'chart-click', params: any): void }>()
 .terminal-verdict {
   flex: 0 0 auto;
   display: flex; flex-direction: column; gap: 5px;
-  min-height: 34px; max-height: 98px; overflow: hidden;
+  min-height: 34px;
   padding: 6px 16px;
   border-bottom: 1px solid var(--border);
-  background: linear-gradient(180deg, rgba(12, 21, 38, 0.92), rgba(10, 17, 32, 0.72));
-  font-size: 11px;
+  background: var(--bg-soft);
+  font-size: 12px;
 }
 .verdict-main { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; line-height: 1.4; }
 .verdict-title {
-  flex: none; color: #c4b5fd; font-size: 10px; font-weight: 800; letter-spacing: 0.6px;
+  flex: none; color: var(--accent); font-size: 12px; font-weight: 800; letter-spacing: 0.6px;
 }
 .verdict-date { color: var(--muted); .tabular-nums(); }
 .verdict-badge {
@@ -233,24 +237,13 @@ const emit = defineEmits<{ (e: 'chart-click', params: any): void }>()
 .verdict-meta { color: var(--muted); }
 .verdict-score { flex: none; color: #fca5a5; .tabular-nums(); }
 .verdict-reasons { display: flex; flex-wrap: wrap; gap: 4px 6px; min-width: 0; }
-.verdict-reason {
-  display: inline-block; max-width: 100%; padding: 1px 7px; border-radius: 5px;
-  font-size: 10px; color: #94a3b8; background: rgba(148, 163, 184, 0.08);
-  border: 1px solid rgba(148, 163, 184, 0.14);
-  .ellipsis();
-}
-.verdict-disclaimer {
-  font-size: 10px; color: #64748b;
-  .ellipsis();
-}
+.verdict-reason { color: #bdcce1; line-height: 1.6; }
+.verdict-reason::before { content: '•'; color: var(--accent); margin-right: 5px; }
+.verdict-disclaimer { font-size: 11px; color: var(--muted); }
+.toggle-reasons { margin-left: auto; color: var(--accent); cursor: pointer; padding: 0; border: 0; background: none; }
 
-@media (max-width: 900px) {
-  .terminal-verdict { flex-direction: row; align-items: center; flex-wrap: nowrap; padding: 4px 10px; gap: 6px; max-height: none; }
-  .verdict-main { flex: 0 1 auto; flex-wrap: nowrap; gap: 6px; overflow: hidden; white-space: nowrap; }
-  .verdict-date, .verdict-zhongshu, .verdict-divergence, .verdict-score, .verdict-disclaimer { display: none; }
-  .verdict-text { flex: 0 1 auto; }
-  .verdict-reasons { flex: 0 1 auto; max-width: 55%; flex-wrap: nowrap; overflow: hidden; }
-  .verdict-reason { flex: 0 1 auto; max-width: 50%; }
-  .verdict-reason:nth-child(n+3) { display: none; }
+@media (max-width: 700px) {
+  .terminal-verdict { padding: 8px 12px; }
+  .verdict-main { gap: 5px 8px; }
 }
 </style>

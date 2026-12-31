@@ -21,7 +21,7 @@ SETUP_ORDER = (
     "未标注",
 )
 # 回测归因只保留三类镜头族，子镜头明细另由 setup_split 输出
-SETUP_FAMILY_ORDER = ("龙头二波", "首板打板", "一进二")
+SETUP_FAMILY_ORDER = ("龙头二波", "首板打板", "一进二", "主线连板", "二波连板", "主线补涨")
 SETUP_FAMILY_BY_SETUP = {
     "龙头二波·分歧回流": "龙头二波",
     "龙头让位二波": "龙头二波",
@@ -86,6 +86,14 @@ def _group_stats(trades: list[dict], key: str, with_expectancy: bool = True) -> 
             avg_key: round(float(np.mean(rets)), 4) if rets else 0.0,
         }
     return out
+
+
+def _signal_groups(trades: list[dict], key: str) -> dict:
+    groups = {}
+    for trade in trades:
+        if trade.get(key):
+            groups.setdefault(trade[key], []).append(trade)
+    return {name: _full_stats(rows) for name, rows in groups.items()}
 
 
 def _full_stats(trades: list[dict]) -> dict:
@@ -336,6 +344,16 @@ def compute_dragon_premium(db, start: str, end: str) -> dict:
     }
 
 
+def _win_interval(rate: float, n: int) -> list[float] | None:
+    """Wilson 95% 区间，独立交易假设下的样本不确定性提示。"""
+    if not n:
+        return None
+    z = 1.96
+    center = rate + z**2 / (2 * n)
+    margin = z * ((rate * (1 - rate) + z**2 / (4 * n)) / n) ** .5
+    return [round(x / (1 + z**2 / n), 4) for x in (center - margin, center + margin)]
+
+
 def compute_metrics(
     equity: pd.DataFrame,
     trades: list[dict],
@@ -348,7 +366,7 @@ def compute_metrics(
 ) -> dict:
     if equity is None or equity.empty:
         return {
-            "days": 0,
+            "days": 0, "trades": 0, "win_rate_ci95": None, "payoff_ratio": None,
             "total_return": 0.0,
             "max_drawdown": 0.0,
             "mainline_hit_rate": 0.0,
@@ -380,6 +398,8 @@ def compute_metrics(
     wins = [float(t.get("ret", 0)) for t in trades if float(t.get("ret", 0)) > 0]
     losses = [float(t.get("ret", 0)) for t in trades if float(t.get("ret", 0)) <= 0]
     win_rate = len(wins) / len(trades) if trades else 0.0
+    negative = [r for r in losses if r < 0]
+    payoff = (sum(wins) / len(wins)) / abs(sum(negative) / len(negative)) if wins and negative else None
     profit_factor = (sum(wins) / abs(sum(losses))) if losses and sum(losses) != 0 else (float("inf") if wins else 0.0)
     expectancy = float(np.mean([float(t.get("ret", 0)) for t in trades])) if trades else 0.0
     avg_hold = float(np.mean([int(t.get("hold_days", 0)) for t in trades])) if trades else 0.0
@@ -439,6 +459,8 @@ def compute_metrics(
         "avg_exposure": round(exposure, 4),
         "trades": len(trades),
         "win_rate": round(win_rate, 4),
+        "win_rate_ci95": _win_interval(win_rate, len(trades)),
+        "payoff_ratio": round(payoff, 3) if payoff is not None else None,
         "profit_factor": round(profit_factor, 3) if profit_factor != float("inf") else 999.0,
         "expectancy": round(expectancy, 4),
         "avg_hold_days": round(avg_hold, 2),
@@ -455,6 +477,11 @@ def compute_metrics(
         "one_day_trades": len(one_day),
         "one_day_misjudgment_rate": round(one_day_misjudgment_rate, 4),
         "lifecycle_attribution": _group_stats(trades, "lifecycle_state"),
+        "stage_split": _signal_groups(trades, "stage"),
+        "relay_phase_split": _signal_groups(trades, "relay_phase"),
+        "relay_mode_split": _signal_groups(trades, "relay_mode"),
+        "relay_anchor_split": _signal_groups(trades, "relay_anchor"),
+        "relay_rotation_split": _signal_groups(trades, "relay_rotation"),
         "setup_split": _setup_split(trades),
         "setup_family_split": _setup_family_split(trades),
         "identity_split": _identity_split(trades),

@@ -1,7 +1,7 @@
 export type AdjustMode = 'none' | 'qfq' | 'hfq'
 export type ChartMode = 'daily' | 'timeshare' | 'm5' | 'm15' | 'm30' | 'm60'
 export type TradeSide = 'buy' | 'sell'
-export type WorkspaceTab = 'terminal' | 'cockpit' | 'backtest' | 'knowledge'
+export type WorkspaceTab = 'terminal' | 'cockpit' | 'backtest'
 
 export interface ChanFractal {
   type: 'top' | 'bottom'
