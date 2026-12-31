@@ -88,6 +88,17 @@ def test_groups_endpoint(tmp_path, monkeypatch):
     assert data["core"]["available"] is True
 
 
+def test_groups_before_first_sync(tmp_path, monkeypatch):
+    client = _client(tmp_path, monkeypatch, seeded=False)
+    response = client.get("/api/workbench/groups")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["date"] == ""
+    assert data["style"]["available"] is False
+    assert data["theme_tree"]["nodes"] == []
+    assert data["selected_theme"] == ""
+
+
 def test_snapshot_blocks(tmp_path, monkeypatch):
     client = _client(tmp_path, monkeypatch)
     response = client.get(f"/api/workbench/snapshot?date={DATE}")

@@ -302,7 +302,14 @@ function flagBadge(value: any, onText: string, offText: string) {
 }
 
 // 情绪校准快照分组展示
-const sentimentBlocks = computed(() => {
+interface SentimentItem {
+  k: string
+  v: string
+  trend?: string
+  badge?: { text: string; tone: string }
+}
+
+const sentimentBlocks = computed<{ title: string; items: SentimentItem[] }[]>(() => {
   const s = sentimentSnapshot.value || {}
   return [
     {

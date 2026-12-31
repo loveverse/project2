@@ -734,8 +734,7 @@ def _theme_rows(
         return out
     # 保存全部有涨停的板块，以及强度前 60 名的观察板块
     out = out.sort_values("strength", ascending=False, kind="stable").reset_index(drop=True)
-    keep = (out["zt_count"] > 0).to_numpy()
-    keep[:60] = True
+    keep = (out["zt_count"] > 0) | (out.index < 60)
     return out[keep].reset_index(drop=True)
 
 

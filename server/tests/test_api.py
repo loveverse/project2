@@ -19,6 +19,7 @@ from qd.utils.calendar import now_cn
 def client(tmp_path, monkeypatch):
     cfg = load_config()
     cfg["app"]["db_path"] = str(tmp_path / "api.duckdb")
+    cfg["app"]["portfolio_dir"] = str(tmp_path / "portfolio")
     monkeypatch.setattr("qd.api.deps.load_config", lambda: cfg)
     deps.get_config.cache_clear()
     deps._READY.clear()
@@ -85,7 +86,7 @@ def test_cycle_with_market_row(client):
     assert client.get("/api/market/history?start=2024-12-01&end=2024-12-31").status_code == 200
 
 
-def test_portfolio_parse_save_and_positions(client):
+def test_portfolio_parse_save_and_positions(client, tmp_path):
     payload = {
         "trade_date": "2024-12-31",
         "text": "平安银行 000001 1000股 成本 10.5\n可用资金 5000",
@@ -102,6 +103,8 @@ def test_portfolio_parse_save_and_positions(client):
     saved = client.post("/api/portfolio/snapshots", json={**payload, "force": True})
     assert saved.status_code == 200, saved.text
     assert saved.json()["saved"]["snapshot"]["holdings"][0]["code"] == "000001"
+    archive = tmp_path / "portfolio" / payload["trade_date"] / "text_holdings.txt"
+    assert archive.read_text(encoding="utf-8") == payload["text"]
 
     positions = client.get("/api/portfolio/positions?date=2024-12-31")
     assert positions.status_code == 200

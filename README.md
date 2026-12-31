@@ -19,54 +19,88 @@ Phase 2 已交付的能力：
 
 ## 快速开始
 
+在仓库根目录执行。推荐使用 Node.js 22 LTS（至少 22.22.2）或 24 LTS（至少 24.15.0）、pnpm 10.33.0 和 Python 3.13。Node.js 的最低补丁版本由前端测试依赖决定，后端要求 Python 3.10+。切换操作系统后，请在本机重新创建虚拟环境并安装依赖。
+
+### macOS
+
+已在 Apple Silicon 上用 Python 3.13 验证。先运行 `python3 --version` 检查版本，系统自带的 Python 3.9 不满足要求。以下示例使用 `python3.13`，缺少时可通过 `brew install python@3.13` 安装。
+
+```sh
+python3.13 -m venv server/.venv
+server/.venv/bin/python -m pip install -e 'server[dev]'
+pnpm install --frozen-lockfile
+server/.venv/bin/qd init-db
+```
+
+如已安装 uv，第二步也可以用 `uv pip install --python server/.venv/bin/python -e 'server[dev]'`。
+
+### Windows
+
+需要 PowerShell 7（`pwsh`）。
+
 ```powershell
-# 1. 安装后端（后端是自足子项目，venv 与代码都在 server/）
 python -m venv server\.venv
-server\.venv\Scripts\pip install -e server
-
-# 2. 安装前端依赖（pnpm workspace，admin 为唯一前端包）
-pnpm install
-
-# 3. 一键启动（先起后端并等待健康检查通过，再起前端；后端自动启用盘中调度）
-pnpm run dev
-
-# 4. 一键停止
-pnpm run dev:stop
+server\.venv\Scripts\python.exe -m pip install -e 'server[dev]'
+pnpm install --frozen-lockfile
+server\.venv\Scripts\qd.exe init-db
 ```
 
-手动启动：
+### 启动与停止
 
-```powershell
-pnpm run dev:backend   # 只起后端（前台）
-pnpm run dev:frontend  # 只起前端（前台）
+```sh
+pnpm run dev                      # 等待后端健康检查通过后启动前端
+pnpm run dev:stop                 # 另开终端停止服务，也可在原终端按 Ctrl+C
 ```
 
-也可以直接调用各自命令：
+打开 [工作台](http://127.0.0.1:5173/#/stocks) 或 [API 文档](http://127.0.0.1:8000/docs)。开发模式默认开启调度器和启动自检。首次启动会在后台从 2023 年起回补行情，可能需要数小时，请保持网络连接并避免 Mac 休眠。通过工作台的数据抽屉或 [启动自检状态](http://127.0.0.1:8000/api/data/startup-sync) 查看进度。[健康检查](http://127.0.0.1:8000/api/health) 中 `ok` 表示接口可用，`ready` 表示已有市场情绪数据，完整性请看自检结果。
 
-```powershell
-server\.venv\Scripts\python.exe -m qd.cli serve --port 8000
-pnpm --filter @qd/admin dev
+```sh
+pnpm run dev -SkipStartupSync     # 仅跳过本次启动自检，保留定时调度
+pnpm run dev:backend              # 只起后端
+pnpm run dev:frontend             # 只起前端
+pnpm run build                    # 前端生产构建
 ```
 
-主要页面：
+macOS 上重复执行 `pnpm run dev` 时，启动器会检查本项目已运行的服务，打印可用地址，只启动缺少的服务。已有服务不会重启，正在进行的回补也会继续。若仅复用已有服务，命令会直接退出。
 
-| 页面 | 路由 | 用途 |
+macOS 上可用 `pnpm run dev -BackendPort 18000 -AdminPort 15173` 更换端口，Vite 的 `/api` 代理会跟随后端端口。前后端日志直接输出到终端。`pnpm run dev:stop` 会停止本仓库启动器管理的所有开发服务，包括使用自定义端口的实例。
+
+后文 Windows 示例中的 `server\.venv\Scripts\python.exe -m qd.cli` 在 macOS 下替换为 `server/.venv/bin/qd`。执行写入同一 DuckDB 的独立命令前，请先停止开发服务。
+
+### 提交前检查
+
+安装前后端依赖后，在仓库根目录运行 `pnpm run check`。无需启动开发服务、初始化行情库或等待启动自检。检查按下表顺序执行，任一步失败都会返回非零退出码。
+
+| 命令 | 检查范围 |
+|---|---|
+| `pnpm run check:frontend` | TypeScript 严格模式、Vue 模板检查、Vitest 测试、Vite 生产构建 |
+| `pnpm run check:backend` | Ruff 基础检查、pytest 全量测试（`--no-testmon`） |
+
+也可以单独执行 `pnpm run typecheck`、`pnpm run test:frontend`、`pnpm run build`、`pnpm run lint:backend` 或 `pnpm run test:backend`。例如，`pnpm run test:backend tests/test_api.py` 只跑一个文件，路径相对 `server/`。后端命令自动使用 `server/.venv`，需要安装 `server[dev]`。
+
+Ruff 检查 `qd/` 和 `tests/` 中的 `E4`、`E7`、`E9` 和 `F` 规则，暂不拦截未使用的导入（`F401`）和局部变量（`F841`）。部分测试通过模块导入替换行情源，清理这些引用前要先核对使用方。
+
+[GitHub Actions](.github/workflows/check.yml) 在拉取请求和推送至 `main` 时执行同一个 `pnpm run check`，也支持手动触发。新测试请用临时目录存放 DuckDB、持仓归档等输出。
+
+### 工作台入口
+
+| 视图 | 路由 | 用途 |
 |---|---|---|
-| 今日驾驶舱 | `/#/cockpit` | 情绪阶段、板块周期与轮动、次日计划、锚定面板 |
-| 竞价页 | `/#/auction` | 9:15–9:26 候选竞价微调 |
-| 持仓页 | `/#/portfolio` | 持仓导入、对账、操作建议 |
-| 学习页 | `/#/learn` | 校准、影子回测、画像 |
-| 回测页 | `/#/backtest` | 最近一年 T+1 回测与分策略绩效 |
-| 复盘页 | `/#/review` | 情绪/题材复盘、数据质检 |
-| 股票库 | `/#/stocks` | 全屏个股终端、缠论、数据状态 |
+| 工作台 | `/#/stocks` | 主线分组、行情终端、数据状态 |
+| 驾驶舱 | `/#/stocks?view=cockpit` | 情绪阶段、板块周期与轮动、次日计划 |
+| 持仓 | `/#/stocks?panel=position` | 持仓导入、对账、操作建议 |
+| 回测 | `/#/stocks?view=backtest` | T+1 回测与分策略绩效 |
 
 ## 架构概览
 
 ```text
 /
-├── package.json            # pnpm 入口：dev / dev:stop / dev:backend / dev:frontend
+├── package.json            # pnpm 入口：dev / dev:stop / check / build
+├── .github/workflows/      # 持续集成
+├── scripts/server.mjs      # 从根目录调用后端虚拟环境
 ├── pnpm-workspace.yaml     # workspace：admin
-├── dev.ps1                 # 本地开发编排（先后端就绪，再起前端）
+├── dev.mjs                 # 开发入口与 macOS 服务管理
+├── dev.ps1                 # Windows 开发服务管理
 ├── server/                 # Python 后端（自足：配置、数据、测试都在内）
 │   ├── qd/                 # providers / sync / store / features / strategies / api
 │   ├── config/             # 策略与风控 yaml
@@ -153,16 +187,10 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/intraday/themes?limit=10"
 # 最近一年回测
 server\.venv\Scripts\python.exe -m qd.cli backtest --start 2025-11-03 --end 2026-11-02
 
-# 测试（在 server/ 下执行，pytest 配置在 server/pyproject.toml）
-cd server
-# 全量测试
-.venv\Scripts\python.exe -m pytest -q
-# 日常增量（只跑受改动影响的用例）
-.venv\Scripts\python.exe -m pytest -q --testmon
-# 发布前全量（不使用增量缓存）
-.venv\Scripts\python.exe -m pytest -q --no-testmon
-cd ..
-pnpm --filter @qd/admin build
+# 日常增量测试（只跑受改动影响的后端用例）
+node scripts/server.mjs pytest --testmon
+# 提交前全量检查
+pnpm run check
 ```
 
 > 增量说明：首次运行或删除 `server/.testmondata`（testmon 数据文件）后会全量建立基线；修改 `server/config/*.yaml`、`server/data/` 或新增文件不会被增量识别，因此发布前必须执行全量测试。

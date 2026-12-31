@@ -145,6 +145,8 @@ def _growth_excess_series(pivot: pd.DataFrame, periods: int = 5) -> pd.Series:
 
 
 def _small_ratio_history(db, date: str, days: int = 20) -> pd.DataFrame:
+    if not date:  # 首次启动自检尚未生成市场情绪数据
+        return pd.DataFrame()
     start = (date_type.fromisoformat(str(date)[:10]) - timedelta(days=45)).isoformat()
     try:
         frame = db.query(

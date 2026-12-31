@@ -6,7 +6,7 @@ import { money, pctNum, trendClass } from '../../format'
 
 type Member = {
   name: string; code: string; roles: string[]; opening_anchor?: string; boards: number; amount: number
-  points: Record<string, number>; snapshots: string[]
+  points: Partial<Record<string, number>>; snapshots: string[]
 }
 type Group = { theme: string; height: number; breadth: number; relay: number; members: Member[] }
 
@@ -95,9 +95,10 @@ const series = computed(() => {
     if (match) match.role += ' / 竞价锚'
     else rows.push({ stock: opening.value, role: '竞价锚', color: '#ef8298' })
   }
-  return rows.filter(r => r.stock).map(r => ({
-    name: r.role + ' · ' + r.stock!.name, color: r.color, points: r.stock!.points
-  })).concat([{ name: '同题材中位', color: '#b9a0f9', points: Object.fromEntries(minutes.map(t => [t, median(t)])) }])
+  const lines = rows.flatMap(({ stock, role, color }) =>
+    stock ? [{ name: role + ' · ' + stock.name, color, points: stock.points }] : []
+  )
+  return [...lines, { name: '同题材中位', color: '#b9a0f9', points: Object.fromEntries(minutes.map(t => [t, median(t)])) }]
 })
 const option = computed(() => ({
   animation: false,

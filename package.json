@@ -5,13 +5,20 @@
   "description": "QD 短线工作台：Python 后端 + Vue 管理前端",
   "packageManager": "pnpm@10.33.0",
   "engines": {
-    "node": ">=22"
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
   },
   "scripts": {
-    "dev": "pwsh -NoProfile -File dev.ps1",
-    "dev:stop": "pwsh -NoProfile -File dev.ps1 -Stop",
-    "dev:backend": "pwsh -NoProfile -File dev.ps1 -BackendOnly",
-    "dev:frontend": "pwsh -NoProfile -File dev.ps1 -FrontendOnly",
-    "build": "pnpm --filter @qd/admin build"
+    "dev": "node dev.mjs",
+    "dev:stop": "node dev.mjs -Stop",
+    "dev:backend": "node dev.mjs -BackendOnly",
+    "dev:frontend": "node dev.mjs -FrontendOnly",
+    "build": "pnpm --filter @qd/admin build",
+    "typecheck": "pnpm --filter @qd/admin typecheck",
+    "test:frontend": "pnpm --filter @qd/admin test",
+    "test:backend": "node scripts/server.mjs pytest --no-testmon",
+    "lint:backend": "node scripts/server.mjs ruff check --select E4,E7,E9,F --ignore F401,F841 qd tests",
+    "check:frontend": "pnpm run typecheck && pnpm run test:frontend && pnpm run build",
+    "check:backend": "pnpm run lint:backend && pnpm run test:backend",
+    "check": "pnpm run check:frontend && pnpm run check:backend"
   }
 }

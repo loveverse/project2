@@ -14,7 +14,8 @@ dependencies = [
   "duckdb>=0.10",
   "pyarrow>=14.0",
   "baostock>=0.8.9",
-  "akshare>=1.13",
+  # 同时保留个股与指数日线接口，升级前需验证两组数据源的字段和单位。
+  "akshare==1.19.5",
   "fastapi>=0.110",
   "uvicorn>=0.29",
   "pydantic>=2.6",

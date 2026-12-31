@@ -28,7 +28,7 @@ const emit = defineEmits<{
 const snapshot = ref<any>({ date: '', style: {}, theme_tree: { nodes: [] } })
 const cores = ref<Record<string, any>>({})
 const loadingTheme = ref('')
-const loading = ref(false)
+const loading = ref(true)
 const refreshing = ref(false)
 const error = ref('')
 const refreshError = ref('')
@@ -321,7 +321,7 @@ onBeforeUnmount(() => { stopAutoRefresh() })
       </div>
     </div>
 
-    <div class="wb-style">
+    <div v-if="style.available" class="wb-style">
       <div class="wb-style-top">
         <span class="wb-style-name" :class="styleClass">{{ styleName }}</span>
         <span class="wb-style-confidence">置信度{{ confidenceLabel }}</span>
@@ -334,6 +334,10 @@ onBeforeUnmount(() => { stopAutoRefresh() })
       </div>
       <div class="wb-style-playbook">{{ style.playbook || '等待量能或题材信号' }}</div>
       <div class="wb-style-note" v-if="style.data_note">{{ style.data_note }}</div>
+    </div>
+    <div v-else-if="!loading && !error" class="wb-style">
+      <div class="wb-style-playbook">暂无市场风格数据</div>
+      <div class="wb-style-note">{{ snapshot.date ? style.data_note : '首次同步进度可在「数据状态」中查看' }}</div>
     </div>
 
     <div class="wb-side-filter">

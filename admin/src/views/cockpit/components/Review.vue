@@ -20,7 +20,24 @@ const history = ref<any[]>([])
 const themes = ref<any[]>([])
 const dataStatus = ref<any>({ counts: {}, coverage: {}, quality: {}, gaps: {} })
 const forecast = ref<any>({})
-const stock = ref<any>({})
+
+interface StockDetail {
+  available: boolean
+  code: string
+  stock?: {
+    name?: string
+    close?: number | null
+    pct_chg?: number | null
+    theme?: string
+    boards?: number | null
+    is_zt?: boolean
+    amount?: number | null
+  }
+  theme?: { theme?: string }
+  history?: { date: string; close: number | null }[]
+}
+
+const stock = ref<StockDetail>({ available: false, code: '' })
 const stockLoading = ref(false)
 
 const metrics = computed(() => cycle.value.metrics || {})
@@ -60,7 +77,7 @@ async function loadStock() {
   stockLoading.value = true
   error.value = ''
   try {
-    stock.value = await api.get(`/api/stocks/${code.value}${qs({ date: cycle.value.date || props.date })}`)
+    stock.value = await api.get<StockDetail>(`/api/stocks/${code.value}${qs({ date: cycle.value.date || props.date })}`)
   } catch (e: any) {
     error.value = e?.message || '个股查询失败'
   } finally {
