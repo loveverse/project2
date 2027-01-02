@@ -30,12 +30,18 @@ const hasLiveIntraday = computed(() => Boolean(latestIntraday.value && latestInt
 const ready = computed(() => Boolean(health.value?.ready))
 const schedulerRunning = computed(() => Boolean(health.value?.scheduler?.running))
 
+let checkingHealth = false
 async function loadHealth() {
+  // 全屏工作台使用自己的市场条和数据抽屉，不渲染全局健康栏。
+  if (isFullscreen.value || document.hidden || checkingHealth) return
+  checkingHealth = true
   try {
-    health.value = await api.get('/api/health')
+    health.value = await api.get('/api/health', AbortSignal.timeout(30_000))
     healthError.value = ''
   } catch (e: any) {
     healthError.value = e?.message || '服务不可用'
+  } finally {
+    checkingHealth = false
   }
 }
 

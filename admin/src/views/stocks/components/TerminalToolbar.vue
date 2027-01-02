@@ -1,10 +1,15 @@
 <script setup lang="ts">
-import { money, num, pct, pctNum, trendClass } from '../../../format'
+import { computed, ref, watch } from 'vue'
+import { api, qs } from '../../../api'
+import { useMarketRefresh } from '../composables/useMarketRefresh'
+import { formatMonthDayTime, money, num, pct, pctNum, trendClass } from '../../../format'
 import { ADJUST_OPTIONS, CHART_MODE_OPTIONS } from '../constants'
 import { boardLabel } from '../chart/utils'
 import type { AdjustMode, ChartMode } from '../types'
 
-defineProps<{
+const props = defineProps<{
+  marketTrading: boolean
+  marketTs?: string
   compareOpen: boolean
   profile?: any
   currentPosition?: any
@@ -19,11 +24,52 @@ defineProps<{
   barsLoading: boolean
 }>()
 
+type Quote = { available: boolean; price: number; pct_chg: number; amount: number; date: string; ts: string }
+const quote = ref<Quote>()
+const loading = ref(false)
+const failed = ref(false)
+let request = 0
+async function loadQuote() {
+  const code = props.profile?.code
+  if (!code || document.hidden) return
+  const seq = ++request
+  loading.value = true
+  try {
+    const data = await api.get<Quote>(`/api/intraday/quote${qs({ code })}`, AbortSignal.timeout(15_000))
+    if (seq !== request) return
+    quote.value = data.available ? data : undefined
+    failed.value = false
+  } catch {
+    if (seq === request) failed.value = true
+  } finally {
+    if (seq === request) loading.value = false
+  }
+}
+watch(() => props.profile?.code, () => {
+  request++
+  quote.value = undefined
+  failed.value = false
+  loading.value = false
+  void loadQuote()
+}, { immediate: true })
+useMarketRefresh(
+  () => props.marketTrading, loadQuote, () => loading.value,
+  () => failed.value ? '' : props.marketTs || ''
+)
+
+const price = computed(() => quote.value?.price ?? props.profile?.last_close)
+const change = computed(() => quote.value ? quote.value.pct_chg : props.profile?.latest_pct_chg)
+const amount = computed(() => quote.value ? quote.value.amount : props.profile?.latest_amount)
+const quoteTime = computed(() => quote.value?.ts
+  ? formatMonthDayTime(quote.value.ts)
+  : `${quote.value?.date || props.profile?.last_bar || '-'} 收盘`)
+
 const emit = defineEmits<{
   (e: 'update:chartMode', mode: ChartMode): void
   (e: 'update:adjust', mode: AdjustMode): void
   (e: 'toggle-chan' | 'toggle-stroke' | 'toggle-segment' | 'toggle-zhongshu' | 'toggle-signal'): void
-  (e: 'buy' | 'sell' | 'open-intraday' | 'toggle-compare' | 'open-position'): void
+  (e: 'buy' | 'sell', price?: number): void
+  (e: 'open-intraday' | 'toggle-compare' | 'open-position'): void
 }>()
 </script>
 
@@ -35,9 +81,10 @@ const emit = defineEmits<{
       <span class="badge info">{{ boardLabel(profile.board) }}</span>
       <span class="badge danger" v-if="profile.is_st">ST</span>
       <span class="badge muted" v-if="profile.is_delisted">已退市</span>
-      <span class="price" :class="trendClass(profile.latest_pct_chg)">{{ num(profile.last_close, 2) }}</span>
-      <span class="chg" :class="trendClass(profile.latest_pct_chg)">{{ pctNum(profile.latest_pct_chg) }}</span>
-      <span class="tiny muted terminal-quote-amount">成交额 {{ money(profile.latest_amount) }}</span>
+      <span class="price" :class="trendClass(change)">{{ num(price, 2) }}</span>
+      <span class="chg" :class="trendClass(change)">{{ pctNum(change) }}</span>
+      <span class="tiny muted terminal-quote-amount">成交额 {{ money(amount) }}</span>
+      <span class="tiny muted">{{ quoteTime }}{{ failed ? ' · 刷新失败' : '' }}</span>
       <button
         v-if="currentPosition"
         class="terminal-holding"
@@ -49,8 +96,8 @@ const emit = defineEmits<{
       </button>
       <div class="trade-actions">
         <button class="btn btn-sm" @click="emit('open-intraday')">今日分时</button>
-        <button class="btn btn-sm buy" @click="emit('buy')">买入</button>
-        <button class="btn btn-sm sell" :disabled="!currentPosition || !canSell" @click="emit('sell')">卖出</button>
+        <button class="btn btn-sm buy" @click="emit('buy', price)">买入</button>
+        <button class="btn btn-sm sell" :disabled="!currentPosition || !canSell" @click="emit('sell', price)">卖出</button>
       </div>
     </div>
     <div class="terminal-actions">

@@ -933,7 +933,9 @@ def schedule_cmd() -> None:
 
     from qd.scheduler import start_scheduler
 
-    scheduler = start_scheduler()
+    # 独立调度没有 API 的启动流程，也需要在首轮写入前补齐旧库字段。
+    cfg, _ = _db()
+    scheduler = start_scheduler(cfg)
     for job in scheduler.get_jobs():
         typer.echo(f"{job.id}: {job.name} 下次 {job.next_run_time}")
     typer.echo("调度器运行中，Ctrl+C 退出")

@@ -18,6 +18,8 @@ from fastapi import APIRouter, HTTPException, Query
 from pypinyin import Style, lazy_pinyin
 
 from qd.api.deps import get_database
+from qd.api.serializers import records
+from qd.store.intraday import display_quotes
 from qd.chan import analyze_chan
 from qd.features.deviation import benchmark_info, compute_deviation, simulate_next_day
 from qd.logging import get_logger
@@ -195,7 +197,8 @@ def search_stocks(
     letters = re.sub(r"[^A-Za-z]", "", query).lower()
     ql = query.lower()
 
-    frame = _snapshot(get_database())
+    db = get_database()
+    frame = _snapshot(db)
     if frame.empty:
         return {"q": query, "count": 0, "items": []}
 
@@ -233,7 +236,13 @@ def search_stocks(
             item["code"],
         )
     )
-    return {"q": query, "count": len(rows), "items": rows[:limit]}
+    # 仅为命中页批量取行情，不能把盘中价格放进基础信息的五分钟缓存。
+    items = rows[:limit]
+    quotes = display_quotes(db, now_cn().date().isoformat(), [item["code"] for item in items])
+    by_code = {quote["code"]: quote for quote in records(quotes)}
+    for item in items:
+        item["quote"] = by_code.get(item["code"])
+    return {"q": query, "count": len(rows), "items": items}
 
 
 # ------------------------------------------------------- 分时 / 分钟 / 对比 / 选股

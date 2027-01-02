@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { useMarketRefresh } from '../composables/useMarketRefresh'
 import { useRouter } from 'vue-router'
 import { api, qs } from '../../../api'
 import { money, num, pct, pctNum, trendClass } from '../../../format'
@@ -51,7 +52,6 @@ const onlyMainline = ref(false)
 const includeGemStar = ref(false)
 const regenerating = ref(false)
 let planSeq = 0
-let planTimer: number | undefined
 
 const candidates = computed<any[]>(() =>
   Array.isArray(planData.value?.candidates) ? planData.value.candidates : []
@@ -210,26 +210,11 @@ watch(includeGemStar, () => {
   void regeneratePlan()
 })
 
-function stopPlanTimer() {
-  if (planTimer) {
-    window.clearInterval(planTimer)
-    planTimer = undefined
-  }
-}
-
-function syncPlanTimer() {
-  stopPlanTimer()
-  if (!props.open || !props.marketTrading) return
-  planTimer = window.setInterval(() => {
-    if (props.open && props.marketTrading && (!research.value || !planDate.value) && !planLoading.value) void loadPlan()
-  }, 60_000)
-}
-
-watch([() => props.open, () => props.marketTrading], syncPlanTimer)
-
-onBeforeUnmount(() => {
-  stopPlanTimer()
-})
+useMarketRefresh(
+  () => props.marketTrading,
+  () => { if (props.open && !planDate.value) void loadPlan() },
+  () => planLoading.value || regenerating.value
+)
 </script>
 
 <template>

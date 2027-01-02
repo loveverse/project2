@@ -16,6 +16,7 @@ async function request<T = any>(path: string, options: RequestInit = {}): Promis
     const detail = data?.detail
     const message = typeof detail === 'string' ? detail : detail?.message || `请求失败 (${res.status})`
     const err: any = new Error(message)
+    err.status = res.status
     err.detail = detail
     throw err
   }
@@ -23,7 +24,7 @@ async function request<T = any>(path: string, options: RequestInit = {}): Promis
 }
 
 export const api = {
-  get: <T = any>(path: string) => request<T>(path),
+  get: <T = any>(path: string, signal?: AbortSignal) => request<T>(path, { signal }),
   post: <T = any>(path: string, body?: any) =>
     request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) }),
   del: <T = any>(path: string) => request<T>(path, { method: 'DELETE' }),

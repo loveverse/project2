@@ -105,24 +105,28 @@ nav button {
   }
   .btn-primary[aria-pressed=true] { background: var(--selected); border-color: var(--accent); }
 }
-@media (max-width: 1170px) {
+@media (max-width: 1420px) {
   .workspace-header { padding: 0 12px; gap: 18px; }
+  nav { gap: 14px; }
   .tools { gap: 4px; }
   .tools .btn { padding: 0 7px; }
   .tools .btn:not(.btn-primary) span { display: none; }
 }
-@media (max-width: 940px) {
+@media (max-width: 1080px) {
   .workspace-header { flex-wrap: wrap; gap: 0 18px; }
   nav { height: 46px; margin-left: auto; }
   .tools { flex: 1 0 100%; padding: 5px 0 8px; gap: 6px; }
 }
-@media (max-width: 600px) {
+@media (max-width: 720px) {
   .identity { font-size: 14px; gap: 6px; letter-spacing: 0; }
   .identity svg { width: 24px; }
-  nav { gap: 10px; font-size: 12px; }
+  nav { gap: 10px; font-size: 12px; max-width: 100%; overflow-x: auto; }
   nav svg, .tools .btn span { display: none; }
   .tools { gap: 4px; }
   .workspace-header { gap: 0 8px; }
 }
-@media (max-width: 370px) { .identity { font-size: 0; } }
+@media (max-width: 460px) {
+  .identity { display: none; }
+  nav { flex: 1; justify-content: space-between; gap: 6px; }
+}
 </style>

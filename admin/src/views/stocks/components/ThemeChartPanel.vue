@@ -73,7 +73,7 @@ const leaderItems = computed(() => {
     </div>
 
     <div class="theme-chart">
-      <div class="theme-state" v-if="error">
+      <div class="theme-state" v-if="error && !hasRows">
         <div class="error-box" style="margin: 0">{{ error }}</div>
       </div>
       <div class="theme-state" v-else-if="loading && !hasRows">
@@ -83,6 +83,7 @@ const leaderItems = computed(() => {
         <div class="empty">{{ emptyText }}</div>
       </div>
       <EChart v-else :option="option" height="100%" :reset-key="resetKey" />
+      <div class="theme-loading" v-if="error && hasRows">刷新失败，显示上次数据</div>
       <div class="theme-loading" v-if="loading && hasRows">更新板块 K 线…</div>
     </div>
   </div>

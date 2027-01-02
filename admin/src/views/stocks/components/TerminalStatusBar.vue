@@ -65,6 +65,13 @@ const props = withDefaults(
   }
 )
 
+function minuteSource(source?: string) {
+  if (source === 'cache') return '本地缓存'
+  if (source === 'tencent') return '腾讯'
+  if (source === 'akshare') return '东方财富'
+  return source || '-'
+}
+
 // profile 缺失监管/周期对象时整块不渲染
 const regulation = computed(() => props.profile?.regulation || null)
 const cycle = computed(() => props.profile?.cycle || null)
@@ -107,7 +114,7 @@ const regulationTitle = computed(() => {
       <template v-else-if="chartMode === 'timeshare'">
         <span>分时 {{ timeshareData?.date || '-' }}</span>
         <span>
-          数据源 {{ timeshareFallback ? '盘中3分钟回退' : '真实1分钟' }}
+          数据源 {{ timeshareFallback ? '盘中3分钟回退' : minuteSource(timeshareData?.source) }}
         </span>
         <span v-if="timeshareFallback">3 分钟 K {{ intradayBars.length }} 根 · {{ intradayBarsDate || '-' }}</span>
         <span v-else>1 分钟 K {{ (timeshareData?.bars || []).length }} 根</span>
@@ -119,7 +126,7 @@ const regulationTitle = computed(() => {
       </template>
       <template v-else>
         <span>分钟 {{ minutesData?.date || '-' }} · {{ minutePeriod }} 分钟</span>
-        <span>数据源 {{ minutesData?.source === 'akshare' ? '真实分钟' : '缓存' }}</span>
+        <span>数据源 {{ minuteSource(minutesData?.source) }}</span>
         <span>K线 {{ minuteRows.length }} 根</span>
         <span v-if="minutesLoading">分钟 K 加载中…</span>
         <span v-if="minutesData?.reason" class="muted">{{ minutesData.reason }}</span>

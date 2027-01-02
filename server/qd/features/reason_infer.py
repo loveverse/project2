@@ -440,7 +440,7 @@ def backfill_reasons(
             (start_s, end_s),
         )
         membership = db.query(
-            "SELECT code, theme_code, theme_name, source, is_primary, as_of FROM stock_theme_membership"
+            "SELECT code, theme_code, theme_name, source, is_primary, as_of FROM active_theme_membership"
         )
     except Exception as exc:  # noqa: BLE001 - 记录错误而不是让命令整体失败
         log.warning("读取特征/概念成分失败: %s", exc)

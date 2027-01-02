@@ -6,6 +6,7 @@ import hashlib
 import re
 from pathlib import Path
 
+import httpx
 import pandas as pd
 
 from qd.logging import get_logger
@@ -107,6 +108,75 @@ def _write_cache(path: Path, frame: pd.DataFrame) -> None:
 
 
 @retry(times=3, delay=0.5)
+def _fetch_page(client: httpx.Client, page: int) -> dict:
+    response = client.get(
+        "https://datacenter-web.eastmoney.com/api/data/v1/get",
+        params={
+            "reportName": "RPT_F10_CORETHEME_BOARDTYPE",
+            "columns": (
+                "SECURITY_CODE,SECURITY_NAME_ABBR,NEW_BOARD_CODE,BOARD_NAME,"
+                "BOARD_TYPE,SELECTED_BOARD_REASON"
+            ),
+            "filter": '(IS_HIDE="0")',
+            "sortColumns": "NEW_BOARD_CODE,SECURITY_CODE",
+            "sortTypes": "1,1",
+            "pageSize": 5000, "pageNumber": page,
+        },
+    )
+    response.raise_for_status()
+    result = response.json().get("result") or {}
+    if not result.get("data") or not result.get("pages") or not result.get("count"):
+        raise ValueError(f"东财所属板块第 {page} 页为空")
+    return result
+
+
+def concept_snapshot(cache_dir: str | Path | None = None, force: bool = False) -> pd.DataFrame:
+    """一次拉取东财 F10 所属板块，避免数百次逐板块请求及跨页重复、漏股。"""
+    path = _cache_file(cache_dir, f"f10_{now_cn().date():%Y%m%d}")
+    cached = _read_cache(path, force)
+    columns = MEMBER_COLS + ["reason"]
+    if cached is not None and set(columns).issubset(cached):
+        return cached[columns]
+
+    with httpx.Client(timeout=12) as client:
+        first = _fetch_page(client, 1)
+        rows = list(first["data"])
+        for page in range(2, first["pages"] + 1):
+            result = _fetch_page(client, page)
+            if result["count"] != first["count"] or result["pages"] != first["pages"]:
+                raise ValueError("东财所属板块分页期间总数变化，请稍后重试")
+            rows.extend(result["data"])
+
+    frame = pd.DataFrame(rows)
+    if len(frame) != first["count"]:
+        raise ValueError("东财所属板块数据不完整")
+    # 东财 F10 的行业和地域分别标作“行业”和“板块”，概念的 BOARD_TYPE 为空。
+    frame = frame.loc[frame["BOARD_TYPE"].isna()].rename(columns={
+        "SECURITY_CODE": "code", "SECURITY_NAME_ABBR": "name",
+        "NEW_BOARD_CODE": "theme_code", "BOARD_NAME": "theme_name",
+        "SELECTED_BOARD_REASON": "reason",
+    })
+    # F10 偶尔包含 A19082 这类非交易代码，不能当成 A 股行情代码。
+    frame = frame.loc[~frame["code"].str.fullmatch(r"A[0-9]{5}", na=False)].copy()
+    frame["theme_name"] = _text(frame["theme_name"])
+    if frame.empty or frame.duplicated(["theme_code", "code"]).any():
+        raise ValueError("东财概念成分为空或重复")
+    if (
+        not frame["code"].str.fullmatch(r"[0-9]{6}", na=False).all()
+        or not frame["theme_code"].str.fullmatch(r"BK[0-9]+", na=False).all()
+        or frame["theme_name"].eq("").any()
+        or frame.groupby("theme_code")["theme_name"].nunique().gt(1).any()
+    ):
+        raise ValueError("东财板块代码与名称缺失或不一致")
+    frame["source"] = "eastmoney"
+    if "reason" not in frame:
+        frame["reason"] = None
+    frame = frame[columns].reset_index(drop=True)
+    _write_cache(path, frame)
+    return frame
+
+
+@retry(times=3, delay=0.5)
 def _fetch_list(ak) -> pd.DataFrame:
     return ak.stock_board_concept_name_em()
 
@@ -133,6 +203,10 @@ def concept_list(
     force: bool = False,
 ) -> pd.DataFrame:
     """概念板块列表：theme_code(BKxxxx) / theme_name / source / member_count。"""
+    if ak is None:
+        snapshot = concept_snapshot(cache_dir, force)
+        return snapshot.groupby(["theme_code", "theme_name", "source"]).size().reset_index(name="member_count")
+
     path = _cache_file(cache_dir, f"boards_{now_cn().date():%Y%m%d}")
     cached = _read_cache(path, force)
     if cached is not None:
@@ -174,6 +248,11 @@ def concept_members(
     force: bool = False,
 ) -> pd.DataFrame:
     """板块当前成分：code / name / theme_code / theme_name / source。"""
+    if ak is None:
+        snapshot = concept_snapshot(cache_dir, force)
+        mask = snapshot["theme_code"].eq(theme_code) if theme_code else snapshot["theme_name"].eq(theme_name)
+        return snapshot.loc[mask].reset_index(drop=True)
+
     empty = pd.DataFrame(columns=MEMBER_COLS)
     key = _safe_key(theme_code or theme_name)
     path = _cache_file(cache_dir, f"members_{key}_{now_cn().date():%Y%m%d}")

@@ -87,8 +87,10 @@ def parse_rows(rows: list, code: str) -> pd.DataFrame:
     if not records:
         return _empty()
     frame = pd.DataFrame(records).sort_values("ts").reset_index(drop=True)
-    cumulative_volume = frame["volume"].cumsum()
-    cumulative_amount = frame["amount"].cumsum()
+    # 320 根通常跨两个交易日，昨日尾盘不能计入今日均价。
+    sessions = frame.groupby(frame["ts"].str[:10])
+    cumulative_volume = sessions["volume"].cumsum()
+    cumulative_amount = sessions["amount"].cumsum()
     frame["avg_price"] = [
         amount / volume if volume > 0 else close
         for amount, volume, close in zip(cumulative_amount, cumulative_volume, frame["close"])
@@ -114,7 +116,9 @@ def _request(host: str, symbol: str, count: int, timeout: float) -> list:
     return rows
 
 
-def minute_bars(code: str, count: int = 320, timeout: float = 20.0) -> pd.DataFrame:
+def minute_bars(
+    code: str, count: int = 320, timeout: float = 20.0, *, wait_for_host: bool = True
+) -> pd.DataFrame:
     """拉取最近 ``count`` 根 1 分钟线；北交所、无数据或全部主机不可用时返回空表。"""
     code = normalize_code(code)
     symbol = _symbol(code)
@@ -127,6 +131,8 @@ def minute_bars(code: str, count: int = 320, timeout: float = 20.0) -> pd.DataFr
         now = time.time()
         available = [host for host in _HOSTS if _DOWN_UNTIL.get(host, 0.0) <= now]
         if not available:
+            if not wait_for_host:
+                break
             wait = min(_DOWN_UNTIL.values()) - now
             time.sleep(max(1.0, min(wait, 30.0)))
             continue
@@ -136,6 +142,8 @@ def minute_bars(code: str, count: int = 320, timeout: float = 20.0) -> pd.DataFr
             except Exception as exc:  # noqa: BLE001 - 单主机失败换下一个
                 _DOWN_UNTIL[host] = time.time() + _COOLDOWN_SECONDS
                 errors.append(f"{host}: {type(exc).__name__}: {exc}")
+        if not wait_for_host:
+            break
         time.sleep(0.2)
     log.warning("腾讯分钟线失败 %s: %s", code, "; ".join(errors[-3:]))
     return _empty()

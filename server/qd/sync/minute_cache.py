@@ -9,6 +9,7 @@ import pandas as pd
 from qd.config import load_config
 from qd.logging import get_logger
 from qd.providers import minute as minute_provider
+from qd.providers import tencent_minute
 from qd.store.db import Database
 from qd.sync.intraday_sync import market_status
 from qd.utils.calendar import now_cn
@@ -125,7 +126,7 @@ def _normalize_frame(frame: pd.DataFrame, date: str) -> pd.DataFrame:
         if col not in out.columns:
             out[col] = 0.0
         out[col] = pd.to_numeric(out[col], errors="coerce").fillna(0.0)
-    return out[MINUTE_COLS].reset_index(drop=True)
+    return out[MINUTE_COLS].drop_duplicates("ts", keep="last").sort_values("ts").reset_index(drop=True)
 
 
 def _fetch(
@@ -135,10 +136,10 @@ def _fetch(
         day = dt.date.fromisoformat(date)
     except ValueError:
         return pd.DataFrame(columns=MINUTE_COLS)
-    if period <= 1:
+    if days == 1:
         start = f"{date} 09:30:00"
     else:
-        start_day = (day - dt.timedelta(days=max(5, days * 2))).isoformat()
+        start_day = (day - dt.timedelta(days=days * 2)).isoformat()
         start = f"{start_day} 09:30:00"
     end = f"{date} 15:00:00"
     try:
@@ -146,7 +147,9 @@ def _fetch(
     except Exception as exc:  # noqa: BLE001 - 数据源异常降级到缓存
         log.warning("分钟线拉取失败 %s: %s", code, exc)
         return pd.DataFrame(columns=MINUTE_COLS)
-    return _normalize_frame(frame, date)
+    frame = _normalize_frame(frame, date)
+    # 部分数据源按最近交易日返回，不能把前一天的分钟点拼到当天分时。
+    return frame[frame["ts"].str[:10] >= start[:10]]
 
 
 def _upsert(db: Database, code: str, period: int, frame: pd.DataFrame) -> None:
@@ -155,8 +158,23 @@ def _upsert(db: Database, code: str, period: int, frame: pd.DataFrame) -> None:
     out = frame.copy()
     out["code"] = code
     out["period"] = int(period)
-    out["source"] = "akshare"
+    if "source" not in out:
+        out["source"] = "akshare"
     db.upsert("stock_minute_bars", out[MINUTE_DB_COLS], MINUTE_DB_COLS)
+
+
+def _supplement_minutes(code: str, date: str, fresh: pd.DataFrame, cached: pd.DataFrame) -> pd.DataFrame:
+    """仅用腾讯当日分钟线补缺，保留主源已有的真实成交额。"""
+    fallback = tencent_minute.minute_bars(code, timeout=3.0, wait_for_host=False)
+    extra = _normalize_frame(fallback, date)
+    extra = extra[(extra["ts"].str[:10] == date) & ~extra["ts"].isin(fresh["ts"])]
+    if not cached.empty:
+        original = cached.loc[cached["source"] == "akshare", "ts"]
+        extra = extra[~extra["ts"].isin(original)]
+    if extra.empty:
+        return fresh
+    extra = extra.assign(source="tencent_live")
+    return extra if fresh.empty else pd.concat([fresh, extra], ignore_index=True).sort_values("ts")
 
 
 def _cleanup(db: Database, date: str) -> None:
@@ -206,22 +224,55 @@ def load_minutes(
         return result
 
     cached = _read_cache(db, code, date, period, days)
-    refresh = date == now_cn().date().isoformat() and market_status(db) == "交易中"
-
-    if refresh or cached.empty:
-        frame = _fetch(code, date, period, days, provider)
-        if not frame.empty:
-            _upsert(db, code, period, frame)
-            _cleanup(db, date)
-            result.update(available=True, rows=_row_dicts(frame), source="akshare")
-            return result
-        if not cached.empty:
-            result.update(available=True, rows=_row_dicts(cached), source="cache")
-            return result
-        result["reason"] = NO_MINUTE_REASON
+    now = now_cn()
+    status = market_status(db) if date == now.date().isoformat() else ""
+    # 午休和收盘前最后一次轮询往往早于最后一根 K 线，补至该时段末尾后复用缓存。
+    end = {"午间休市": "11:30", "已收盘": "15:00"}.get(status)
+    latest = "" if cached.empty else str(cached.iloc[-1]["ts"])[:16]
+    refresh = status == "交易中" or (end is not None and latest < f"{date} {end}")
+    if days == 1 and status == "集合竞价" and cached.empty:
+        result["reason"] = "连续竞价尚未开始"
         return result
 
-    result.update(available=True, rows=_row_dicts(cached), source="cache")
+    frame = cached
+    source = "cache"
+    notes = []
+    if refresh or cached.empty:
+        fresh = _fetch(code, date, period, days, provider).assign(source="akshare")
+        # 允许一分钟线发布有两分钟延迟，午休和收盘时则核对最后一根。
+        due = end or (now - dt.timedelta(minutes=2)).strftime("%H:%M")
+        if "11:30" < due < "13:00":
+            due = "11:30"
+        target = f"{date} {due}" if refresh and period == 1 and days == 1 else ""
+        if target and provider is minute_provider and (fresh.empty or str(fresh.iloc[-1]["ts"]) < target):
+            fresh = _supplement_minutes(code, date, fresh, cached)
+        if not fresh.empty:
+            # 供应商可能在 14:59:30 就返回以 15:00 标记的未完成柱。
+            # 实时图可以展示它，但不能让它阻止午休或收盘后的最后一次补查。
+            complete = fresh[fresh["ts"] <= now.strftime("%Y-%m-%d %H:%M:%S")] if refresh else fresh
+            _upsert(db, code, period, complete)
+            _cleanup(db, date)
+            source = fresh.iloc[-1]["source"]
+            newest = str(fresh.iloc[-1]["ts"])[:16]
+            if newest < latest:
+                notes.append(f"上游数据较旧，已保留截至 {latest} 的缓存")
+            elif newest < target or (end and newest < f"{date} {end}") or (refresh and newest[:10] < date):
+                notes.append(f"分钟数据暂时只到 {newest}")
+            # 增量或延迟响应只覆盖同一时间点，保留缓存里的其余分钟。
+            frame = fresh
+            if not cached.empty:
+                frame = pd.concat([cached, frame]).drop_duplicates("ts", keep="last").sort_values("ts")
+        elif not cached.empty:
+            source = "cache"
+            notes.append(f"本次未获取到行情，显示截至 {latest} 的缓存")
+        else:
+            result["reason"] = NO_MINUTE_REASON
+            return result
+
+    if frame["source"].isin(["tencent_live", "tencent"]).any():
+        notes.append("腾讯分时的成交额和均价为估算值")
+    result.update(available=True, rows=_row_dicts(frame), source="tencent" if source == "tencent_live" else source,
+                  reason="，".join(notes))
     return result
 
 
@@ -234,8 +285,8 @@ def _preclose(db: Database, code: str, date: str) -> float:
             value = _number(row.iloc[0]["preclose"])
             if value > 0:
                 return value
-    except Exception:  # noqa: BLE001 - 缺表时回退历史收盘
-        pass
+    except Exception as exc:  # noqa: BLE001 - 缺表时回退历史收盘
+        log.debug("读取昨收失败: %s", exc)
     try:
         row = db.query(
             "SELECT close FROM daily_bars WHERE code = ? AND date < ? "
@@ -246,8 +297,8 @@ def _preclose(db: Database, code: str, date: str) -> float:
             value = _number(row.iloc[0]["close"])
             if value > 0:
                 return value
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        log.debug("读取历史收盘失败: %s", exc)
     return 0.0
 
 
@@ -262,29 +313,18 @@ def _default_intraday_date(db: Database, code: str) -> str:
     # 集合竞价/交易中/午休/已收盘都说明今天是有效交易日，直接看今日分时。
     if status in ("集合竞价", "交易中", "午间休市", "已收盘"):
         return today
-    try:
-        hit = db.query(
-            "SELECT COUNT(*) AS n FROM stock_minute_bars WHERE code = ? AND ts LIKE ? || '%'",
-            (code, today),
-        )
-        if not hit.empty and int(hit.iloc[0]["n"] or 0) > 0:
-            return today
-    except Exception:  # noqa: BLE001
-        pass
-    for table, column in (("stock_minute_bars", "ts"), ("stock_auction_bars", "date")):
+    latest = ""
+    for table, column in (("stock_minute_bars", "ts"), ("stock_auction_bars", "date"), ("daily_bars", "date")):
         try:
-            row = db.query(f"SELECT MAX({column}) AS value FROM {table} WHERE code = ?", (code,))
-            if not row.empty and _text(row.iloc[0]["value"]):
-                return _text(row.iloc[0]["value"])[:10]
-        except Exception:  # noqa: BLE001 - 缺表则继续回退
-            continue
-    try:
-        row = db.query("SELECT MAX(date) AS date FROM daily_bars WHERE code = ?", (code,))
-        if not row.empty and _text(row.iloc[0]["date"]):
-            return _text(row.iloc[0]["date"])[:10]
-    except Exception:  # noqa: BLE001
-        pass
-    return today
+            row = db.query(
+                f"SELECT MAX({column}) AS value FROM {table} WHERE code = ? AND {column} <= ?",
+                (code, today + " 23:59:59"),
+            )
+            if not row.empty:
+                latest = max(latest, _text(row.iloc[0]["value"])[:10])
+        except Exception as exc:  # noqa: BLE001 - 缺表则继续回退
+            log.debug("读取 %s 最新日期失败: %s", table, exc)
+    return latest or today
 
 
 def _empty_summary() -> dict:
@@ -372,29 +412,25 @@ def _open_auction(db: Database, code: str, date: str, provider) -> dict:
         "label": "早盘集合竞价", "start": "09:15", "end": "09:25",
         "available": False, "reason": "", "points": [],
     }
-    if date == today:
-        frame = pd.DataFrame(columns=AUCTION_COLS)
+    cached = _read_open_auction(db, code, date)
+    # 收盘归档可能只有一个 09:25 结果，仍需尝试获取当日完整路径。
+    complete = len(cached) > 1 and "09:25" in cached["ts"].map(_hhmm).values
+    if date == today and not complete:
         try:
             frame = provider.premarket_path(code)
+            if frame is not None and not frame.empty:
+                ts = frame["ts"].astype(str)
+                frame = frame[(ts.str.len() < 16) | ts.str.startswith(date)]
         except Exception as exc:  # noqa: BLE001 - 竞价接口异常按无数据展示
             log.warning("早盘竞价拉取失败 %s: %s", code, exc)
+            frame = None
         if frame is not None and not frame.empty:
             _upsert_open_auction(db, code, date, frame)
-            block.update(available=True, points=_auction_points(frame))
-            return block
-        # 数据源不可用时回退收盘归档（全市场归档任务会写入 09:25 竞价结果）
-        cached = _read_open_auction(db, code, date)
-        if not cached.empty:
-            block.update(available=True, points=_auction_points(cached))
-            return block
-        block["reason"] = NO_OPEN_AUCTION_REASON
-        return block
-
-    frame = _read_open_auction(db, code, date)
-    if frame.empty:
-        block["reason"] = HISTORY_OPEN_AUCTION_REASON
+            cached = frame if cached.empty else pd.concat([cached, frame]).drop_duplicates("ts", keep="last")
+    if cached.empty:
+        block["reason"] = NO_OPEN_AUCTION_REASON if date == today else HISTORY_OPEN_AUCTION_REASON
     else:
-        block.update(available=True, points=_auction_points(frame))
+        block.update(available=True, points=_auction_points(cached))
     return block
 
 

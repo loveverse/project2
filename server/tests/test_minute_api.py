@@ -125,7 +125,7 @@ def test_today_trading_forces_refetch(tmp_db, monkeypatch):
 
     def fake_minutes(code, start, end, period):
         calls.append(1)
-        return _frame(["2024-01-02 09:31:00"], [10.0])
+        return _frame(["2024-01-02 10:00:00"], [10.0])
 
     monkeypatch.setattr(minute_cache.minute_provider, "minute_bars", fake_minutes)
     load_minutes(tmp_db, "600000", "2024-01-02", period=1)
@@ -222,3 +222,159 @@ def test_intraday_auction_close_and_history_fallback(tmp_db):
     assert open_block["available"] is True
     assert [point["ts"] for point in open_block["points"]] == ["09:15", "09:20"]
     assert open_block["label"] == "早盘集合竞价"
+
+
+@pytest.mark.parametrize(
+    ("status", "period", "before", "end"),
+    [
+        ("午间休市", 1, "2024-01-02 11:28:00", "2024-01-02 11:30:00"),
+        ("已收盘", 1, "2024-01-02 14:58:00", "2024-01-02 15:00:00"),
+        ("已收盘", 5, "2023-12-29 15:00:00", "2024-01-02 15:00:00"),
+    ],
+)
+def test_session_end_repairs_missing_tail_once(tmp_db, monkeypatch, status, period, before, end):
+    fixed = dt.datetime(2024, 1, 2, 12 if status == "午间休市" else 16)
+    monkeypatch.setattr(minute_cache, "now_cn", lambda: fixed)
+    monkeypatch.setattr(minute_cache, "market_status", lambda db: status)
+    minute_cache._upsert(tmp_db, "600000", period, _frame([before], [10.0]))
+    calls = []
+
+    def fetch(*args):
+        calls.append(args)
+        return _frame([end], [10.5])
+
+    provider = SimpleNamespace(minute_bars=fetch)
+    for _ in range(2):
+        result = load_minutes(tmp_db, "600000", "2024-01-02", period=period,
+                              days=5 if period > 1 else 1, provider=provider)
+        assert [row["ts"] for row in result["rows"]] == [before, end]
+    assert len(calls) == 1
+
+
+def test_partial_intraday_responses_preserve_cached_minutes(tmp_db, monkeypatch):
+    monkeypatch.setattr(minute_cache, "now_cn", lambda: dt.datetime(2024, 1, 2, 10))
+    monkeypatch.setattr(minute_cache, "market_status", lambda db: "交易中")
+    minute_cache._upsert(tmp_db, "600000", 1, _frame(
+        ["2024-01-02 09:31:00", "2024-01-02 09:32:00", "2024-01-02 10:00:00"],
+        [10.0, 10.1, 10.4],
+    ))
+    provider = SimpleNamespace(
+        minute_bars=lambda *args: _frame(
+            ["2024-01-01 15:00:00", "2024-01-02 09:33:00", "2024-01-02 09:32:00"],
+            [9.9, 10.3, 10.2],
+        ),
+        premarket_path=lambda code: pd.DataFrame(),
+    )
+    for _ in range(2):
+        result = load_intraday(tmp_db, "600000", provider=provider)
+        assert [row["ts"] for row in result["bars"]] == ["09:31", "09:32", "09:33", "10:00"]
+        assert result["bars"][1]["price"] == 10.2
+        assert result["summary"]["last"] == 10.4
+        assert "缓存" in result["reason"] and "10:00" in result["reason"]
+        provider.minute_bars = lambda *args: pd.DataFrame()
+
+
+def test_closed_market_uses_latest_actual_stock_date(tmp_db, monkeypatch):
+    monkeypatch.setattr(minute_cache, "now_cn", lambda: dt.datetime(2024, 1, 6, 10))
+    monkeypatch.setattr(minute_cache, "market_status", lambda db: "休市")
+    minute_cache._upsert(tmp_db, "600000", 1, _frame(["2024-01-03 15:00:00"], [10.1]))
+    tmp_db.upsert("daily_bars", pd.DataFrame([
+        {"code": "600000", "date": day, "close": 10.0}
+        for day in ("2024-01-05", "2024-01-08")
+    ]), ["code", "date", "close"])
+    provider = SimpleNamespace(minute_bars=lambda *args: _frame(["2024-01-05 15:00:00"], [10.3]))
+    result = load_intraday(tmp_db, "600000", provider=provider)
+    assert result["date"] == "2024-01-05"
+    assert result["summary"]["last"] == 10.3
+
+
+def test_auction_only_skips_continuous_quotes_and_reuses_completed_path(tmp_db, monkeypatch):
+    monkeypatch.setattr(minute_cache, "now_cn", lambda: dt.datetime(2024, 1, 2, 9, 26))
+    monkeypatch.setattr(minute_cache, "market_status", lambda db: "集合竞价")
+    calls = []
+
+    def auction(code):
+        calls.append(code)
+        return pd.DataFrame([
+            {"ts": ts, "price": 10.0, "volume": 1000, "amount": 10000}
+            for ts in ("2023-12-29 09:25:00", "2024-01-02 09:20:00", "2024-01-02 09:25:00")
+        ])
+
+    provider = SimpleNamespace(
+        minute_bars=lambda *args: pytest.fail("竞价阶段没有连续交易分钟线"),
+        premarket_path=auction,
+    )
+    for _ in range(2):
+        result = load_intraday(tmp_db, "600000", provider=provider)
+        assert not result["bars"]
+        assert [item["ts"] for item in result["auction"]["open"]["points"]] == ["09:20", "09:25"]
+    assert calls == ["600000"]
+
+
+def test_live_minutes_use_tencent_when_eastmoney_fails(tmp_db, monkeypatch):
+    from qd.providers import tencent_minute
+
+    monkeypatch.setattr(minute_cache, "now_cn", lambda: dt.datetime(2024, 1, 2, 10))
+    monkeypatch.setattr(minute_cache, "market_status", lambda db: "交易中")
+    monkeypatch.setattr(minute_provider, "minute_bars", lambda *args: pd.DataFrame())
+    minute_cache._upsert(tmp_db, "600000", 1, _frame(["2024-01-02 09:31:00"], [10.0]))
+    rows = [
+        ["202401011500", 1, 1, 1, 1, 200],
+        ["202401020931", 10, 10.1, 10.1, 10, 100],
+        ["202401020932", 10.1, 10.3, 10.3, 10.1, 100],
+    ]
+    monkeypatch.setattr(tencent_minute, "minute_bars", lambda code, **kw: tencent_minute.parse_rows(rows, code))
+    result = load_minutes(tmp_db, "600000", "2024-01-02")
+    assert result["source"] == "tencent"
+    assert "估算" in result["reason"]
+    assert [row["close"] for row in result["rows"]] == [10.0, 10.3]
+    assert result["rows"][-1]["avg_price"] == pytest.approx(10.2)
+    stored = tmp_db.query("SELECT source FROM stock_minute_bars ORDER BY ts")
+    assert stored["source"].tolist() == ["akshare", "tencent_live"]
+    monkeypatch.setattr(minute_provider, "minute_bars", lambda *args: _frame(["2024-01-02 09:32:00"], [10.4]))
+    recovered = load_minutes(tmp_db, "600000", "2024-01-02")
+    assert recovered["source"] == "akshare"
+    assert "估算" not in recovered["reason"]
+    assert recovered["rows"][-1]["close"] == 10.4
+
+
+def test_lagging_minutes_fill_missing_tail_without_replacing_actual_amounts(tmp_db, monkeypatch):
+    monkeypatch.setattr(minute_cache, "now_cn", lambda: dt.datetime(2024, 1, 2, 10))
+    monkeypatch.setattr(minute_cache, "market_status", lambda db: "交易中")
+    times = ["2024-01-02 09:50:00", "2024-01-02 09:59:00"]
+    monkeypatch.setattr(minute_provider, "minute_bars", lambda *args: _frame(times[:1], [10.1]))
+    monkeypatch.setattr(minute_cache.tencent_minute, "minute_bars",
+                        lambda *a, **kw: _frame(times, [10.2, 10.5], amounts=[12, 15]))
+    result = load_minutes(tmp_db, "600000", "2024-01-02")
+    assert [r["amount"] for r in result["rows"]] == [1e6, 15]
+    assert "估算" in result["reason"]
+    assert tmp_db.query("SELECT source FROM stock_minute_bars ORDER BY ts")["source"].tolist() == [
+        "akshare", "tencent_live",
+    ]
+
+
+def test_auction_merges_incremental_points(tmp_db, monkeypatch):
+    monkeypatch.setattr(minute_cache, "now_cn", lambda: dt.datetime(2024, 1, 2, 9, 26))
+    updates = iter(["2024-01-02 09:20:00", "2024-01-02 09:25:00"])
+    provider = SimpleNamespace(premarket_path=lambda code: pd.DataFrame([
+        {"ts": next(updates), "price": 10, "volume": 50, "amount": 500},
+    ]))
+    for expected in (["09:20"], ["09:20", "09:25"], ["09:20", "09:25"]):
+        block = minute_cache._open_auction(tmp_db, "600000", "2024-01-02", provider)
+        assert [point["ts"] for point in block["points"]] == expected
+
+
+@pytest.mark.parametrize(("hour", "minute", "status"), [(11, 30, "午间休市"), (15, 0, "已收盘")])
+def test_forming_last_bar_cannot_freeze_the_close(tmp_db, monkeypatch, hour, minute, status):
+    end = dt.datetime(2024, 1, 2, hour, minute)
+    now = end - dt.timedelta(seconds=30)
+    monkeypatch.setattr(minute_cache, "now_cn", lambda: now)
+    monkeypatch.setattr(minute_cache, "market_status", lambda db: "交易中" if now < end else status)
+    prices = iter([10.1, 10.3])
+    provider = SimpleNamespace(minute_bars=lambda *args: _frame([str(end)], [next(prices)]))
+    live = load_minutes(tmp_db, "600000", "2024-01-02", provider=provider)
+    assert live["rows"][-1]["close"] == 10.1
+    now = end + dt.timedelta(seconds=30)
+    for _ in range(2):
+        final = load_minutes(tmp_db, "600000", "2024-01-02", provider=provider)
+        assert final["rows"][-1]["close"] == 10.3

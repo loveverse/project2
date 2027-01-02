@@ -1,4 +1,4 @@
-import { formatDate, formatTime } from '../../../format'
+import { formatTime } from '../../../format'
 import { BOARD_LABELS, SIGNAL_COLORS } from '../constants'
 
 export function signalColor(type: string, side: 'buy' | 'sell') {
@@ -15,8 +15,10 @@ export function cleanNum(value: any): number | null {
   return Number.isFinite(n) ? n : null
 }
 
+// 与后端交易日保持一致，浏览器本地时区可能仍在前一天。
+const exchangeDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' })
 export function todayIso() {
-  return formatDate(new Date())
+  return exchangeDate.format(new Date())
 }
 
 export function sma(values: (number | null)[], windowSize: number): (number | null)[] {

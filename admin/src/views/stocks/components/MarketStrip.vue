@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../../../api'
-import { formatDate, formatTime, money, num, pctNum, trendClass } from '../../../format'
+import { todayIso } from '../chart/utils'
+import { formatDate, formatTime, formatMonthDayTime, money, num, pctNum, trendClass } from '../../../format'
 
 defineProps<{ activeCode?: string; compact?: boolean }>()
 const emit = defineEmits<{
   (e: 'update:marketTrading', value: boolean): void
+  (e: 'update:marketTs', value: string): void
   (e: 'initial-index', idx: any): void
   (e: 'select-index', idx: any): void
 }>()
@@ -16,14 +18,28 @@ const marketCycleError = ref('')
 const marketIntradayError = ref('')
 const marketStatus = computed(() => String(marketIntraday.value?.market_status || ''))
 const marketTrading = computed(() => marketStatus.value === '交易中' || marketStatus.value === '集合竞价')
-const marketTime = computed(() =>
-  formatTime(marketIntraday.value?.ts, '') || formatDate(marketCycle.value?.date, '')
-)
+const marketTime = computed(() => {
+  const ts = marketIntraday.value?.ts
+  if (!ts) return formatDate(marketCycle.value?.date, '')
+  return formatDate(ts) === todayIso() ? formatTime(ts) : formatMonthDayTime(ts)
+})
 const marketIndices = computed(() => (Array.isArray(marketCycle.value?.indices) ? marketCycle.value.indices : []))
 const marketMetrics = computed(() => marketCycle.value?.metrics || {})
 const intradayMarket = computed(() => marketIntraday.value?.market || {})
+const quoteWarning = computed(() => {
+  if (marketIntraday.value.stale) return '行情延迟'
+  if (marketIntraday.value.partial) return '行情不全'
+  return ''
+})
+const coverage = computed(() => {
+  const { quote_count, missing, repaired } = intradayMarket.value
+  if (!quote_count) return '数据时间'
+  return `有效报价 ${quote_count} 只 · 补查成功 ${repaired} 只 · 股票池内无有效报价 ${missing} 只（可能含停牌）`
+})
 let marketTimer: number | undefined
-let marketLoaded = false
+let initialized = false
+let loading = false
+let disposed = false
 const trends = ref<Record<string, string>>({})
 
 // 迷你图使用近期日线收盘价，独立于盘中报价轮询。
@@ -45,44 +61,51 @@ async function loadTrend(code: string) {
 }
 
 async function loadMarket() {
+  if (loading || document.hidden || disposed) return
+  loading = true
+  window.clearTimeout(marketTimer)
+  const signal = AbortSignal.timeout(30_000)
   const [cycleResult, statusResult] = await Promise.allSettled([
-    api.get('/api/market/cycle'),
-    api.get('/api/intraday/status')
+    api.get('/api/market/cycle', signal),
+    api.get('/api/intraday/status', signal)
   ])
+  loading = false
+  if (disposed) return
   if (cycleResult.status === 'fulfilled') {
     marketCycle.value = cycleResult.value || {}
     marketCycleError.value = ''
   } else {
-    marketCycle.value = {}
     marketCycleError.value = cycleResult.reason?.message || '指数加载失败'
   }
   if (statusResult.status === 'fulfilled') {
     marketIntraday.value = statusResult.value || {}
     marketIntradayError.value = ''
   } else {
-    marketIntraday.value = {}
     marketIntradayError.value = statusResult.reason?.message || '盘中状态加载失败'
   }
-  if (!marketLoaded && marketIndices.value.length) {
+  if (!initialized && marketIndices.value.length) {
+    initialized = true
     const indices = marketIndices.value
     emit('initial-index', indices.find((idx: any) => idx.code === 'sh000001') || indices[0])
     for (const idx of indices) void loadTrend(idx.code)
   }
-  marketLoaded = true
+  // 休市时仍向后端确认交易状态，避免午休或跨日后永远停在上一轮。
+  const retry = marketIntradayError.value || marketCycleError.value
+  marketTimer = window.setTimeout(loadMarket, marketTrading.value || retry ? 20_000 : 60_000)
 }
 
+watch(() => marketIntradayError.value ? '' : marketIntraday.value.ts, (ts) => emit('update:marketTs', ts || ''))
 watch(marketTrading, (value) => emit('update:marketTrading', value), { immediate: true })
 
 onMounted(() => {
   void loadMarket()
-  // 交易时段每 20 秒刷新市场条；休市后首次加载完成即停止自动请求。
-  marketTimer = window.setInterval(() => {
-    if (marketTrading.value || !marketLoaded) void loadMarket()
-  }, 20_000)
+  document.addEventListener('visibilitychange', loadMarket)
 })
 
 onBeforeUnmount(() => {
-  if (marketTimer) window.clearInterval(marketTimer)
+  disposed = true
+  window.clearTimeout(marketTimer)
+  document.removeEventListener('visibilitychange', loadMarket)
 })
 </script>
 
@@ -90,11 +113,12 @@ onBeforeUnmount(() => {
   <div class="market-strip" :class="{ compact }">
     <button
       class="market-index"
+      :class="{ muted: marketCycleError }"
       v-for="idx in marketIndices"
       :key="idx.code"
       :aria-pressed="idx.code === activeCode"
       @click="emit('select-index', idx)"
-      :title="`查看${idx.name || idx.code} K线`"
+      :title="marketCycleError ? `指数刷新失败，正在重试 · ${marketCycleError}` : `查看${idx.name || idx.code} K线`"
     >
       <span class="market-index-name">{{ idx.name || idx.code }}</span>
       <span class="market-index-close">{{ num(idx.close, 2) }}</span>
@@ -129,13 +153,17 @@ onBeforeUnmount(() => {
       <span class="v">{{ marketCycleError && marketIntradayError ? '暂无数据' : money(intradayMarket.total_amount ?? marketMetrics.total_amount) }}</span>
     </div>
     <div class="market-stat status">
-      <span class="k" :class="{ live: marketTrading }">{{ marketStatus || (marketIntradayError ? '暂无数据' : '休市') }}</span>
-      <span class="v" title="数据时间">{{ marketTime || (marketCycleError && marketIntradayError ? '暂无数据' : '-') }}</span>
+      <span class="k" :class="{ live: marketTrading && !marketIntradayError && !quoteWarning, delayed: !!quoteWarning }"
+        :title="marketIntradayError || marketCycleError || coverage">
+        {{ marketIntradayError ? '状态重试中' : quoteWarning || marketStatus || '休市' }}
+      </span>
+      <span class="v" :title="coverage">{{ marketTime || (marketCycleError && marketIntradayError ? '暂无数据' : '-') }}</span>
     </div>
   </div>
 </template>
 
 <style scoped lang="less">
+.market-stat.status .k.delayed { color: #fde68a; }
 .market-strip {
   flex: none;
   scrollbar-width: none;

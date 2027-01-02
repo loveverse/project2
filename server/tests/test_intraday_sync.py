@@ -494,3 +494,161 @@ def test_verify_close_complete_incomplete_and_retry(tmp_db, monkeypatch):
     assert calls == ["sync_daily", "build_features", "make_plan"]
     assert retried["ok"] is False  # 假同步未补数据
     assert json.loads(tmp_db.get_state(f"close_complete_{DAY}"))["retried"] is True
+
+
+def test_quiet_stock_keeps_updating_between_full_ticks(tmp_db, monkeypatch):
+    from qd.features.core_roles import _intraday_feature_rows
+    from qd.features.theme_bars import _intraday_rows
+
+    frame = pd.DataFrame([
+        _snap_row(str(600000 + i), "普通股", 10, 10.01, amount=1e8 - i)
+        for i in range(201)
+    ])
+    code = "600200"
+    _patch_snapshot(monkeypatch, frame)
+    cfg = load_config()
+    intraday_sync.sync_intraday_snapshot(tmp_db, cfg, ts=f"{DAY} 10:00:00", force=True)
+    frame.loc[200, ["close", "high", "volume", "amount"]] = [10.1, 10.2, 1e6 + 80, 1e8 - 199.5]
+    result = intraday_sync.sync_intraday_snapshot(tmp_db, cfg, ts=f"{DAY} 10:03:00", force=True)
+    assert result["snapshots_written"] == 200
+    assert result["quotes_written"] == 201
+    bars = intraday_sync.intraday_bars(tmp_db, code, DAY)
+    assert bars["close"].tolist() == [10.01, 10.1]
+    assert bars["volume"].tolist() == [1e6, 80]
+    assert _intraday_feature_rows(tmp_db, [code], DAY)[code]["close"] == 10.1
+    assert _intraday_rows(tmp_db, DAY, [code])[code]["high"] == 10.2
+
+
+def test_partial_sina_repairs_only_missing_eligible_codes(tmp_db, monkeypatch):
+    _seed_common(tmp_db)
+    tmp_db.execute("INSERT INTO stock_basic(code, board, out_date) VALUES "
+                   "('600007', 'sh', '2020-01-01'), ('830001', 'bj', ''), "
+                   "('600008', 'sh', '')")
+    tmp_db.execute("UPDATE stock_basic SET list_date = '2027-01-01' WHERE code = '600008'")
+    frame = fake_snapshot()
+    frame.loc[1, "high"] = 0
+    _patch_snapshot(monkeypatch, frame.iloc[[0, 0, 1, 3, 4, 5, 6]])
+    calls = []
+
+    def fallback(codes):
+        calls.append(codes)
+        # 备用源多返回一个重叠代码，主源有效价格优先
+        return fake_snapshot().iloc[:3].assign(close=[10.1, 10.4, 9])
+
+    monkeypatch.setattr(intraday_sync.tencent_snapshot, "snapshot", fallback)
+    result = intraday_sync.sync_intraday_snapshot(tmp_db, {}, ts=f"{DAY} 10:03:00", force=True)
+    assert calls == [["600002", "600003"]]
+    assert result["source"] == "sina+tencent"
+    assert result["quotes_written"] == 7
+    assert result["repaired"] == 2
+    assert result["missing"] == 0
+    assert result["zt_count"] == 3
+
+
+def test_partial_repair_failure_keeps_primary_and_reports_gap(tmp_db, monkeypatch):
+    _seed_common(tmp_db)
+    _patch_snapshot(monkeypatch, fake_snapshot().iloc[:6])
+
+    def unavailable(codes):
+        raise RuntimeError("备用源断开")
+
+    monkeypatch.setattr(intraday_sync.tencent_snapshot, "snapshot", unavailable)
+    result = intraday_sync.sync_intraday_snapshot(tmp_db, {}, ts=f"{DAY} 10:03:00", force=True)
+    assert result["quotes_written"] == 6
+    assert result["missing"] == 1
+    assert result["repaired"] == 0
+
+
+def test_live_theme_cache_refreshes_after_new_tick(tmp_db, monkeypatch):
+    from qd.features.theme_cluster import _price_history, zt_frame
+
+    _seed_common(tmp_db)
+    _patch_snapshot(monkeypatch, fake_snapshot())
+    assert zt_frame(tmp_db, DAY).empty
+    intraday_sync.sync_intraday_snapshot(tmp_db, {}, ts=f"{DAY} 10:00:00", force=True)
+    assert "600001" in set(zt_frame(tmp_db, DAY)["code"])
+    assert _price_history(tmp_db, [DAY], ["600001"]).iloc[0]["close"] == 11
+    frame = fake_snapshot()
+    frame.loc[0, "close"] = 10.2
+    _patch_snapshot(monkeypatch, frame)
+    intraday_sync.sync_intraday_snapshot(tmp_db, {}, ts=f"{DAY} 10:03:00", force=True)
+    assert "600001" not in set(zt_frame(tmp_db, DAY)["code"])
+    assert _price_history(tmp_db, [DAY], ["600001"]).iloc[0]["close"] == 10.2
+
+
+def test_sina_page_failure_keeps_other_pages_and_uses_backup(tmp_db, monkeypatch):
+    provider = intraday_sync.sina_snapshot
+    monkeypatch.setattr(provider, "_CACHE", {"ts": 0.0, "df": None})
+    tmp_db.execute("INSERT INTO stock_basic(code, board) VALUES ('920001', 'bj'), ('600001', 'sh')")
+    calls = []
+
+    def page(n):
+        if n == 1:
+            return [{"code": "600001", "name": "甲", "trade": 10.2, "settlement": 10, "open": 10,
+                     "high": 10.25, "low": 10, "volume": 100, "amount": 1020,
+                     "turnoverratio": 0.03, "changepercent": 2}]
+        if n == 2:
+            raise TimeoutError("第二页失败")
+        return []
+
+    def backup(codes):
+        calls.append(codes)
+        return pd.DataFrame([_snap_row("920001", "乙", 10, 10.3)])
+
+    monkeypatch.setattr(provider, "_fetch_page", page)
+    monkeypatch.setattr(intraday_sync.tencent_snapshot, "snapshot", backup)
+    result = intraday_sync.sync_intraday_snapshot(tmp_db, {}, ts=f"{DAY} 10:00:00", force=True)
+    assert calls == [["920001"]]
+    assert result["quotes_written"] == 2
+    assert provider._CACHE["df"] is None
+
+
+def test_tencent_bj_price_volume_and_stale_day(monkeypatch):
+    from io import BytesIO
+
+    provider = intraday_sync.tencent_snapshot
+    monkeypatch.setattr(provider, "now_cn", lambda: dt.datetime.fromisoformat(f"{DAY} 10:03:10"), raising=False)
+
+    def response(req, timeout):
+        assert "bj920001" in req.full_url
+        lines = []
+        for code, ts in [("920001", "20261103100300"), ("600001", "20261102150000")]:
+            fields = ["0"] * 50
+            fields[1:7] = ["甲", code, "10.2", "10", "10", "123"]
+            fields[30] = ts
+            fields[33:35] = ["10.3", "10"]
+            lines.append('v_x="' + "~".join(fields) + '";')
+        return BytesIO("\n".join(lines).encode("gbk"))
+
+    monkeypatch.setattr(provider.urllib.request, "urlopen", response)
+    frame = provider.snapshot(["920001", "600001"])
+    assert frame["code"].tolist() == ["920001"]
+    assert frame.iloc[0]["volume"] == 12300
+
+
+def test_replacing_tick_rolls_back_if_a_quote_insert_fails(tmp_db, monkeypatch):
+    _patch_snapshot(monkeypatch, fake_snapshot())
+    ts = f"{DAY} 10:00:00"
+    intraday_sync.sync_intraday_snapshot(tmp_db, {}, ts=ts, force=True)
+    tmp_db.execute("ALTER TABLE intraday_quotes RENAME COLUMN volume TO legacy_volume")
+    _patch_snapshot(monkeypatch, fake_snapshot().iloc[:2])
+    import duckdb
+
+    with pytest.raises(duckdb.BinderException):
+        intraday_sync.sync_intraday_snapshot(tmp_db, {}, ts=ts, force=True)
+    assert tmp_db.count("intraday_snapshots") == tmp_db.count("intraday_quotes") == 7
+    assert intraday_sync.latest_intraday(tmp_db, DAY)["zt_count"] == 3
+
+
+def test_legacy_quote_migration_keeps_prior_prices_and_does_not_double_count_volume(tmp_db):
+    tmp_db.execute("ALTER TABLE intraday_quotes DROP COLUMN volume")
+    tmp_db.execute("INSERT INTO intraday_quotes(date, ts, code, price) VALUES (?, ?, '600001', 10.1)",
+                   (DAY, f"{DAY} 10:03:00"))
+    tmp_db.init_schema()
+    tmp_db.init_schema()
+    tmp_db.execute("INSERT INTO intraday_snapshots(date, ts, code, price, volume) VALUES "
+                   "(?, ?, '600001', 10, 100), (?, ?, '600001', 10.2, 140)",
+                   (DAY, f"{DAY} 10:00:00", DAY, f"{DAY} 10:06:00"))
+    bars = intraday_sync.intraday_bars(tmp_db, "600001", DAY)
+    assert bars["close"].tolist() == [10, 10.1, 10.2]
+    assert bars["volume"].tolist() == [100, 0, 40]

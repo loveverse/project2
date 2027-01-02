@@ -33,6 +33,21 @@ CREATE TABLE IF NOT EXISTS strong_pool (
   date VARCHAR, code VARCHAR, name VARCHAR, pct_chg DOUBLE, industry VARCHAR, quality VARCHAR,
   PRIMARY KEY (date, code)
 );
+-- 龙虎榜：同日同股多次触发合并原因，单日榜和多日榜分别记录。金额为元，涨跌幅为百分点。
+CREATE TABLE IF NOT EXISTS lhb_board (
+  date VARCHAR, code VARCHAR, name VARCHAR, period VARCHAR, reason VARCHAR,
+  close DOUBLE, pct_chg DOUBLE, buy DOUBLE NOT NULL, sell DOUBLE NOT NULL, net DOUBLE NOT NULL,
+  PRIMARY KEY (date, code, period)
+);
+-- 匿名席位（如机构专用）可能同名，保留披露的每一行，按交易日整体替换。
+CREATE TABLE IF NOT EXISTS lhb_seat (
+  date VARCHAR NOT NULL, code VARCHAR NOT NULL, period VARCHAR NOT NULL, seat VARCHAR NOT NULL,
+  buy_rank INTEGER, sell_rank INTEGER, buy DOUBLE NOT NULL, sell DOUBLE NOT NULL, net DOUBLE NOT NULL
+);
+CREATE TABLE IF NOT EXISTS lhb_mapping (
+  seat VARCHAR, alias VARCHAR, source VARCHAR, note VARCHAR,
+  valid_from VARCHAR, valid_to VARCHAR, enabled BOOLEAN, PRIMARY KEY (seat, alias)
+);
 -- 后复权累计因子：hfq_price = raw_price * factor；qfq = raw * factor / latest_factor
 CREATE TABLE IF NOT EXISTS adj_factors (
   code VARCHAR, date VARCHAR, factor DOUBLE, source VARCHAR, quality VARCHAR,
@@ -90,9 +105,14 @@ CREATE TABLE IF NOT EXISTS theme_registry (
 );
 CREATE TABLE IF NOT EXISTS stock_theme_membership (
   code VARCHAR, theme_code VARCHAR, theme_name VARCHAR, source VARCHAR,
-  is_primary BOOLEAN, quality VARCHAR, as_of VARCHAR,
+  is_primary BOOLEAN, quality VARCHAR, as_of VARCHAR, concept_reason VARCHAR,
   PRIMARY KEY (code, theme_code)
 );
+-- 找龙头可查看全部概念，选股和涨停归因只使用未被停用的概念。
+CREATE VIEW IF NOT EXISTS active_theme_membership AS
+  SELECT m.code, m.theme_code, m.theme_name, m.source, m.is_primary, m.quality, m.as_of
+  FROM stock_theme_membership m LEFT JOIN theme_registry r USING (theme_code)
+  WHERE r.is_active IS DISTINCT FROM FALSE;
 CREATE TABLE IF NOT EXISTS theme_index_daily (
   theme_code VARCHAR, date VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
   pct_chg DOUBLE, amount DOUBLE, turnover DOUBLE, source VARCHAR, quality VARCHAR,
@@ -236,6 +256,7 @@ CREATE TABLE IF NOT EXISTS intraday_snapshots (
 CREATE TABLE IF NOT EXISTS intraday_quotes (
   date VARCHAR, ts VARCHAR, code VARCHAR, price DOUBLE, pct_chg DOUBLE, amount DOUBLE,
   is_zt BOOLEAN, is_broken BOOLEAN, is_dt BOOLEAN, boards INTEGER, theme_code VARCHAR,
+  open DOUBLE, high DOUBLE, low DOUBLE, preclose DOUBLE, volume DOUBLE,
   PRIMARY KEY (date, ts, code)
 );
 CREATE TABLE IF NOT EXISTS intraday_market (
@@ -243,6 +264,7 @@ CREATE TABLE IF NOT EXISTS intraday_market (
   up_count INTEGER, down_count INTEGER, flat_count INTEGER, total_amount DOUBLE,
   seal_rate DOUBLE, broken_rate DOUBLE, max_board INTEGER, heat DOUBLE,
   stage_est VARCHAR, prev_zt_count INTEGER, zt_ratio DOUBLE,
+  source VARCHAR, expected INTEGER, repaired INTEGER, missing INTEGER, quote_count INTEGER,
   PRIMARY KEY (date, ts)
 );
 CREATE TABLE IF NOT EXISTS intraday_theme (

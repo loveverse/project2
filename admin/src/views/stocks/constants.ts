@@ -2,7 +2,10 @@ import type { AdjustMode, ChartMode, WorkspaceTab } from './types'
 
 export const WORKSPACE_TABS: { key: WorkspaceTab; label: string }[] = [
   { key: 'terminal', label: '工作台' },
+  { key: 'leaders', label: '找龙头' },
   { key: 'cockpit', label: '驾驶舱' },
+  { key: 'anomaly', label: '异动监控' },
+  { key: 'lhb', label: '龙虎榜' },
   { key: 'backtest', label: '回测' }
 ]
 

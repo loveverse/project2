@@ -129,7 +129,7 @@ def load_membership(db, cfg: dict | None) -> pd.DataFrame:
     try:
         raw = db.query(
             "SELECT code, theme_code, theme_name, source, is_primary, quality "
-            "FROM stock_theme_membership"
+            "FROM active_theme_membership"
         )
     except Exception:  # noqa: BLE001 - 表缺失时走行业兜底
         raw = pd.DataFrame()

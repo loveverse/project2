@@ -13,7 +13,10 @@ const routes: RouteRecordRaw[] = [
     }
   },
   { path: '/workbench', redirect: '/stocks' },
+  { path: '/leaders', redirect: { path: '/stocks', query: { view: 'leaders' } } },
   { path: '/cockpit', redirect: { path: '/stocks', query: { view: 'cockpit' } } },
+  { path: '/anomaly', redirect: { path: '/stocks', query: { view: 'anomaly' } } },
+  { path: '/lhb', redirect: { path: '/stocks', query: { view: 'lhb' } } },
   { path: '/backtest', redirect: { path: '/stocks', query: { view: 'backtest' } } },
   { path: '/learn', redirect: { path: '/stocks', query: { view: 'backtest' } } },
   { path: '/knowledge', redirect: '/stocks' },

@@ -43,11 +43,13 @@ schedule:
   daily_stats: "17:00"
   daily_report: "17:30"
   weekly_calibrate: "FRI 17:30"
+  # 独立于日线同步，盘后刷新当日龙虎榜并检查前四个交易日缺口
+  lhb_sync: "18:30"
   # 盘中实时：交易时段每 N 分钟抓取一次快照（集合竞价与午休自动跳过）
   intraday_interval_minutes: 3
-  # 需要保存全市场快照的时间点（其余 tick 只保存活跃股、池内与成交额 Top 200）
+  # 每轮保存全市场有效报价。下列时间点和收盘额外保存全市场完整明细
   intraday_full_times: ["10:00", "11:00", "13:30", "14:30"]
-  # 轻量 tick 表保留天数（0 = 不清理）
+  # 盘中报价和明细保留天数（0 = 不清理）
   intraday_retention_days: 20
   # 收盘定稿快照与收盘完整性校验（校验失败时自动补拉一次）
   intraday_close: "15:00"

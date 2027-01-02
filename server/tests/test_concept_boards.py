@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import httpx
 import pandas as pd
 import pytest
 from typer.testing import CliRunner
@@ -129,9 +130,66 @@ def _fast_retry(monkeypatch):
     monkeypatch.setattr("qd.providers.base.time.sleep", lambda *_: None)
 
 
+def _f10_row(code="600001", board="BK0490", name="机器人概念", kind=None):
+    return {
+        "SECURITY_CODE": code, "SECURITY_NAME_ABBR": "公司",
+        "NEW_BOARD_CODE": board, "BOARD_NAME": name, "BOARD_TYPE": kind,
+        "SELECTED_BOARD_REASON": "公告披露相关业务",
+    }
+
+
+@pytest.fixture
+def f10(monkeypatch):
+    pages = [
+        [_f10_row(kind="行业"), _f10_row(kind="板块"), _f10_row()],
+        [_f10_row("000002", "BK0800", "人工智能"), _f10_row("000003", "BK9999", "失败板块")],
+    ]
+    calls = []
+
+    def get(client, url, *, params):
+        assert params["filter"] == '(IS_HIDE="0")'
+        page = params["pageNumber"]
+        calls.append(page)
+        return httpx.Response(200, request=httpx.Request("GET", url), json={
+            "result": {"data": pages[page - 1], "pages": 2, "count": 5},
+        })
+
+    monkeypatch.setattr(httpx.Client, "get", get)
+    return pages, calls
+
+
 # ---------------------------------------------------------------------------
 # provider
 # ---------------------------------------------------------------------------
+def test_f10_snapshot_shares_pages_with_member_queries(tmp_path, f10):
+    pages, calls = f10
+    boards = concept_boards.concept_list(cache_dir=tmp_path)
+    assert boards["theme_code"].tolist() == ["BK0490", "BK0800", "BK9999"]
+    assert boards["member_count"].tolist() == [1, 1, 1]
+    members = concept_boards.concept_members("人工智能", "BK0800", cache_dir=tmp_path)
+    assert members["code"].tolist() == ["000002"]
+    assert members["reason"].tolist() == ["公告披露相关业务"]
+    assert calls == [1, 2]
+
+
+def test_f10_snapshot_rejects_repeated_or_incomplete_pages(tmp_path, f10):
+    pages, calls = f10
+    pages[1][1] = pages[0][2]
+    with pytest.raises(ValueError, match="重复"):
+        concept_boards.concept_snapshot(cache_dir=tmp_path)
+    pages[1].pop()
+    with pytest.raises(ValueError, match="不完整"):
+        concept_boards.concept_snapshot(cache_dir=tmp_path)
+    assert not list(tmp_path.glob("*.parquet"))
+
+
+def test_f10_snapshot_skips_non_trading_identifiers(tmp_path, f10):
+    pages, calls = f10
+    pages[1][0] = _f10_row("A19082")
+    frame = concept_boards.concept_snapshot(cache_dir=tmp_path)
+    assert frame["code"].tolist() == ["600001", "000003"]
+
+
 def test_concept_list_normalize_and_filter(tmp_path):
     ak = FakeAk(_boards(), {}, {})
     frame = concept_boards.concept_list(ak=ak, cache_dir=tmp_path)
@@ -359,6 +417,24 @@ def test_sync_theme_members_limit(tmp_db, tmp_path):
     assert tmp_db.count("stock_theme_membership") == 2
 
 
+def test_sync_all_members_replaces_only_successful_snapshots(tmp_db, tmp_path, f10):
+    cfg = _cfg(tmp_path)
+    sync_theme_registry(tmp_db, cfg)
+    assert sync_theme_members(tmp_db, cfg) == 0  # 每块仅 1 只，默认过滤
+    tmp_db.execute(
+        "INSERT INTO stock_theme_membership (code, theme_code, source) VALUES "
+        "('600099', 'BK0490', 'eastmoney'), ('600089', 'BK0800', 'eastmoney'), "
+        "('000002', 'BK0800', 'custom')"
+    )
+    # BK0800 写入和另一数据源主键冲突，须回滚此前的删除且继续后续板块。
+    progress = []
+    assert sync_theme_members(tmp_db, cfg, include_inactive=True, progress=progress.append) == 2
+    assert progress[-1] == {"done": 3, "total": 3, "failed": 1}
+    rows = tmp_db.query("SELECT * FROM stock_theme_membership ORDER BY theme_code, code")
+    assert rows["code"].tolist() == ["600001", "000002", "600089", "000003"]
+    assert rows.iloc[0]["concept_reason"] == "公告披露相关业务"
+
+
 def test_sync_theme_index_idempotent_and_collect_failed(tmp_db, tmp_path):
     cfg = _cfg(tmp_path)
     ak = _fake_ak()
@@ -413,12 +489,12 @@ def test_sync_theme_index_only_active_and_max_boards(tmp_db, tmp_path):
 # ---------------------------------------------------------------------------
 # CLI（不实际联网）
 # ---------------------------------------------------------------------------
-def test_cli_sync_themes_offline(tmp_db, tmp_path, monkeypatch):
+def test_cli_sync_themes_offline(tmp_db, tmp_path, monkeypatch, f10):
     from qd import cli
 
     cfg = _cfg(tmp_path)
+    cfg["concept"]["min_members"] = 1
     monkeypatch.setattr(cli, "_db", lambda: (cfg, tmp_db))
-    monkeypatch.setattr(concept_boards, "_ak_module", lambda ak=None: _fake_ak())
 
     runner = CliRunner()
     result = runner.invoke(cli.app, ["sync-themes"])
@@ -428,10 +504,11 @@ def test_cli_sync_themes_offline(tmp_db, tmp_path, monkeypatch):
     assert tmp_db.count("stock_theme_membership") == 3
 
 
-def test_cli_sync_theme_index_offline(tmp_db, tmp_path, monkeypatch):
+def test_cli_sync_theme_index_offline(tmp_db, tmp_path, monkeypatch, f10):
     from qd import cli
 
     cfg = _cfg(tmp_path)
+    cfg["concept"]["min_members"] = 1
     monkeypatch.setattr(cli, "_db", lambda: (cfg, tmp_db))
     monkeypatch.setattr(concept_boards, "_ak_module", lambda ak=None: _fake_ak())
 

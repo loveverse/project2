@@ -80,7 +80,7 @@ function onVisible(value: boolean) {
         class="intraday-dialog-alert"
       />
       <div class="intraday-dialog-warning" v-for="(reason, i) in warnings" :key="i">{{ reason }}</div>
-      <div class="empty" v-if="dialog.loading">分时加载中…</div>
+      <div class="empty" v-if="dialog.loading && !hasData">分时加载中…</div>
       <div class="empty" v-else-if="!hasData">暂无分时数据</div>
       <EChart v-else :option="option" class="intraday-dialog-chart" />
     </div>

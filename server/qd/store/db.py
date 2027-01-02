@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterable
 
 import duckdb
 import pandas as pd
@@ -13,6 +14,7 @@ _SCHEMA = Path(__file__).with_name("schema.sql")
 
 # 旧库升级用：CREATE TABLE IF NOT EXISTS 不会补列，需按 duckdb_columns() 逐列迁移
 _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
+    "stock_theme_membership": {"concept_reason": "VARCHAR"},
     "signals": {
         "entry_mode": "VARCHAR",
         "trigger_low": "DOUBLE",
@@ -188,6 +190,11 @@ _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
     "dt_pool": {"quality": "VARCHAR"},
     "prev_zt_pool": {"quality": "VARCHAR"},
     "strong_pool": {"quality": "VARCHAR"},
+    "intraday_market": {
+        "source": "VARCHAR", "expected": "INTEGER", "repaired": "INTEGER",
+        "missing": "INTEGER", "quote_count": "INTEGER",
+    },
+    "intraday_quotes": {key: "DOUBLE" for key in ("open", "high", "low", "preclose", "volume")},
     "intraday_theme": {
         "intraday_estimate": "BOOLEAN",
         "confidence": "VARCHAR",
@@ -207,6 +214,19 @@ class Database:
 
     def connect(self, read_only: bool = False) -> duckdb.DuckDBPyConnection:
         return duckdb.connect(self.path, read_only=read_only)
+
+    @contextmanager
+    def transaction(self) -> Iterator[duckdb.DuckDBPyConnection]:
+        """多表原子写入。事务内所有读写须使用同一连接。"""
+        with self._lock, self.connect() as conn:
+            conn.begin()
+            try:
+                yield conn
+            except BaseException:
+                conn.rollback()
+                raise
+            else:
+                conn.commit()
 
     def init_schema(self) -> None:
         with self._lock, self.connect() as conn:

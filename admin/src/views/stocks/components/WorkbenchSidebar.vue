@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useMarketRefresh } from '../composables/useMarketRefresh'
+import { todayIso } from '../chart/utils'
 import WorkbenchIcon from './WorkbenchIcon.vue'
 import { api, qs } from '../../../api'
 import { money, pctNum, signed, trendClass } from '../../../format'
@@ -7,11 +9,15 @@ import { money, pctNum, signed, trendClass } from '../../../format'
 const props = withDefaults(
   defineProps<{
     open?: boolean
+    marketTrading?: boolean
+    marketTs?: string
     dataDate?: string
     selectedCode?: string
   }>(),
   {
     open: false,
+    marketTrading: false,
+    marketTs: '',
     dataDate: '',
     selectedCode: ''
   }
@@ -33,10 +39,11 @@ const refreshing = ref(false)
 const error = ref('')
 const refreshError = ref('')
 const expanded = ref<Record<string, boolean>>({})
-const dateInput = ref('')
+// 展示的日期可能是上一个交易日。只有用户主动选择日期时才固定查询日期。
+let pinnedDate = props.dataDate
+const dateInput = ref(pinnedDate)
 let loadSeq = 0
 let firstLoad = true
-let refreshTimer: number | undefined
 
 const nodes = computed(() => snapshot.value?.theme_tree?.nodes || [])
 const style = computed(() => snapshot.value?.style || {})
@@ -153,16 +160,17 @@ function groupStocks(group: any) {
 async function ensureCore(theme: string, force = false) {
   if (!theme) return
   if (!force && cores.value[theme] !== undefined) return
+  const seq = loadSeq
   loadingTheme.value = theme
   try {
     const data = await api.get(
       `/api/workbench/core${qs({ date: dateInput.value || snapshot.value.date, theme })}`
     )
-    cores.value = { ...cores.value, [theme]: data }
+    if (seq === loadSeq) cores.value = { ...cores.value, [theme]: data }
   } catch (err: any) {
-    refreshError.value = err?.message || '核心个股加载失败'
+    if (seq === loadSeq) refreshError.value = err?.message || '核心个股加载失败'
   } finally {
-    if (loadingTheme.value === theme) loadingTheme.value = ''
+    if (seq === loadSeq && loadingTheme.value === theme) loadingTheme.value = ''
   }
 }
 
@@ -178,100 +186,72 @@ function applySnapshot(data: any) {
   })))
 }
 
-function stopAutoRefresh() {
-  if (refreshTimer !== undefined) {
-    window.clearInterval(refreshTimer)
-    refreshTimer = undefined
-  }
-}
-
-function isTradingNow() {
-  const status = String(snapshot.value?.trading_status || '')
-  return status === '交易中' || status === '集合竞价'
-}
-
-function syncAutoRefresh() {
-  if (!isTradingNow()) {
-    stopAutoRefresh()
-    return
-  }
-  if (refreshTimer === undefined) {
-    refreshTimer = window.setInterval(() => { void silentRefresh() }, 60000)
-  }
-}
-
-async function silentRefresh() {
-  if (loading.value || refreshing.value) return
-  refreshing.value = true
-  try {
-    const data = await api.get(`/api/workbench/groups${qs({ date: dateInput.value })}`)
-    applySnapshot(data)
-    const list: any[] = data.theme_tree?.nodes || []
-    const selected = String(data.selected_theme || '')
-    if (selected && data.core) {
-      cores.value = { ...cores.value, [selected]: data.core }
-    }
-    const themes = new Set(list.map((node: any) => String(node.theme)))
-    // 首组 core 已随分组接口返回，其余展开分组强制重取
-    const opened = Object.keys(expanded.value).filter(
-      (theme) => expanded.value[theme] && themes.has(theme) && theme !== selected
-    )
-    await Promise.all(opened.map((theme) => ensureCore(theme, true)))
-    refreshError.value = ''
-  } catch {
-    // 静默刷新失败保留旧数据，仅做轻量提示
-    refreshError.value = '盘中刷新失败，显示上次数据'
-  } finally {
-    refreshing.value = false
-  }
-  syncAutoRefresh()
-}
-
-async function load() {
+async function load(silent = false) {
   const seq = ++loadSeq
-  loading.value = true
+  loading.value = !silent
+  refreshing.value = silent
+  loadingTheme.value = ''
   error.value = ''
   refreshError.value = ''
   try {
-    const data = await api.get(`/api/workbench/groups${qs({ date: dateInput.value })}`)
+    const data = await api.get(`/api/workbench/groups${qs({ date: pinnedDate })}`)
     if (seq !== loadSeq) return
+    // 收起的分组没有参加本轮刷新，下次展开时应重查。
+    cores.value = snapshot.value.date === data.date
+      ? Object.fromEntries(Object.entries(cores.value).filter(([theme]) => expanded.value[theme]))
+      : {}
     applySnapshot(data)
-    if (data.date) {
+    if (data.date && data.date !== dateInput.value) {
       dateInput.value = String(data.date)
-      emit('update:data-date', String(data.date))
     }
+    if (data.date && data.date !== props.dataDate) emit('update:data-date', String(data.date))
     if (data.selected_theme && data.core) {
       cores.value = { ...cores.value, [data.selected_theme]: data.core }
     }
     const list: any[] = data.theme_tree?.nodes || []
     if (firstLoad && list.length) {
       expanded.value = { ...expanded.value, [list[0].theme]: true }
+      firstLoad = false
     }
-    firstLoad = false
     const themes = new Set(list.map((node: any) => String(node.theme)))
     const opened = Object.keys(expanded.value).filter(
       (theme) => expanded.value[theme] && themes.has(theme)
     )
-    await Promise.all(opened.map((theme) => ensureCore(theme)))
-    syncAutoRefresh()
+    // 首组核心股已随分组接口返回，其余展开分组才按需刷新。
+    await Promise.all(opened.map((theme) => ensureCore(theme, silent && theme !== data.selected_theme)))
   } catch (err: any) {
     if (seq !== loadSeq) return
-    error.value = err?.message || '主线分组加载失败'
+    if (silent && snapshot.value.date) refreshError.value = '盘中刷新失败，显示上次数据'
+    else error.value = err?.message || '主线分组加载失败'
   } finally {
-    if (seq === loadSeq) loading.value = false
+    if (seq === loadSeq) {
+      loading.value = false
+      refreshing.value = false
+    }
   }
 }
 
+const refreshGroups = useMarketRefresh(
+  () => props.marketTrading,
+  () => {
+    if (props.open && (!pinnedDate || pinnedDate === todayIso())) void load(true)
+  },
+  () => loading.value || refreshing.value,
+  () => error.value || refreshError.value ? '' : props.marketTs
+)
+watch(() => props.open, (open) => {
+  if (open) refreshGroups()
+})
+
 function onDateChange(event: Event) {
   const value = (event.target as HTMLInputElement).value
-  if (!value) {
+  if (value === pinnedDate) {
     dateInput.value = String(snapshot.value.date || '')
     return
   }
-  if (value === String(snapshot.value.date || '')) return
+  pinnedDate = value
   dateInput.value = value
   cores.value = {}
-  stopAutoRefresh()
   void load()
 }
 
@@ -291,6 +271,7 @@ watch(() => props.dataDate, (value, prev) => {
   if (!value || value === prev) return
   // 自己 emit 回写的值，避免重复请求
   if (value === dateInput.value) return
+  pinnedDate = value
   dateInput.value = value
   cores.value = {}
   void load()
@@ -298,7 +279,7 @@ watch(() => props.dataDate, (value, prev) => {
 
 onMounted(() => { void load() })
 
-onBeforeUnmount(() => { stopAutoRefresh() })
+onBeforeUnmount(() => { loadSeq++ })
 </script>
 
 <template>
@@ -314,6 +295,7 @@ onBeforeUnmount(() => { stopAutoRefresh() })
           class="wb-date-input"
           type="date"
           aria-label="选择日期"
+          title="清空日期可跟随最新交易日"
           v-model="dateInput"
           @change="onDateChange"
         />

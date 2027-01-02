@@ -25,6 +25,7 @@ from typing import Any
 
 import pandas as pd
 
+from qd.store.intraday import latest_market_ts, latest_prices
 from qd.features.theme_cluster import _category_member_codes, theme_cycle, zt_frame
 from qd.utils.calendar import now_cn
 
@@ -345,16 +346,8 @@ def _intraday_rows(db, day: str, codes: list[str]) -> dict[str, dict]:
     """当日盘中最新快照：code -> 价格字段。"""
     if not codes:
         return {}
-    placeholders = ",".join("?" for _ in codes)
     try:
-        frame = db.query(
-            "SELECT code, price, open, high, low, preclose, volume, amount FROM ("
-            "SELECT code, price, open, high, low, preclose, volume, amount, "
-            "ROW_NUMBER() OVER (PARTITION BY code ORDER BY ts DESC) AS rn "
-            f"FROM intraday_snapshots WHERE date = ? AND code IN ({placeholders})"
-            ") WHERE rn = 1",
-            (day, *codes),
-        )
+        frame = latest_prices(db, day, codes)
     except Exception:  # noqa: BLE001 - 缺表/无盘中数据时返回空
         return {}
     if frame is None or frame.empty:
@@ -679,7 +672,8 @@ def build_theme_bars(
         return _empty(name, warnings + ["起始日期晚于结束日期"], start=start_text, end=end_text)
 
     latest = _latest_bar_date(db, end_text)
-    key = (str(getattr(db, "path", id(db))), name, start_text, end_text, latest)
+    tick = latest_market_ts(db, end_text)
+    key = (str(getattr(db, "path", id(db))), name, start_text, end_text, latest, tick)
     cached = _cache_get(key)
     if cached is not None:
         return cached

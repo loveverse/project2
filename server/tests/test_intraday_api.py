@@ -170,3 +170,61 @@ def test_health_intraday_fields(client):
     assert {"market_status"} <= set(body["intraday"])
     for key in ("intraday_tick", "intraday_close", "close_verify"):
         assert key in body["last_jobs"]
+
+
+def test_stock_quote_uses_latest_tick_until_daily_close(client, monkeypatch):
+    from datetime import datetime
+
+    monkeypatch.setattr("qd.api.routes_intraday.now_cn", lambda: datetime.fromisoformat(TS2))
+    db = deps.get_database()
+    path = "/api/intraday/quote?code=600001"
+    assert client.get(path).json()["available"] is False
+    db.execute("INSERT INTO daily_bars (date, code, close) VALUES ('2026-11-02','600001',10)")
+    assert client.get(path).json()["price"] == 10
+    db.execute("INSERT INTO intraday_quotes (date, ts, code, price, pct_chg, amount) VALUES "
+               "(?, ?, '600001', 10.1, 1, 1000), (?, ?, '600001', 10.2, 2, 2000), "
+               "(?, ?, '600002', 9, -10, 800)", (DAY, TS1, DAY, TS2, DAY, TS2))
+    row = client.get(path).json()
+    assert row["price"] == 10.2
+    assert row["ts"] == TS2
+    assert row["source"] == "intraday"
+    assert row["amount"] == 2000
+    db.execute("INSERT INTO daily_bars (date, code, close) VALUES (?, '600001', 10.3)", (DAY,))
+    assert client.get(path).json()["price"] == 10.3
+
+
+def test_status_flags_late_and_incomplete_ticks_only_for_live_requests(client, monkeypatch):
+    from datetime import datetime
+    from qd.api import routes_intraday
+
+    _seed()
+    now = datetime.fromisoformat(f"{DAY} 10:10:00+08:00")
+    monkeypatch.setattr(routes_intraday, "now_cn", lambda: now)
+    current = client.get("/api/intraday/status").json()
+    assert current["stale"] is True
+    assert current["next_sync"].endswith("10:12")
+    db = deps.get_database()
+    db.execute("UPDATE intraday_market SET ts = ?, expected = 100, missing = 3 WHERE ts = ?",
+               (f"{DAY} 10:09:00", TS2))
+    current = client.get("/api/intraday/status").json()
+    assert current["stale"] is False
+    assert current["partial"] is True
+    assert current["market"]["missing"] == 3
+    monkeypatch.setattr(routes_intraday, "now_cn", lambda: now.replace(hour=12))
+    assert client.get("/api/intraday/status").json()["stale"] is False
+
+
+def test_search_reads_current_price_even_when_basic_info_cached(client, monkeypatch):
+    from datetime import datetime
+
+    monkeypatch.setattr("qd.api.routes_stocks.now_cn", lambda: datetime.fromisoformat(TS2))
+    db = deps.get_database()
+    db.execute("INSERT INTO stock_basic (code, name) VALUES ('600001', '普通股')")
+    db.execute("INSERT INTO daily_bars (date, code, close) VALUES ('2026-11-02','600001',10)")
+    for ts, price in [(TS1, 10.1), (TS2, 10.2)]:
+        db.execute("INSERT INTO intraday_quotes (date, ts, code, price) VALUES (?, ?, '600001', ?)",
+                   (DAY, ts, price))
+        row = client.get("/api/stocks/search?q=600001").json()["items"][0]
+        assert row["last_close"] == 10
+        assert row["quote"]["price"] == price
+        assert row["quote"]["ts"] == ts

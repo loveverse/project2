@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import datetime as dt
+
 from fastapi import APIRouter, Query
 
 from qd.api.deps import get_config, get_database, latest_date
-from qd.api.serializers import records
+from qd.api.serializers import records, row_dict
+from qd.scheduler import intraday_interval, intraday_minutes
+from qd.store.intraday import display_quotes
 from qd.sync.intraday_sync import (
     intraday_bars,
     intraday_history,
@@ -15,6 +19,7 @@ from qd.sync.intraday_sync import (
     market_status,
 )
 from qd.utils.calendar import now_cn
+from qd.utils.symbols import normalize_code
 
 router = APIRouter(prefix="/api/intraday", tags=["intraday"])
 
@@ -38,39 +43,15 @@ def _target_date(db, date: str | None = None) -> str:
     return latest_date(db, "intraday_market") or today
 
 
-def _interval(schedule: dict) -> int:
-    try:
-        return max(1, min(int(schedule.get("intraday_interval_minutes", 3)), 60))
-    except (TypeError, ValueError):
-        return 3
-
-
-def _next_sync(db) -> str:
-    """下一个预计盘中同步时间；收盘/休市返回空串。"""
-    cfg = get_config()
-    interval = _interval(cfg.get("schedule", {}) or {})
-    now = now_cn()
-    status = market_status(db, now)
+def _next_sync(now: dt.datetime, status: str, interval: int, close: str) -> str:
+    """从各时段开盘起算，与调度器一样保留上午最后一轮和收盘定稿。"""
     if status in ("休市", "已收盘"):
         return ""
-
-    minutes: list[int] = []
-    for start, end in ((9 * 60 + 30, 11 * 60 + 30), (13 * 60, 15 * 60)):
-        minute = start
-        while minute <= end:
-            minutes.append(minute)
-            minute += interval
-    for minute in sorted(set(minutes)):
-        candidate = now.replace(
-            hour=minute // 60, minute=minute % 60, second=0, microsecond=0
-        )
+    for minute in intraday_minutes(interval):
+        candidate = now.replace(hour=minute // 60, minute=minute % 60, second=0, microsecond=0)
         if candidate > now:
             return candidate.strftime("%Y-%m-%d %H:%M")
-    if status in ("未开盘", "集合竞价"):
-        return now.replace(hour=9, minute=30, second=0, microsecond=0).strftime(
-            "%Y-%m-%d %H:%M"
-        )
-    return ""
+    return f"{now.date()} {close}" if close > now.strftime("%H:%M") else ""
 
 
 def _record_frame(df, fields: list[str] | None = None) -> list[dict]:
@@ -87,17 +68,28 @@ def _record_frame(df, fields: list[str] | None = None) -> list[dict]:
 @router.get("/status")
 def intraday_status(date: str | None = Query(default=None)) -> dict:
     db = get_database()
+    cfg = get_config()
+    interval = intraday_interval(cfg)
+    close = str((cfg.get("schedule") or {}).get("intraday_close", "15:00"))
     target = _target_date(db, date)
     market = latest_intraday(db, target)
+    ts = market.get("ts") or ""
+    now = now_cn()
+    status = market_status(db, now)
+    cutoff = (now - dt.timedelta(minutes=2 * interval)).strftime("%Y-%m-%d %H:%M:%S")
+    live = status == "交易中" and (not date or target == now.date().isoformat())
+    expected = market.get("expected") or 0
     return {
         "date": target,
         "available": bool(market),
-        "ts": market.get("ts") or "",
-        "market_status": market_status(db),
-        "next_sync": _next_sync(db),
+        "ts": ts,
+        "market_status": status,
+        "stale": live and (not ts or target != now.date().isoformat() or ts < cutoff),
+        "partial": expected > 0 and (market.get("missing") or 0) > expected * 0.01,
+        "next_sync": _next_sync(now, status, interval, close),
         "market": market,
-        "themes": _record_frame(latest_intraday_themes(db, target, 20)),
-        "stocks": _record_frame(latest_intraday_stocks(db, target, 20)),
+        "themes": _record_frame(latest_intraday_themes(db, target, 20, ts=ts)),
+        "stocks": _record_frame(latest_intraday_stocks(db, target, 20, ts=ts)),
     }
 
 
@@ -143,6 +135,18 @@ def intraday_stocks_api(
         "ts": "" if df is None or df.empty else str(df.iloc[0]["ts"]),
         "stocks": _record_frame(df),
     }
+
+
+@router.get("/quote")
+def stock_quote(code: str = Query(..., min_length=1, max_length=10)) -> dict:
+    """终端最新报价只读本地行情，保留真实数据日和时刻，同日收盘后以日线为准。"""
+    db = get_database()
+    stock = normalize_code(code)
+    today = now_cn().date().isoformat()
+    frame = display_quotes(db, today, [stock])
+    if frame.empty:
+        return {"code": stock, "available": False}
+    return {"available": True, **row_dict(frame.iloc[0])}
 
 
 @router.get("/bars")

@@ -18,6 +18,7 @@ import pandas as pd
 import yaml
 
 from qd.config import CONFIG_DIR
+from qd.store.intraday import latest_prices
 from qd.features.ladder import classify_theme_state
 from qd.features.theme_review import FALLBACK, classify_frame, classify_row, fold_categories
 from qd.features.theme_taxonomy import load_taxonomy
@@ -266,7 +267,6 @@ def zt_frame(db, date: str) -> pd.DataFrame:
             frame = intraday
             source = "intraday"
     if frame is None or frame.empty:
-        _ZT_CACHE[cache_key] = pd.DataFrame()
         return pd.DataFrame()
     frame = frame.copy()
     for column in ("reason_raw", "primary_theme", "name", "industry", "last_seal_time"):
@@ -315,6 +315,9 @@ def zt_frame(db, date: str) -> pd.DataFrame:
     frame["amount"] = pd.to_numeric(frame["amount"], errors="coerce").fillna(0.0)
     frame["float_market_cap"] = pd.to_numeric(frame["float_market_cap"], errors="coerce").fillna(0.0)
     result = frame.reset_index(drop=True)
+    # 空帧可能是开盘前首次查询，盘中涨停名单也会随每轮快照变化。
+    if source == "intraday":
+        return result
     _ZT_CACHE[cache_key] = result
     if len(_ZT_CACHE) > 64:
         _ZT_CACHE.clear()
@@ -417,16 +420,8 @@ def _price_history(db, dates: list[str], codes: list[str]) -> pd.DataFrame:
         missing = [code for code in code_list if (day, code) not in have]
         if not missing:
             continue
-        missing_ph = ",".join("?" for _ in missing)
         try:
-            snapshot = db.query(
-                "SELECT date, code, price AS close, preclose, pct_chg, FALSE AS is_dt FROM ("
-                "SELECT date, code, price, preclose, pct_chg, "
-                "ROW_NUMBER() OVER (PARTITION BY code ORDER BY ts DESC) AS rn "
-                f"FROM intraday_snapshots WHERE date = ? AND code IN ({missing_ph})"
-                ") WHERE rn = 1",
-                (day, *missing),
-            )
+            snapshot = latest_prices(db, day, missing).rename(columns={"price": "close"})
         except Exception:  # noqa: BLE001 - 缺表/无盘中数据时跳过
             snapshot = pd.DataFrame()
         if snapshot is not None and not snapshot.empty:
@@ -439,6 +434,9 @@ def _price_history(db, dates: list[str], codes: list[str]) -> pd.DataFrame:
         frame["is_dt"] = False
     frame["is_dt"] = frame["is_dt"].map(_is_true)
     result = frame[["date", "code", "close", "preclose", "is_dt", "pct_chg"]].reset_index(drop=True)
+    # 盘中末日尚未生成收盘特征，不能把一次快照永久缓存为当日价格。
+    if any((date_list[-1], code) not in have for code in code_list):
+        return result
     if len(_PRICE_CACHE) >= _PRICE_CACHE_MAX:
         _PRICE_CACHE.clear()
     _PRICE_CACHE[key] = result
@@ -463,7 +461,7 @@ def _category_member_codes(db, category: str) -> set[str]:
         return set(cached[1])
     try:
         frame = db.query(
-            "SELECT code, theme_name, source FROM stock_theme_membership "
+            "SELECT code, theme_name, source FROM active_theme_membership "
             "WHERE theme_code IS NOT NULL AND theme_code <> ''"
         )
     except Exception:  # noqa: BLE001 - 缺列/缺表时降级

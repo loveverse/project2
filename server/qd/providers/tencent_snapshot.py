@@ -13,6 +13,7 @@ from typing import Iterable
 import pandas as pd
 
 from qd.logging import get_logger
+from qd.utils.calendar import now_cn
 from qd.providers.base import retry, to_float, to_int
 
 log = get_logger("providers.tencent")
@@ -31,7 +32,9 @@ COLUMNS = [
 
 
 def _prefix(code: str) -> str:
-    """沪深市场前缀；北交所（4/8/9）不在当前股票池内。"""
+    """腾讯实时报价支持沪深及北交所 92 开头的股票。"""
+    if code.startswith("92"):
+        return "bj"
     if code.startswith("6"):
         return "sh"
     if code.startswith(("0", "3")):
@@ -49,11 +52,13 @@ def _fetch_batch(codes: list[str], timeout: float = 10.0) -> list[dict]:
         text = resp.read().decode("gbk", "ignore")
 
     rows: list[dict] = []
+    today = now_cn().strftime("%Y%m%d")
     for line in text.strip().splitlines():
         if '="' not in line:
             continue
         payload = line.split('="', 1)[1].rstrip('";').split("~")
-        if len(payload) < 45:
+        # 昨日收盘报价不能作为今天的盘中补点。
+        if len(payload) < 45 or payload[30][:8] != today:
             continue
         code = payload[2].strip().zfill(6)
         if not _prefix(code):

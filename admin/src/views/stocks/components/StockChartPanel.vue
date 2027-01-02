@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import EChart from '../../../components/EChart.vue'
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     selected?: any
     detailLoading?: boolean
@@ -16,6 +16,7 @@ withDefaults(
     intradayBarsError?: string
     intradayBars?: any[]
     timeshareReason?: string
+    timeshareError?: string
     timeshareLoading?: boolean
     timeshareHasData?: boolean
     timeshareOption?: any
@@ -47,6 +48,7 @@ withDefaults(
     intradayBarsError: '',
     intradayBars: () => [],
     timeshareReason: '',
+    timeshareError: '',
     timeshareLoading: false,
     timeshareHasData: false,
     timeshareOption: null,
@@ -66,6 +68,18 @@ withDefaults(
     timeshareData: () => ({})
   }
 )
+
+const sourceNote = computed(() => {
+  const timeshare = props.chartMode === 'timeshare'
+  if (props.chartMode === 'daily' || props.detailLoading || props.detailError) return ''
+  if (timeshare && props.timeshareFallback) {
+    return props.intradayBars.length && props.intradayBarsError ? '快照刷新失败，显示上次数据' : ''
+  }
+  if (timeshare ? !props.timeshareHasData : !props.minuteRows.length) return ''
+  const data = timeshare ? props.timeshareData : props.minutesData
+  const error = timeshare ? props.timeshareError : props.minutesError
+  return [error && '刷新失败，显示上次数据', data?.reason].filter(Boolean).join(' · ')
+})
 
 const reasonsOpen = ref(false)
 const emit = defineEmits<{ (e: 'chart-click', params: any): void }>()
@@ -101,6 +115,7 @@ const emit = defineEmits<{ (e: 'chart-click', params: any): void }>()
   </div>
 
   <div class="terminal-chart">
+    <div v-if="sourceNote" class="chart-note" role="status">{{ sourceNote }}</div>
     <div class="terminal-chart-state" v-if="!selected">
       <div class="empty">
         <div class="big">⌁</div>
@@ -135,7 +150,7 @@ const emit = defineEmits<{ (e: 'chart-click', params: any): void }>()
     </template>
     <template v-else-if="chartMode === 'timeshare'">
       <template v-if="timeshareFallback">
-        <div class="terminal-chart-state" v-if="intradayBarsLoading">
+        <div class="terminal-chart-state" v-if="intradayBarsLoading && !intradayBars.length">
           <div class="loading">盘中 K 加载中…</div>
         </div>
         <div class="terminal-chart-state" v-else-if="!intradayBars.length">
@@ -166,10 +181,10 @@ const emit = defineEmits<{ (e: 'chart-click', params: any): void }>()
       </div>
     </template>
     <template v-else>
-      <div class="terminal-chart-state" v-if="minutesLoading">
+      <div class="terminal-chart-state" v-if="minutesLoading && !minuteRows.length">
         <div class="loading">分钟 K 加载中…</div>
       </div>
-      <div class="terminal-chart-state" v-else-if="minutesError">
+      <div class="terminal-chart-state" v-else-if="minutesError && !minuteRows.length">
         <div class="error-box" style="margin: 0">{{ minutesError }}</div>
       </div>
       <div class="terminal-chart-state" v-else-if="!minuteRows.length">
@@ -192,6 +207,7 @@ const emit = defineEmits<{ (e: 'chart-click', params: any): void }>()
 
   > .chart { flex: 1 1 0; min-height: 0; }
 }
+.chart-note { padding: 4px 10px; font-size: 12px; color: #fde68a; }
 .terminal-chart-state {
   position: absolute; inset: 0; z-index: 1;
   display: grid; place-items: center; padding: 16px;

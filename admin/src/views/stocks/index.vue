@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, qs } from '../../api'
 import { dailyChartOption as buildDailyChartOption } from './chart/daily'
+import { useMarketRefresh } from './composables/useMarketRefresh'
 import { useIntraday } from './composables/useIntraday'
 import { useStockDetail } from './composables/useStockDetail'
 import { useStockSearch } from './composables/useStockSearch'
@@ -25,8 +26,11 @@ import ThemeChartPanel from './components/ThemeChartPanel.vue'
 import WorkbenchSidebar from './components/WorkbenchSidebar.vue'
 import TradeDialog from './components/TradeDialog.vue'
 
-// 工作区标签：驾驶舱/回测在当页内嵌，不再跳出全屏终端
+// 非终端工作区按需加载。
 const CockpitView = defineAsyncComponent(() => import('../cockpit/index.vue'))
+const AnomalyView = defineAsyncComponent(() => import('../anomaly/index.vue'))
+const LeadersView = defineAsyncComponent(() => import('../leaders/index.vue'))
+const LhbView = defineAsyncComponent(() => import('../lhb/index.vue'))
 const BacktestView = defineAsyncComponent(() => import('../backtest/index.vue'))
 
 const route = useRoute()
@@ -34,6 +38,7 @@ const router = useRouter()
 
 // 组件状态桥接
 const marketTrading = ref(false)
+const marketTs = ref('')
 const dataDate = ref('')
 const drawerOpen = ref(false)
 const themeGroupsOpen = ref(window.matchMedia('(min-width: 1200px)').matches)
@@ -60,16 +65,24 @@ const indexChanError = ref('')
 let indexSeq = 0
 const themeOptions = computed(() => themeGroups.value.map((group) => group.theme_name))
 
-const WORKSPACE_VIEWS: WorkspaceTab[] = ['cockpit', 'backtest']
+const WORKSPACE_VIEWS: WorkspaceTab[] = ['leaders', 'cockpit', 'anomaly', 'lhb', 'backtest']
 const workspaceTab = computed<WorkspaceTab>(() => {
   const view = String(route.query.view || '') as WorkspaceTab
   return WORKSPACE_VIEWS.includes(view) ? view : 'terminal'
+})
+const leadersMatchedOnly = computed({
+  get: () => route.query.matched === '1',
+  set: (checked: boolean) => {
+    void router.replace({ query: { ...route.query, matched: checked ? '1' : undefined } })
+  }
 })
 function selectWorkspaceTab(tab: WorkspaceTab) {
   if (tab === workspaceTab.value) return
   // 离开个股终端前先关闭持仓、数据状态等浮层，避免残留到其他工作区
   if (tab !== 'terminal') closeTerminalOverlays()
   const query = { ...route.query }
+  delete query.anomalyCode
+  delete query.matched
   if (tab === 'terminal') delete query.view
   else query.view = tab
   void router.replace({ query })
@@ -93,7 +106,10 @@ watch(
 detail = useStockDetail({ selected, searchOpen, getIntraday: () => intraday })
 const { profile, bars, chan, detailLoading, barsLoading, chanLoading, detailError, barsError, chanError, adjust, showChan, showStrokes, showSegments, showZhongshu, showSignals, chartMode, rows, barsAdjustLabel, fractals, strokes, segments, zhongshu, signals, divergences, verdictSummary, verdictConfidenceLabel, adjustWarning, selectStock, setAdjust, setChartMode } = detail
 
-intraday = useIntraday({ selected, profile, chartMode, marketTrading, getRows: () => rows.value })
+intraday = useIntraday({
+  selected, profile, chartMode, marketTrading, getRows: () => rows.value,
+  active: computed(() => workspaceTab.value === 'terminal' && !indexMode.value && !themeMode.value)
+})
 const { intradayBars, intradayBarsDate, intradayBarsLoading, intradayBarsError, timeshareData, timeshareLoading, timeshareError, timeshareFallback, minutesData, minutesLoading, minutesError, intradayBarOption, timeshareOption, timeshareHasData, timeshareReason, minuteRows, minutePeriod, minuteOption, intradayDialog, dialogCanRefresh, dialogSummary, dialogHasData, dialogWarnings, dialogOption, loadIntradayDialog, openIntradayDialog, closeIntradayDialog, onChartClick } = intraday
 
 const trading = useTrading({ selected, profile, marketTrading, closePicks: () => { picksOpen.value = false }, openIntradayDialog })
@@ -167,9 +183,13 @@ async function openTheme(group: any) {
   indexMode.value = false
   selectedTheme.value = group
   themeMode.value = true
+  themeBars.value = null
+  await loadTheme(group)
+}
+
+async function loadTheme(group: any) {
   themeLoading.value = true
   themeError.value = ''
-  themeBars.value = null
   const seq = ++themeSeq
   try {
     const data = await api.get(
@@ -190,7 +210,7 @@ watch([defaultIndex, workspaceTab], ([idx, tab]) => {
   if (idx && tab === 'terminal' && !selected.value && !themeMode.value && !indexMode.value) {
     void openIndex(idx)
   }
-})
+}, { flush: 'post' })
 
 async function openIndex(idx: any) {
   if (!idx?.code) return
@@ -200,6 +220,10 @@ async function openIndex(idx: any) {
   indexMode.value = true
   indexBars.value = null
   indexChan.value = null
+  await loadIndex(idx)
+}
+
+async function loadIndex(idx: any) {
   indexError.value = ''
   indexChanError.value = ''
   indexLoading.value = true
@@ -224,6 +248,20 @@ async function openIndex(idx: any) {
   indexLoading.value = false
   indexChanLoading.value = false
 }
+
+const refreshMarketChart = useMarketRefresh(
+  () => marketTrading.value,
+  () => {
+    if (workspaceTab.value !== 'terminal') return
+    if (indexMode.value) void loadIndex(selectedIndex.value)
+    else if (themeMode.value) void loadTheme(selectedTheme.value)
+  },
+  () => indexMode.value ? indexLoading.value : themeMode.value && themeLoading.value,
+  () => (indexMode.value ? indexError.value || indexChanError.value : themeError.value) ? '' : marketTs.value
+)
+watch(workspaceTab, (tab) => {
+  if (tab === 'terminal') refreshMarketChart()
+})
 
 async function openAnchorStock(stock: any) {
   await router.replace({ path: '/stocks' })
@@ -286,11 +324,13 @@ onMounted(() => {
     <MarketStrip
       :compact="workspaceTab !== 'terminal'"
       :active-code="workspaceTab === 'terminal' && indexMode ? selectedIndex?.code : ''"
-      @update:market-trading="marketTrading = $event" @select-index="openIndex" @initial-index="defaultIndex = $event"
+      @update:market-ts="marketTs = $event" @update:market-trading="marketTrading = $event" @select-index="openIndex" @initial-index="defaultIndex = $event"
     />
     <div class="stock-terminal" :class="{ 'is-terminal': workspaceTab === 'terminal' }">
       <WorkbenchSidebar
         v-model:open="themeGroupsOpen"
+        :market-ts="marketTs"
+        :market-trading="marketTrading"
         :data-date="dataDate"
         :selected-code="selected?.code"
         @update:data-date="dataDate = $event"
@@ -322,6 +362,8 @@ onMounted(() => {
           />
           <template v-else>
             <TerminalToolbar
+              :market-ts="marketTs"
+              :market-trading="marketTrading"
               :compare-open="compareOpen" :profile="profile"
               :current-position="currentPosition" :can-sell="canSell" :chart-mode="chartMode" :adjust="adjust"
               :show-chan="showChan" :show-strokes="showStrokes" :show-segments="showSegments" :show-zhongshu="showZhongshu"
@@ -336,7 +378,7 @@ onMounted(() => {
               :selected="selected" :detail-loading="detailLoading" :detail-error="detailError" :bars-error="barsError"
               :rows="rows" :bars-loading="barsLoading" :chart-mode="chartMode" :chart-option="chartOption"
               :intraday-bars-loading="intradayBarsLoading" :intraday-bars-error="intradayBarsError" :intraday-bars="intradayBars"
-              :timeshare-reason="timeshareReason" :timeshare-loading="timeshareLoading" :timeshare-has-data="timeshareHasData"
+              :timeshare-reason="timeshareReason" :timeshare-error="timeshareError" :timeshare-loading="timeshareLoading" :timeshare-has-data="timeshareHasData"
               :timeshare-option="timeshareOption" :minutes-loading="minutesLoading" :minutes-error="minutesError"
               :minute-rows="minuteRows" :minutes-data="minutesData" :minute-option="minuteOption"
               :verdict-summary="verdictSummary" :verdict-confidence-label="verdictConfidenceLabel"
@@ -381,9 +423,15 @@ onMounted(() => {
           <DataStatusDrawer v-model:open="drawerOpen" />
         </template>
 
+        <LeadersView v-else-if="workspaceTab === 'leaders'" v-model:matched-only="leadersMatchedOnly" @open-stock="openAnchorStock" />
         <div class="workspace-scroll" v-else>
-          <CockpitView v-if="workspaceTab === 'cockpit'" :market-trading="marketTrading" @open-stock="openAnchorStock" />
-          <BacktestView v-else-if="workspaceTab === 'backtest'" />
+          <div class="workspace-content">
+            <CockpitView v-if="workspaceTab === 'cockpit'" :market-trading="marketTrading" @open-stock="openAnchorStock" />
+            <AnomalyView v-else-if="workspaceTab === 'anomaly'" :market-trading="marketTrading"
+              :market-ts="marketTs" :initial-code="String(route.query.anomalyCode || '')" @open-stock="openAnchorStock" />
+            <LhbView v-else-if="workspaceTab === 'lhb'" :stock="selected ?? undefined" @open-stock="openAnchorStock" />
+            <BacktestView v-else-if="workspaceTab === 'backtest'" />
+          </div>
         </div>
       </div>
 
@@ -443,6 +491,9 @@ onMounted(() => {
   flex: 1;
   min-height: 0;
   overflow: auto;
+}
+// 留白随内容滚走，吸顶表头才能紧贴行情栏。
+.workspace-content {
   padding: 20px clamp(12px, 2vw, 36px) 40px;
 }
 @media (max-width: 700px) {

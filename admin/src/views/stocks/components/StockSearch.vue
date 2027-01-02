@@ -102,8 +102,10 @@ defineExpose({ rootEl, close })
             <span class="badge muted" v-if="r.is_delisted">退市</span>
           </span>
           <span class="board">{{ boardLabel(r.board) }}</span>
-          <span class="price">{{ num(r.last_close, 2) }}</span>
-          <span class="chg" :class="trendClass(r.pct_chg)">{{ pctNum(r.pct_chg) }}</span>
+          <span class="price" :title="r.quote?.ts || r.quote?.date || r.last_date">
+            {{ num(r.quote?.price ?? r.last_close, 2) }}
+          </span>
+          <span class="chg" :class="trendClass(r.quote ? r.quote.pct_chg : r.pct_chg)">{{ pctNum(r.quote ? r.quote.pct_chg : r.pct_chg) }}</span>
         </div>
       </div>
       <div class="terminal-search-foot">

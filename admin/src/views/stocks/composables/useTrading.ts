@@ -1,5 +1,6 @@
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import type { Ref } from 'vue'
+import { useMarketRefresh } from './useMarketRefresh'
 import { ElMessageBox } from 'element-plus'
 import { api } from '../../../api'
 import { num } from '../../../format'
@@ -30,7 +31,6 @@ export function useTrading(deps: TradingDeps) {
   const settingsBusy = ref(false)
   const settingsError = ref('')
   const importBusy = ref(false)
-  let positionTimer: number | undefined
   let tradesSeq = 0
 
   const positionRows = computed<any[]>(() =>
@@ -98,22 +98,11 @@ export function useTrading(deps: TradingDeps) {
     openPositionPanel()
   }
 
-  function stopPositionTimer() {
-    if (positionTimer) {
-      window.clearInterval(positionTimer)
-      positionTimer = undefined
-    }
-  }
-
-  function syncPositionTimer() {
-    stopPositionTimer()
-    if (!positionOpen.value || !marketTrading.value) return
-    positionTimer = window.setInterval(() => {
-      if (positionOpen.value && marketTrading.value) void loadPositions()
-    }, 60_000)
-  }
-
-  watch([positionOpen, marketTrading], syncPositionTimer)
+  useMarketRefresh(
+    () => marketTrading.value,
+    () => { if (positionOpen.value) void loadPositions() },
+    () => positionLoading.value || tradesLoading.value
+  )
   watch(
     () => account.value?.initial_cash,
     (value) => {
@@ -188,16 +177,16 @@ export function useTrading(deps: TradingDeps) {
     }
   }
 
-  function buyCurrent() {
+  function buyCurrent(price?: number) {
     const code = String(profile.value?.code || selected.value?.code || '')
     if (!code) return
-    openTrade(code, String(profile.value?.name || selected.value?.name || ''), 'buy', Number(profile.value?.last_close))
+    openTrade(code, String(profile.value?.name || selected.value?.name || ''), 'buy', price)
   }
 
-  function sellCurrent() {
+  function sellCurrent(price?: number) {
     const pos = currentPosition.value
     if (!pos) return
-    openTrade(pos.code, pos.name, 'sell', Number(pos.last_price))
+    openTrade(pos.code, pos.name, 'sell', price)
   }
 
   function setTradeFraction(ratio: number) {
@@ -319,10 +308,6 @@ export function useTrading(deps: TradingDeps) {
 
   onMounted(() => {
     void loadPositions()
-  })
-
-  onBeforeUnmount(() => {
-    stopPositionTimer()
   })
 
   return {

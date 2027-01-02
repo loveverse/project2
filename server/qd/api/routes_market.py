@@ -50,7 +50,8 @@ def _intraday_indices(db, target: str) -> list[dict]:
     try:
         rows = db.query(
             "SELECT code, name, close, preclose, pct_chg FROM intraday_index "
-            "WHERE date = ? AND ts = (SELECT MAX(ts) FROM intraday_index WHERE date = ?)",
+            "WHERE date = ? AND ts = (SELECT MAX(ts) FROM intraday_index WHERE date = ?) "
+            "AND code IN ('sh000001', 'sz399001', 'sz399006', 'sh000688')",
             (target, target),
         )
     except Exception:  # noqa: BLE001 - 缺表/查询失败静默回退 index_bars

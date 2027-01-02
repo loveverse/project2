@@ -11,9 +11,11 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.combining import OrTrigger
 from apscheduler.triggers.cron import CronTrigger
 
 from qd.config import load_config
@@ -44,9 +46,34 @@ def is_trading_day(db: Database, date: str | None = None) -> bool:
         total = db.query("SELECT COUNT(*) AS n FROM trade_calendar")
         if not total.empty and int(total.iloc[0]["n"] or 0) > 0:
             return False
-    except Exception:  # noqa: BLE001 - 无日历表时退回工作日判断
-        pass
+    except Exception as exc:  # noqa: BLE001 - 无日历表时退回工作日判断
+        log.debug("交易日历查询失败，按工作日判断: %s", exc)
     return dt.date.fromisoformat(target).weekday() < 5
+
+
+def _expired_calendar_end(db: Database, today: dt.date) -> str:
+    """返回已过期日历的末日。空库留给启动自检，日历覆盖范围内的休市日不补。"""
+    dates = db.query("SELECT date FROM trade_calendar ORDER BY date DESC LIMIT 1")
+    last = "" if dates.empty else str(dates.iloc[0]["date"])[:10]
+    return last if last < today.isoformat() else ""
+
+
+def _refresh_calendar(db: Database, cfg: dict) -> dict:
+    """只追加日历尾部。避免与启动自检共用 Baostock 连接，也不按工作日猜交易日。"""
+    from qd.sync.history_sync import _ak_trade_dates
+
+    today = _now().date()
+    last = _expired_calendar_end(db, today)
+    if not last:
+        return {"skipped": True}
+    start = (dt.date.fromisoformat(last) + dt.timedelta(days=1)).isoformat()
+    dates = _ak_trade_dates(start, f"{today.year}-12-31")
+    if dates.empty or dates["date"].max() < today.isoformat():
+        return {"error": "新浪交易日历尚未覆盖今日", "through": last}
+    written = db.upsert("trade_calendar", dates, ["date"])
+    if _SCHEDULER is not None:
+        _prime_intraday(_SCHEDULER, cfg)
+    return {"written": written, "through": dates["date"].max()}
 
 
 def _record(db: Database, name: str, ok: bool, detail: Any = None) -> None:
@@ -62,21 +89,29 @@ def _record(db: Database, name: str, ok: bool, detail: Any = None) -> None:
         log.warning("写入任务状态失败 %s: %s", name, exc)
 
 
-def _guard(name: str, fn: Callable[[], Any], need_trading_day: bool = True) -> Callable[[], None]:
+def _guard(
+    name: str, fn: Callable[[Database, dict], Any], need_trading_day: bool = True
+) -> Callable[[], None]:
     def _job() -> None:
         cfg = load_config()
         db = get_db(cfg["app"]["db_path"])
-        if need_trading_day and not is_trading_day(db):
-            _record(db, name, True, "非交易日跳过")
-            log.info("%s: 非交易日跳过", name)
-            return
         try:
+            if need_trading_day and not is_trading_day(db):
+                covered = not _expired_calendar_end(db, _now().date())
+                detail = "非交易日跳过" if covered else "交易日历未覆盖今日，暂停抓取"
+                _record(db, name, covered, detail)
+                log.info("%s: %s", name, detail)
+                return
             result = fn(db, cfg)
+            if isinstance(result, dict) and (result.get("error") or result.get("ok") is False):
+                _record(db, name, False, _summarize(result))
+                log.warning("%s 失败: %s", name, result.get("error") or "校验未通过")
+                return
             _record(db, name, True, _summarize(result))
             log.info("%s 完成", name)
-        except Exception as exc:  # noqa: BLE001 - 单任务失败不阻塞调度
+        except Exception as exc:  # 单任务失败不阻塞调度
             _record(db, name, False, f"{type(exc).__name__}: {exc}")
-            log.exception("%s 失败: %s", name, exc)
+            log.exception("%s 失败", name)
 
     return _job
 
@@ -200,13 +235,15 @@ def _close_sync(db: Database, cfg: dict) -> dict:
 def _intraday_tick(db: Database, cfg: dict) -> dict:
     from qd.sync.intraday_sync import sync_intraday_snapshot
 
-    return sync_intraday_snapshot(db, cfg)
+    # _guard 已检查交易日。11:30 定时任务即使晚几秒执行也要保留上午收盘价。
+    now = _now()
+    return sync_intraday_snapshot(db, cfg, force=(now.hour, now.minute) == (11, 30))
 
 
 def _intraday_close(db: Database, cfg: dict) -> dict:
     from qd.sync.intraday_sync import sync_intraday_snapshot
 
-    return sync_intraday_snapshot(db, cfg, force=True)
+    return sync_intraday_snapshot(db, cfg, force=True, full=True)
 
 
 def _close_verify(db: Database, cfg: dict) -> dict:
@@ -233,6 +270,22 @@ def _auction_finalize(db: Database, cfg: dict) -> dict:
 
     result = finalize_auction(db, cfg, write=True)
     return {"date": result["capture"]["date"], "summary": result["decisions"].get("summary")}
+
+
+def _lhb_sync(db: Database, cfg: dict) -> dict:
+    """当日盘后刷新，顺带补齐最近四个交易日缺口。"""
+    from qd.sync.lhb_sync import sync_lhb, trade_days
+
+    today = _now().date()
+    days = trade_days(db, (today - dt.timedelta(days=30)).isoformat(), today.isoformat())
+    if not days:
+        return {"skipped": True}
+    result = sync_lhb(db, days[-5:][0], today.isoformat(), refresh_end=True)
+    if result["failed"]:
+        first = result["errors"][0]
+        raise RuntimeError(f"龙虎榜同步失败 {result['failed']}/{result['total']} 天，"
+                           f"{first['date']}：{first['error']}")
+    return result
 
 
 def _daily_stats(db: Database, cfg: dict) -> dict:
@@ -276,6 +329,33 @@ def _at(value: str, default: tuple[int, int]) -> tuple[int, int]:
         return default
 
 
+def intraday_interval(cfg: dict) -> int:
+    try:
+        return max(1, min(int((cfg.get("schedule") or {}).get("intraday_interval_minutes", 3)), 60))
+    except (TypeError, ValueError):
+        return 3
+
+
+def intraday_minutes(interval: int) -> list[int]:
+    """按自午夜起的分钟数列出采样时间，含上午收盘。15:00 另由定稿任务处理。"""
+    return [
+        *range(9 * 60 + 30, 11 * 60 + 30, interval),
+        11 * 60 + 30,
+        *range(13 * 60, 15 * 60, interval),
+    ]
+
+
+def _intraday_trigger(interval: int, tz: str) -> OrTrigger:
+    minutes: dict[int, list[str]] = {}
+    for total in intraday_minutes(interval):
+        hour, minute = divmod(total, 60)
+        minutes.setdefault(hour, []).append(str(minute))
+    return OrTrigger([
+        CronTrigger(day_of_week="mon-fri", hour=hour, minute=",".join(values), timezone=tz)
+        for hour, values in minutes.items()
+    ])
+
+
 def build_scheduler(cfg: dict | None = None) -> BackgroundScheduler:
     """构建（不启动）调度器；重复调用返回同一实例。"""
     global _SCHEDULER
@@ -285,6 +365,15 @@ def build_scheduler(cfg: dict | None = None) -> BackgroundScheduler:
     schedule = cfg.get("schedule", {}) or {}
     tz = (cfg.get("app", {}) or {}).get("timezone", "Asia/Shanghai")
     scheduler = BackgroundScheduler(timezone=tz, job_defaults={"coalesce": True, "max_instances": 1})
+
+    # 早盘前检查，若上游暂不可用则午休再试。日历已覆盖时只查本地。
+    scheduler.add_job(
+        _guard("calendar_refresh", _refresh_calendar, need_trading_day=False),
+        CronTrigger(day_of_week="mon-fri", hour="9,12", minute=0, timezone=tz),
+        misfire_grace_time=3 * 3600,
+        id="calendar_refresh",
+        name="交易日历到期补查",
+    )
 
     hour, minute = _at(schedule.get("close_sync", "15:10"), (15, 10))
     scheduler.add_job(
@@ -309,17 +398,10 @@ def build_scheduler(cfg: dict | None = None) -> BackgroundScheduler:
         name="9:26 竞价定稿",
     )
 
-    interval = schedule.get("intraday_interval_minutes", 3)
-    try:
-        interval = max(1, min(int(interval), 60))
-    except (TypeError, ValueError):
-        interval = 3
     scheduler.add_job(
         _guard("intraday_tick", _intraday_tick),
-        CronTrigger(
-            day_of_week="mon-fri", hour="9-11,13-14",
-            minute=f"*/{interval}", timezone=tz,
-        ),
+        _intraday_trigger(intraday_interval(cfg), tz),
+        misfire_grace_time=59,
         id="intraday_tick",
         name="盘中实时快照",
     )
@@ -328,6 +410,7 @@ def build_scheduler(cfg: dict | None = None) -> BackgroundScheduler:
     scheduler.add_job(
         _guard("intraday_close", _intraday_close),
         CronTrigger(day_of_week="mon-fri", hour=hour, minute=minute, timezone=tz),
+        misfire_grace_time=300,
         id="intraday_close",
         name="15:00 收盘定稿快照",
     )
@@ -365,6 +448,14 @@ def build_scheduler(cfg: dict | None = None) -> BackgroundScheduler:
         name="回测日报",
     )
 
+    hour, minute = _at(schedule.get("lhb_sync", "18:30"), (18, 30))
+    scheduler.add_job(
+        _guard("lhb_sync", _lhb_sync),
+        CronTrigger(day_of_week="mon-fri", hour=hour, minute=minute, timezone=tz),
+        id="lhb_sync",
+        name="盘后龙虎榜及席位同步",
+    )
+
     hour, minute = _at(schedule.get("weekly_calibrate", "17:30"), (17, 30))
     scheduler.add_job(
         _guard("weekly_calibrate", _weekly_calibrate),
@@ -377,9 +468,39 @@ def build_scheduler(cfg: dict | None = None) -> BackgroundScheduler:
     return scheduler
 
 
+def _prime_intraday(scheduler: BackgroundScheduler, cfg: dict) -> None:
+    """盘中启动且当前快照缺失或过期时，沿用同一个任务立即抓取，不回放历史。"""
+    from qd.sync.intraday_sync import is_intraday_session
+
+    now = _now()
+    db = get_db(cfg["app"]["db_path"])
+    if now.weekday() < 5 and now.hour >= 9 and _expired_calendar_end(db, now.date()):
+        # 网络请求交给调度线程，补到今日后再判断是否需要盘中快照。
+        scheduler.get_job("calendar_refresh").modify(next_run_time=now)
+        return
+    if not is_intraday_session(db, now=now) or now.hour == 15:
+        return
+    job = scheduler.get_job("intraday_tick")
+    upcoming = job.trigger.get_next_fire_time(None, now)
+    if upcoming and 0 < (upcoming - now).total_seconds() < 30:
+        return
+    cutoff = now - dt.timedelta(minutes=intraday_interval(cfg))
+    recent = db.query(
+        "SELECT 1 FROM intraday_market WHERE date = ? AND ts > ? LIMIT 1",
+        (now.date().isoformat(), cutoff.strftime("%Y-%m-%d %H:%M:%S")),
+    )
+    if recent.empty:
+        job.modify(next_run_time=now)
+
+
 def start_scheduler(cfg: dict | None = None) -> BackgroundScheduler:
+    cfg = cfg or load_config()
     scheduler = build_scheduler(cfg)
     if not scheduler.running:
+        try:
+            _prime_intraday(scheduler, cfg)
+        except Exception as exc:  # noqa: BLE001 - 未建表等情况不能阻止后续定时任务
+            log.warning("检查启动快照失败: %s", exc)
         scheduler.start()
         log.info("调度器已启动，任务 %d 个", len(scheduler.get_jobs()))
     return scheduler

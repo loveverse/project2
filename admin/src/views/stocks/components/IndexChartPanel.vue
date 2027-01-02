@@ -97,7 +97,7 @@ const emptyText = computed(() => String(props.bars?.warnings?.[0] || '暂无指�
       <span class="index-date">{{ latest.date }}</span>
     </div>
     <div class="index-chart">
-      <div class="index-state" v-if="error">
+      <div class="index-state" v-if="error && !hasRows">
         <div class="error-box" style="margin: 0">{{ error }}</div>
       </div>
       <div class="index-state" v-else-if="loading && !hasRows">
@@ -110,6 +110,7 @@ const emptyText = computed(() => String(props.bars?.warnings?.[0] || '暂无指�
       <div class="index-loading" v-if="loading && hasRows">更新指数 K 线…</div>
     </div>
     <div class="index-info">
+      <span v-if="error && hasRows" class="down">刷新失败，显示上次数据</span>
       <span v-if="sourceText">数据来源 · {{ sourceText }}</span>
       <span v-if="hasRows">{{ rows[0].date }} 至 {{ latest.date }} · {{ rows.length }} 根 K 线</span>
       <span v-if="chanReady">笔 {{ chanStrokeCount }} · 段 {{ chanSegmentCount }} · 中枢 {{ chanZhongshuCount }}</span>

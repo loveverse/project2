@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from typing import Any
 
 import pandas as pd
@@ -80,15 +81,36 @@ def sync_theme_registry(db, cfg, ak=None) -> int:
     return db.upsert("theme_registry", out, REGISTRY_COLS)
 
 
-def sync_theme_members(db, cfg, ak=None, limit: int = 0) -> int:
-    """逐个板块抓取当前成分并覆盖写入 stock_theme_membership。"""
+def _replace_members(db, code: str, frame: pd.DataFrame, as_of: str) -> int:
+    if frame.empty or not frame["theme_code"].eq(code).all():
+        raise ValueError("成分为空或板块代码不符")
+    data = frame.assign(is_primary=False, quality="snapshot", as_of=as_of)
+    data = data[MEMBERSHIP_COLS].copy()
+    if "reason" in frame:
+        data["concept_reason"] = frame["reason"]
+    # 成分是当前快照。仅 upsert 会让已经移出板块的股票继续参与排名。
+    with db.transaction() as conn:
+        conn.register("_members", data)
+        conn.execute(
+            "DELETE FROM stock_theme_membership WHERE theme_code = ? AND source = 'eastmoney'",
+            (code,),
+        )
+        conn.execute("INSERT INTO stock_theme_membership BY NAME SELECT * FROM _members")
+    return len(data)
+
+
+def sync_theme_members(
+    db, cfg, ak=None, limit: int = 0, *,
+    include_inactive: bool = False,
+    progress: Callable[[dict], None] | None = None,
+) -> int:
+    """默认只同步启用的板块。找龙头可显式包含全部板块，不改变策略筛选。"""
     if not _concept_cfg(cfg).get("enabled", True):
         log.info("concept 配置未启用，跳过概念成分同步")
         return 0
 
-    boards = db.query(
-        "SELECT theme_code, theme_name FROM theme_registry WHERE is_active = TRUE ORDER BY theme_code"
-    )
+    where = "" if include_inactive else "WHERE is_active = TRUE"
+    boards = db.query(f"SELECT theme_code, theme_name FROM theme_registry {where} ORDER BY theme_code")
     if boards.empty:
         log.warning("theme_registry 为空，请先执行 sync-theme-registry")
         return 0
@@ -96,33 +118,29 @@ def sync_theme_members(db, cfg, ak=None, limit: int = 0) -> int:
         boards = boards.head(int(limit))
 
     cache_dir = _cache_dir(cfg)
-    interval = _interval(cfg)
     as_of = now_cn().date().isoformat()
-    frames: list[pd.DataFrame] = []
+    interval = _interval(cfg) if ak is not None else 0
+    if ak is None:
+        groups = concept_boards.concept_snapshot(cache_dir).groupby("theme_code")
 
-    for idx, row in enumerate(boards.to_dict("records")):
-        name = str(row["theme_name"])
-        code = str(row["theme_code"])
+    written = failed = 0
+    for idx, row in enumerate(boards.itertuples(index=False), start=1):
+        code = str(row.theme_code)
+        name = str(row.theme_name)
         try:
-            frame = concept_boards.concept_members(
-                name, theme_code=code, ak=ak, cache_dir=cache_dir
-            )
+            if ak is None:
+                frame = groups.get_group(code)
+            else:
+                frame = concept_boards.concept_members(name, theme_code=code, ak=ak, cache_dir=cache_dir)
+            written += _replace_members(db, code, frame, as_of)
         except Exception as exc:  # noqa: BLE001 - 单板块失败不影响其余板块
             log.warning("概念成分同步失败 %s(%s): %s", name, code, exc)
-            frame = pd.DataFrame()
-        if not frame.empty:
-            frame = frame.copy()
-            frame["is_primary"] = False
-            frame["quality"] = "snapshot"
-            frame["as_of"] = as_of
-            frames.append(frame[MEMBERSHIP_COLS])
-        if interval and idx < len(boards) - 1:
+            failed += 1
+        if progress:
+            progress({"done": idx, "total": len(boards), "failed": failed})
+        if interval and idx < len(boards):
             time.sleep(interval)
-
-    if not frames:
-        return 0
-    out = pd.concat(frames, ignore_index=True)[MEMBERSHIP_COLS]
-    return db.upsert("stock_theme_membership", out, MEMBERSHIP_COLS)
+    return written
 
 
 def sync_theme_index(

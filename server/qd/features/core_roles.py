@@ -21,6 +21,7 @@ import numpy as np
 import pandas as pd
 
 from qd.features import theme_review
+from qd.store.intraday import latest_prices
 from qd.features.theme_cluster import _recent_dates, parent_of, theme_cycle, zt_frame
 
 STANDARD_COLUMNS = [
@@ -273,18 +274,8 @@ def _static_feature_rows(db, targets: list[str], target: str) -> dict[str, dict]
 
 def _intraday_feature_rows(db, targets: list[str], target: str) -> dict[str, dict]:
     """当日最新盘中快照，``price`` 即当日价格。"""
-    placeholders = ",".join("?" for _ in targets)
     try:
-        frame = db.query(
-            "SELECT date, ts, code, name, price, pct_chg, amount, boards, is_zt, "
-            "is_broken, open, high, low, preclose FROM ("
-            "SELECT date, ts, code, name, price, pct_chg, amount, boards, is_zt, "
-            "is_broken, open, high, low, preclose, "
-            "ROW_NUMBER() OVER (PARTITION BY code ORDER BY ts DESC) AS rn "
-            f"FROM intraday_snapshots WHERE date = ? AND code IN ({placeholders})"
-            ") WHERE rn = 1",
-            (target, *targets),
-        )
+        frame = latest_prices(db, target, targets)
     except Exception:  # noqa: BLE001 - 缺表/无盘中数据时按无数据处理
         return {}
     if frame is None or frame.empty:

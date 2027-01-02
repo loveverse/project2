@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useMarketRefresh } from '../stocks/composables/useMarketRefresh'
 import { api, qs } from '../../api'
 import EChart from '../../components/EChart.vue'
 import { money, pctNum, trendClass } from '../../format'
@@ -28,7 +29,6 @@ const capacity = computed(() => [...peers.value].sort((a,b) => b.amount - a.amou
 const error = ref('')
 const loading = ref(false)
 let request = 0
-let timer: number | undefined
 function selectGroup(g: Group) {
   theme.value = g.theme
   focusCode.value = (g.members.find(s => s.roles.includes('候选')) || g.members[0])?.code || ''
@@ -53,13 +53,13 @@ async function load(keep = false) {
     if (seq === request) loading.value = false
   }
 }
-onMounted(() => {
-  void load()
-  timer = window.setInterval(() => {
-    if (!document.hidden && props.marketTrading && !date.value && !loading.value) void load(true)
-  }, 60000)
-})
-onBeforeUnmount(() => { request++; window.clearInterval(timer) })
+onMounted(() => { void load() })
+onBeforeUnmount(() => { request++ })
+useMarketRefresh(
+  () => props.marketTrading,
+  () => { if (!date.value) void load(true) },
+  () => loading.value
+)
 
 const minutes = Array.from({length: 242}, (_, i) => {
   const t = i < 121 ? 570 + i : 780 + i - 121

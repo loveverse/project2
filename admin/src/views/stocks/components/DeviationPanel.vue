@@ -50,9 +50,9 @@ const unavailableReason = computed(() => {
 const resultLabel = computed(() => {
   const sim = simulation.value
   if (!sim) return ''
-  if (sim.severe) return 'T+1触发严重异动'
-  if (sim.severe_down) return 'T+1下跌严重异动'
-  return 'T+1安全'
+  if (sim.severe) return '固定窗口 · 次日严重异动'
+  if (sim.severe_down) return '固定窗口 · 次日下跌严重异动'
+  return '固定窗口 · 次日未达严重线'
 })
 
 const resultClass = computed(() => {
@@ -346,6 +346,9 @@ onBeforeUnmount(() => {
       <span v-if="simulation" class="dev-status" :class="resultClass">{{ resultLabel }}</span>
       <span v-if="loading" class="dev-meta">更新中…</span>
       <span v-if="!expanded && (error || unavailableReason)" class="dev-meta">暂无数据</span>
+      <RouterLink v-if="code" class="trigger-link"
+        :to="{ path: '/stocks', query: { view: 'anomaly', anomalyCode: code } }"
+        title="在异动监控中按窗口内各个起点反推最低收盘价">查异动触发价</RouterLink>
       <button :aria-expanded="expanded" class="dev-toggle" type="button" @click="expanded = !expanded">
         {{ expanded ? '收起' : '展开' }}
       </button>
@@ -476,6 +479,10 @@ onBeforeUnmount(() => {
   color: #ffedd5;
   background: rgba(249, 115, 22, 0.20);
   border: 1px solid rgba(251, 146, 60, 0.7);
+}
+.trigger-link {
+  color: var(--accent);
+  white-space: nowrap;
 }
 .dev-toggle {
   margin-left: auto;

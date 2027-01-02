@@ -1,0 +1,475 @@
+# 营业部全名按东方财富龙虎榜披露原文匹配。来源只证明市场上有此称谓，不能证明账户身份。
+# 同一营业部可有多个历史名称或标签。变更名称按东财 OPERATEDEPT_CODE 核对，保留不同写法。
+# 日期为标签适用区间，含首尾日。未注明区间时仅作历史归类，不代表始终有同一资金参与。
+- alias: 章盟主
+  seat: 国泰海通证券股份有限公司上海长宁区江苏路证券营业部
+  source: https://finance.eastmoney.com/a/202601233629212267.html
+  note: 每日经济新闻 2026-01-23 · 报道关联，具体交易者未核实。
+- alias: 章盟主
+  seat: 国泰君安证券股份有限公司上海江苏路证券营业部
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001017ju2
+  note: 私募排排网 2025-02-24 · 报道提及原国泰君安上海江苏路，历史关联。
+- alias: 章盟主
+  seat: 国泰君安证券股份有限公司上海江苏路营业部
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001017ju2
+  note: 私募排排网 2025-02-24 · 报道提及原国泰君安上海江苏路，历史关联。
+- alias: 章盟主
+  seat: 国泰海通证券股份有限公司上海江苏路营业部
+  source: https://finance.eastmoney.com/a/202601233629212267.html
+  note: 每日经济新闻 2026-01-23 · 按东财江苏路同一营业部编码 10025080 关联不同名称。
+- alias: 章盟主
+  seat: 国泰海通证券股份有限公司上海江苏路证券营业部
+  source: https://finance.eastmoney.com/a/202601233629212267.html
+  note: 每日经济新闻 2026-01-23 · 按东财江苏路同一营业部编码 10025080 关联不同名称。
+- alias: 章盟主
+  seat: 国泰海通证券股份有限公司长宁区江苏路证券营业部
+  source: https://finance.eastmoney.com/a/202601233629212267.html
+  note: 每日经济新闻 2026-01-23 · 按东财江苏路同一营业部编码 10025080 关联不同名称。
+- alias: 章盟主
+  seat: 国泰君安证券股份有限公司上海海阳西路证券营业部
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001017ju2
+  note: 私募排排网 2025-02-24 · 海阳西路历史标签，东财同一营业部编码 10000526029。
+- alias: 章盟主
+  seat: 国泰海通证券股份有限公司上海海阳西路营业部
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001017ju2
+  note: 私募排排网 2025-02-24 · 海阳西路历史标签，东财同一营业部编码 10000526029。
+- alias: 章盟主
+  seat: 国泰海通证券股份有限公司上海海阳西路证券营业部
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001017ju2
+  note: 私募排排网 2025-02-24 · 海阳西路历史标签，东财同一营业部编码 10000526029。
+- alias: 章盟主
+  seat: 国泰海通证券股份有限公司上海浦东新区海阳西路证券营业部
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001017ju2
+  note: 私募排排网 2025-02-24 · 海阳西路历史标签，东财同一营业部编码 10000526029。
+- alias: 章盟主
+  seat: 国泰海通证券股份有限公司宁波广福街证券营业部
+  source: https://finance.eastmoney.com/a/202601063609901181.html
+  note: 界面新闻 2026-01-06 · 广福街历史标签，东财同一营业部编码 10023415。
+- alias: 章盟主
+  seat: 国泰君安证券股份有限公司宁波广福街证券营业部
+  source: https://finance.eastmoney.com/a/202601063609901181.html
+  note: 界面新闻 2026-01-06 · 广福街历史标签，东财同一营业部编码 10023415。
+
+- alias: 陈小群
+  seat: 中国银河证券股份有限公司大连黄河路证券营业部
+  source: https://finance.eastmoney.com/a/202601233629212267.html
+  note: 每日经济新闻 2026-01-23 · 媒体常用标签，该营业部有多名客户。
+- alias: 陈小群
+  seat: 中国银河证券股份有限公司大连金马路证券营业部
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001016ikk
+  note: 私募排排网 2024-11-25 · 报道所列历史关联，当前使用情况未知。
+- alias: 陈小群
+  seat: 中国银河证券股份有限公司大连人民路证券营业部
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001016ikk
+  note: 私募排排网 2024-11-25 · 报道所列历史关联，当前使用情况未知。
+
+- alias: 方新侠
+  seat: 中信证券股份有限公司西安朱雀大街证券营业部
+  source: https://finance.eastmoney.com/a/202601063609901181.html
+  note: 界面新闻 2026-01-06 · 报道关联，具体交易者未核实。
+- alias: 方新侠
+  seat: 国投证券股份有限公司西安曲江池南路证券营业部
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001017ju2
+  note: 私募排排网 2025-02-24 · 报道关联，具体交易者未核实。
+
+- alias: 作手新一
+  seat: 国泰海通证券股份有限公司南京太平南路证券营业部
+  source: https://finance.eastmoney.com/a/202601233629212267.html
+  note: 每日经济新闻 2026-01-23 · 报道分别提及太平南路新旧名称，个人归属未核实。
+- alias: 作手新一
+  seat: 国泰君安证券股份有限公司南京太平南路证券营业部
+  source: https://finance.eastmoney.com/a/202601233629212267.html
+  note: 每日经济新闻 2026-01-23 · 报道分别提及太平南路新旧名称，个人归属未核实。
+
+- alias: 炒股养家
+  seat: 华鑫证券有限责任公司上海宛平南路证券营业部
+  source: https://finance.eastmoney.com/a/202601173622571814.html
+  note: 每日经济新闻 2026-01-17 · 报道关联，具体交易者未核实。
+- alias: 炒股养家
+  seat: 华鑫证券有限责任公司上海红宝石路证券营业部
+  source: https://www.jiemian.com/article/10554629.html
+  note: 界面新闻 2023-12-18 · 红宝石路历史标签，东财同一营业部编码 10582975。
+- alias: 炒股养家
+  seat: 华鑫证券有限责任公司上海长宁区红宝石路证券营业部
+  source: https://www.jiemian.com/article/10554629.html
+  note: 界面新闻 2023-12-18 · 红宝石路历史标签，东财同一营业部编码 10582975。
+
+- alias: 余哥
+  seat: 东吴证券股份有限公司苏州相城大道证券营业部
+  source: https://finance.eastmoney.com/a/202601233629212267.html
+  note: 每日经济新闻 2026-01-23 · 报道关联，具体交易者未核实。
+- alias: 余哥
+  seat: 财通证券股份有限公司普陀山证券营业部
+  source: https://finance.sina.com.cn/stock/observe/2024-09-25/doc-incqirix0847708.shtml
+  note: 21世纪经济报道 2024-09-25 · 报道所列历史关联，当前使用情况未知。
+- alias: 余哥
+  seat: 申港证券股份有限公司湖北分公司
+  source: https://finance.sina.com.cn/stock/observe/2024-09-25/doc-incqirix0847708.shtml
+  note: 21世纪经济报道 2024-09-25 · 报道所列历史关联，当前使用情况未知。
+- alias: 余哥
+  seat: 申港证券股份有限公司江苏分公司
+  source: https://finance.sina.com.cn/stock/observe/2024-09-25/doc-incqirix0847708.shtml
+  note: 21世纪经济报道 2024-09-25 · 报道所列历史关联，当前使用情况未知。
+- alias: 余哥
+  seat: 甬兴证券有限公司四川分公司
+  source: https://finance.sina.com.cn/stock/observe/2024-09-25/doc-incqirix0847708.shtml
+  note: 21世纪经济报道 2024-09-25 · 报道所列历史关联，当前使用情况未知。
+- alias: 余哥
+  seat: 甬兴证券有限公司慈溪新城大道北路证券营业部
+  source: https://finance.sina.com.cn/stock/observe/2024-09-25/doc-incqirix0847708.shtml
+  note: 21世纪经济报道 2024-09-25 · 报道所列历史关联，当前使用情况未知。
+
+- alias: 孙哥
+  seat: 中信证券股份有限公司上海溧阳路证券营业部
+  source: https://finance.eastmoney.com/a/202601173622571814.html
+  note: 每日经济新闻 2026-01-17 · 溧阳路历史标签，东财同一营业部编码 10045025。
+- alias: 孙哥
+  seat: 中信证券股份有限公司上海虹口区溧阳路证券营业部
+  source: https://finance.eastmoney.com/a/202601173622571814.html
+  note: 每日经济新闻 2026-01-17 · 溧阳路历史标签，东财同一营业部编码 10045025。
+
+- alias: 小鳄鱼
+  seat: 东方证券股份有限公司上海浦东新区源深路证券营业部
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001016ikk
+  note: 私募排排网 2024-11-25 · 报道关联，具体交易者未核实。
+
+- alias: 呼家楼
+  seat: 中信证券股份有限公司北京呼家楼证券营业部
+  source: https://finance.eastmoney.com/a/202601063609901181.html
+  note: 界面新闻 2026-01-06 · 报道关联，具体交易者未核实。
+- alias: 呼家楼
+  seat: 中信建投证券股份有限公司北京朝外大街证券营业部
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001016ikk
+  note: 私募排排网 2024-11-25 · 历史报道关联，客户可能重叠。
+- alias: 呼家楼
+  seat: 中信证券股份有限公司北京总部证券营业部
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001016ikk
+  note: 私募排排网 2024-11-25 · 历史报道关联，客户可能重叠。
+- alias: 呼家楼
+  seat: 中信证券股份有限公司上海凯滨路证券营业部
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001017ju2
+  note: 私募排排网 2025-02-24 · 凯滨路历史标签，东财同一营业部编码 10492220。
+- alias: 呼家楼
+  seat: 中信证券股份有限公司上海徐汇区凯滨路证券营业部
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001017ju2
+  note: 私募排排网 2025-02-24 · 凯滨路历史标签，东财同一营业部编码 10492220。
+
+- alias: 消闲派
+  seat: 国泰海通证券股份有限公司宜昌沿江大道证券营业部
+  source: https://finance.eastmoney.com/a/202601063609901181.html
+  note: 界面新闻 2026-01-06 · 报道关联，具体交易者未核实。
+- alias: 消闲派
+  seat: 国泰君安证券股份有限公司宜昌沿江大道证券营业部
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001017ju2
+  note: 私募排排网 2025-02-24 · 报道关联，具体交易者未核实。
+- alias: 消闲派
+  seat: 国泰君安证券股份有限公司宜昌珍珠路证券营业部
+  source: https://finance.sina.com.cn/wm/2024-09-18/doc-incpquyh7605209.shtml
+  note: 环球老虎财经 2024-09-18 · 报道关联，具体交易者未核实。
+- alias: 消闲派
+  seat: 国泰君安证券股份有限公司咸宁咸宁大道证券营业部
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001017ju2
+  note: 私募排排网 2025-02-24 · 报道关联，其他报道也将该席位关联到「低位挖掘」。
+
+- alias: 低位挖掘
+  seat: 国泰君安证券股份有限公司咸宁咸宁大道证券营业部
+  source: https://finance.sina.com.cn/wm/2024-09-18/doc-incpquyh7605209.shtml
+  note: 环球老虎财经 2024-09-18 · 报道关联，其他报道也将该席位关联到「消闲派」。
+
+- alias: 赵老哥
+  seat: 中国银河证券股份有限公司绍兴证券营业部
+  source: https://finance.eastmoney.com/a/202601173622571814.html
+  note: 每日经济新闻 2026-01-17 · 报道关联，其他报道也将该席位关联到「流沙河」。
+- alias: 赵老哥
+  seat: 中国银河证券股份有限公司绍兴鲁迅中路证券营业部
+  source: https://finance.eastmoney.com/a/202601173622571814.html
+  note: 每日经济新闻 2026-01-17 · 按东财绍兴营业部同一编码 10023543 延续历史标签。
+
+- alias: 流沙河
+  seat: 中国银河证券股份有限公司绍兴证券营业部
+  source: https://finance.sina.com.cn/wm/2024-09-18/doc-incpquyh7605209.shtml
+  note: 环球老虎财经 2024-09-18 · 报道关联，其他报道也将该席位关联到「赵老哥」。
+
+- alias: 92科比
+  seat: 国泰君安证券股份有限公司泰州鼓楼南路证券营业部
+  source: https://finance.sina.com.cn/stock/observe/2024-09-25/doc-incqirix0847708.shtml
+  note: 21世纪经济报道 2024-09-25 · 报道关联，具体交易者未核实。
+- alias: 92科比
+  seat: 兴业证券股份有限公司南京天元东路证券营业部
+  source: https://finance.sina.com.cn/stock/observe/2024-09-25/doc-incqirix0847708.shtml
+  note: 21世纪经济报道 2024-09-25 · 报道关联，具体交易者未核实。
+- alias: 92科比
+  seat: 国泰海通证券股份有限公司泰州鼓楼南路第二证券营业部
+  source: https://finance.sina.com.cn/stock/observe/2024-09-25/doc-incqirix0847708.shtml
+  note: 21世纪经济报道 2024-09-25 · 按东财泰州鼓楼南路同一编码 10467422 延续历史标签。
+
+- alias: 交易猿
+  seat: 华泰证券股份有限公司天津东丽开发区二纬路证券营业部
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001017ju2
+  note: 私募排排网 2025-02-24 · 媒体对该营业部的归类存在分歧，个人归属未核实。
+
+- alias: 毛老板
+  seat: 国泰君安证券股份有限公司北京光华路证券营业部
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001017ju2
+  note: 私募排排网 2025-02-24 · 报道所列历史关联，当前使用情况未知。
+
+- alias: 古北路
+  seat: 中信证券股份有限公司上海分公司
+  source: https://cj.sina.com.cn/articles/view/1667856794/6369799a001017ju2
+  note: 私募排排网 2025-02-24 · 历史报道关联，分公司汇总多名客户成交。
+
+- alias: 著名刺客
+  seat: 东莞证券股份有限公司北京分公司
+  source: https://www.nbd.com.cn/rss/toutiao/articles/3696333.html
+  note: 每日经济新闻 2024-12-23 · 报道关联，分公司汇总多名客户成交。
+
+- alias: 佛山无影脚
+  seat: 光大证券股份有限公司佛山绿景路证券营业部
+  source: https://www.infzm.com/contents/197779?source=202&source_1=197777
+  note: 南方周末 2020-12-16 · 历史市场称谓，当前使用情况未知。
+
+- alias: 复旦橙子橙
+  seat: 浙商证券股份有限公司杭州五星路证券营业部
+  source: https://finance.eastmoney.com/a/202612213960471324.html
+  note: 21世纪经济报道 2026-12-21 · 报道所列市场称谓，个人归属未核实。
+
+- alias: 深南东路
+  seat: 广发证券股份有限公司深圳后海证券营业部
+  source: https://finance.eastmoney.com/a/202612043947969143.html
+  note: 21世纪经济报道 2026-12-04 · 报道引用同花顺标签，个人归属未核实。
+
+- alias: 葛大佬
+  seat: 国泰海通证券股份有限公司上海分公司
+  source: https://finance.eastmoney.com/a/202612043947969143.html
+  note: 21世纪经济报道 2026-12-04 · 报道引用同花顺标签，分公司汇总多名客户成交。
+
+- alias: 上塘路
+  seat: 财通证券股份有限公司杭州上塘路证券营业部
+  source: https://www.jiemian.com/article/9677627.html
+  note: 界面新闻 2024-05-09 · 报道所列市场称谓，个人归属未核实。
+- alias: 上塘路
+  seat: 联储证券股份有限公司浙江分公司
+  source: https://www.jiemian.com/article/9677627.html
+  note: 界面新闻 2024-05-09 · 报道所列市场称谓，个人归属未核实。
+
+- alias: 宁波桑田路
+  seat: 国盛证券股份有限公司宁波桑田路证券营业部
+  source: https://finance.eastmoney.com/a/202601063609901181.html
+  note: 界面新闻 2026-01-06 · 按东财桑田路同一营业部编码 10456710 关联不同名称。
+- alias: 宁波桑田路
+  seat: 国盛证券有限责任公司宁波桑田路证券营业部
+  source: https://finance.eastmoney.com/a/202601063609901181.html
+  note: 界面新闻 2026-01-06 · 按东财桑田路同一营业部编码 10456710 关联不同名称。
+- alias: 宁波桑田路
+  seat: 国盛证券有限责任公司宁波桑田路营业部
+  source: https://finance.eastmoney.com/a/202601063609901181.html
+  note: 界面新闻 2026-01-06 · 按东财桑田路同一营业部编码 10456710 关联不同名称。
+- alias: 宁波桑田路
+  seat: 国盛证券股份有限公司宁波桑田路营业部
+  source: https://finance.eastmoney.com/a/202601063609901181.html
+  note: 界面新闻 2026-01-06 · 按东财桑田路同一营业部编码 10456710 关联不同名称。
+
+- alias: 玉兰路
+  seat: 东莞证券股份有限公司南京分公司
+  source: https://finance.sina.com.cn/wm/2024-09-18/doc-incpquyh7605209.shtml
+  note: 环球老虎财经 2024-09-18 · 历史报道关联，分公司汇总多名客户成交。
+
+- alias: 思明南路
+  seat: 东莞证券股份有限公司湖北分公司
+  source: https://finance.sina.com.cn/wm/2024-09-18/doc-incpquyh7605209.shtml
+  note: 环球老虎财经 2024-09-18 · 历史报道关联，分公司汇总多名客户成交。
+
+- alias: 越王大道
+  seat: 国泰海通证券股份有限公司河源越王大道证券营业部
+  source: https://finance.eastmoney.com/a/202601063609901181.html
+  note: 界面新闻 2026-01-06 · 营业部市场称谓，东财同一营业部编码 10708141。
+- alias: 越王大道
+  seat: 国泰君安证券股份有限公司河源越王大道证券营业部
+  source: https://finance.eastmoney.com/a/202601063609901181.html
+  note: 界面新闻 2026-01-06 · 营业部市场称谓，东财同一营业部编码 10708141。
+
+- alias: 西湖国贸
+  seat: 财信证券股份有限公司杭州西湖国贸中心证券营业部
+  source: https://www.jiemian.com/article/11696384.html
+  note: 界面新闻 2024-09-10 · 历史市场称谓，当前使用情况未知。
+
+- alias: 六一中路
+  seat: 招商证券股份有限公司福州六一中路证券营业部
+  source: https://www.sfccn.com/2024/12-20/0NMDE1MjBfMTk3NzQ0NQ.html
+  note: 南方财经 2024-12-20 · 12 月 19 日声明已弃用。标签截至声明前一日，实际弃用日未知。
+  valid_to: '2024-12-18'
+- alias: 六一中路
+  seat: 国泰君安证券股份有限公司南京清凉门大街证券营业部
+  source: https://www.sfccn.com/2024/12-20/0NMDE1MjBfMTk3NzQ0NQ.html
+  note: 南方财经 2024-12-20 · 12 月 19 日声明已弃用。标签截至声明前一日，实际弃用日未知。
+  valid_to: '2024-12-18'
+- alias: 六一中路
+  seat: 国泰君安证券股份有限公司南京双龙大道证券营业部
+  source: https://www.sfccn.com/2024/12-20/0NMDE1MjBfMTk3NzQ0NQ.html
+  note: 南方财经 2024-12-20 · 12 月 19 日声明已弃用。标签截至声明前一日，实际弃用日未知。
+  valid_to: '2024-12-18'
+
+- alias: 上海超短帮
+  seat: 国泰君安证券股份有限公司上海新闸路证券营业部
+  source: https://www.jiemian.com/article/7127480.html
+  note: 界面新闻 2022-06-07 · 历史市场称谓，东财同一营业部编码 10430845。
+- alias: 上海超短帮
+  seat: 国泰海通证券股份有限公司上海静安区新闸路证券营业部
+  source: https://www.jiemian.com/article/7127480.html
+  note: 界面新闻 2022-06-07 · 历史市场称谓，东财同一营业部编码 10430845。
+
+- alias: 山东帮
+  seat: 东方证券股份有限公司厦门仙岳路证券营业部
+  source: https://finance.sina.com.cn/wm/2024-09-18/doc-incpquyh7605209.shtml
+  note: 环球老虎财经 2024-09-18 · 历史市场称谓，具体交易者未核实。
+
+- alias: 量化打板
+  seat: 华鑫证券有限责任公司上海分公司
+  source: https://www.jiemian.com/article/10918556.html
+  note: 界面新闻（荣科科技 2024 年 3 月榜） · 市场对一类交易风格的标签，无法确认具体参与者。
+
+- alias: 拉萨天团
+  seat: 东方财富证券股份有限公司拉萨东环路第一证券营业部
+  source: https://www.thepaper.cn/newsDetail_forward_30436170
+  note: 澎湃新闻 2025-03-19 · 多名投资者的集合称谓，不能据此认定单一资金或协同交易。
+- alias: 拉萨天团
+  seat: 东方财富证券股份有限公司拉萨东环路第二证券营业部
+  source: https://www.thepaper.cn/newsDetail_forward_30436170
+  note: 澎湃新闻 2025-03-19 · 多名投资者的集合称谓，不能据此认定单一资金或协同交易。
+- alias: 拉萨天团
+  seat: 东方财富证券股份有限公司拉萨团结路第一证券营业部
+  source: https://www.thepaper.cn/newsDetail_forward_30436170
+  note: 澎湃新闻 2025-03-19 · 多名投资者的集合称谓，不能据此认定单一资金或协同交易。
+- alias: 拉萨天团
+  seat: 东方财富证券股份有限公司拉萨团结路第二证券营业部
+  source: https://www.thepaper.cn/newsDetail_forward_30436170
+  note: 澎湃新闻 2025-03-19 · 多名投资者的集合称谓，不能据此认定单一资金或协同交易。
+- alias: 拉萨天团
+  seat: 东方财富证券股份有限公司拉萨金融城南环路证券营业部
+  source: https://www.thepaper.cn/newsDetail_forward_30436170
+  note: 澎湃新闻 2025-03-19 · 多名投资者的集合称谓，不能据此认定单一资金或协同交易。
+- alias: 拉萨天团
+  seat: 东方财富证券股份有限公司山南香曲东路证券营业部
+  source: https://finance.sina.com.cn/roll/2026-11-04/doc-inixqsyq6086119.shtml
+  note: 上海证券报 2026-11-04 · 报道将山南席位归入该群体，不能据此认定协同交易。
+- alias: 拉萨天团
+  seat: 东方财富证券股份有限公司拉萨东城区江苏大道证券营业部
+  source: https://lianban.net/lhb/2026-07-08.html
+  note: 连板网 2026-07-08 · 沿用行情网站的群体分类，客户构成未知。
+- alias: 拉萨天团
+  seat: 东方财富证券股份有限公司昌都两江大道证券营业部
+  source: https://lianban.net/lhb/2026-07-08.html
+  note: 连板网 2026-07-08 · 采用该站包含昌都的宽口径，各平台归类可能不同。
+
+- alias: 北京光华路
+  seat: 国泰海通证券股份有限公司北京国贸证券营业部
+  source: https://finance.sina.com.cn/jjxw/2025-09-12/doc-infqevpt3119943.shtml
+  note: 界面新闻 2025-09-12 · 北京光华路为市场称谓，报道所列营业部为北京国贸。
+- alias: 中山东路
+  seat: 国泰海通证券股份有限公司上海松江区中山东路证券营业部
+  source: https://finance.sina.com.cn/jjxw/2025-09-12/doc-infqevpt3119943.shtml
+  note: 界面新闻 2025-09-12 · 立讯精密龙虎榜报道所列市场称谓。
+- alias: 成都系
+  seat: 国泰海通证券股份有限公司成都北一环路证券营业部
+  source: https://finance.sina.com.cn/jjxw/2025-09-12/doc-infqevpt3119943.shtml
+  note: 界面新闻 2025-09-12 · 三维通信龙虎榜报道所列群体称谓。
+- alias: 金开大道
+  seat: 方正证券股份有限公司重庆金开大道证券营业部
+  source: https://finance.sina.com.cn/jjxw/2025-09-12/doc-infqevpt3119943.shtml
+  note: 界面新闻 2025-09-12 · 香农芯创龙虎榜报道所列市场称谓。
+- alias: 湖里大道
+  seat: 兴业证券股份有限公司厦门湖里大道证券营业部
+  source: https://finance.sina.com.cn/jjxw/2025-09-12/doc-infqevpt3119943.shtml
+  note: 界面新闻 2025-09-12 · 炬光科技龙虎榜报道所列市场称谓。
+- alias: 佛山系
+  seat: 长江证券股份有限公司武汉武珞路证券营业部
+  source: https://finance.sina.com.cn/jjxw/2025-09-12/doc-infqevpt3119943.shtml
+  note: 界面新闻 2025-09-12 · 华工科技龙虎榜报道所列群体称谓。
+- alias: 徐晓
+  seat: 国元证券股份有限公司上海虹桥路证券营业部
+  source: https://finance.sina.com.cn/jjxw/2026-01-06/doc-inhfiqwt1471547.shtml
+  note: 界面新闻 2026-01-06 · 历史报道关联，具体交易者未核实。
+
+# 以下为媒体归类的交易群体或风格，同一席位也可能有其他客户。
+- alias: 游资常用
+  seat: 国泰海通证券股份有限公司北京安贞门证券营业部
+  source: https://finance.eastmoney.com/a/202612183959365440.html
+  note: 人民财讯 2026-12-18 · 东信和平龙虎榜报道，未指向特定游资。
+- alias: 游资常用
+  seat: 国泰海通证券股份有限公司北京知春路证券营业部
+  source: https://finance.sina.com.cn/jjxw/2026-01-06/doc-inhfiqwt1471547.shtml
+  note: 界面新闻 2026-01-06 · 鲁信创投龙虎榜报道，未指向特定游资。
+- alias: 游资常用
+  seat: 广发证券股份有限公司郑州农业路证券营业部
+  source: https://finance.sina.com.cn/jjxw/2025-09-12/doc-infqevpt3119943.shtml
+  note: 界面新闻 2025-09-12 · 华工科技龙虎榜报道，未指向特定游资。
+- alias: 游资常用
+  seat: 华泰证券股份有限公司上海武定路证券营业部
+  source: https://finance.sina.com.cn/jjxw/2025-09-12/doc-infqevpt3119943.shtml
+  note: 界面新闻 2025-09-12 · 华工科技龙虎榜报道，未指向特定游资。
+- alias: 游资常用
+  seat: 中泰证券股份有限公司深圳分公司
+  source: https://finance.sina.com.cn/jjxw/2025-09-12/doc-infqevpt3119943.shtml
+  note: 界面新闻 2025-09-12 · 三维通信龙虎榜报道，分公司汇总多名客户成交。
+
+- alias: 量化打板
+  seat: 开源证券股份有限公司西安西大街证券营业部
+  source: https://finance.sina.com.cn/jjxw/2025-09-12/doc-infqevpt3119943.shtml
+  note: 界面新闻 2025-09-12 · 沃尔核材及金信诺龙虎榜报道中的交易风格标签。
+- alias: 量化打板
+  seat: 中信证券股份有限公司上海徐汇区漕溪北路证券营业部
+  source: https://finance.sina.com.cn/jjxw/2025-09-12/doc-infqevpt3119943.shtml
+  note: 界面新闻 2025-09-12 · 沃尔核材龙虎榜报道中的交易风格标签。
+- alias: 量化打板
+  seat: 东方证券股份有限公司无锡新生路证券营业部
+  source: https://finance.sina.com.cn/jjxw/2025-09-12/doc-infqevpt3119943.shtml
+  note: 界面新闻 2025-09-12 · 金信诺龙虎榜报道中的交易风格标签。
+
+- alias: 量化常用
+  seat: 国泰海通证券股份有限公司总部
+  source: https://finance.eastmoney.com/a/202604033695042152.html
+  note: 财联社 2026-04-03 · 总部席位可汇总多种策略，单笔交易方式未知。
+- alias: 量化常用
+  seat: 中国国际金融股份有限公司上海分公司
+  source: https://finance.eastmoney.com/a/202604033695042152.html
+  note: 财联社 2026-04-03 · 分公司汇总多名客户成交，具体策略未知。
+- alias: 量化常用
+  seat: 瑞银证券有限责任公司上海花园石桥路证券营业部
+  source: https://finance.eastmoney.com/a/202604033695042152.html
+  note: 财联社 2026-04-03 · 报道所列量化常用席位，资金来源未知。
+- alias: 量化常用
+  seat: 摩根大通证券(中国)有限公司上海银城中路证券营业部
+  source: https://finance.eastmoney.com/a/202604033695042152.html
+  note: 财联社 2026-04-03 · 报道所列量化常用席位，资金来源未知。
+- alias: 量化常用
+  seat: 高盛(中国)证券有限责任公司上海浦东新区世纪大道证券营业部
+  source: https://finance.eastmoney.com/a/202606113768407550.html
+  note: 财联社 2026-06-11 · 报道所列量化常用席位，资金来源未知。
+- alias: 量化常用
+  seat: 中信证券股份有限公司上海分公司
+  source: https://finance.eastmoney.com/a/202606113768407550.html
+  note: 财联社 2026-06-11 · 与古北路历史标签重叠，分公司汇总多名客户成交。
+- alias: 量化常用
+  seat: 国信证券股份有限公司浙江互联网分公司
+  source: https://www.cls.cn/detail/2226827
+  note: 财联社 · 永辉超市龙虎榜报道所列量化席位，分公司汇总多名客户成交。
+- alias: 量化常用
+  seat: 开源证券股份有限公司西安太华路证券营业部
+  source: https://www.cls.cn/detail/2372618
+  note: 财联社 · 三丰智能及方正电机龙虎榜报道所列量化席位。
+- alias: 量化常用
+  seat: 华鑫证券有限责任公司上海陆家嘴证券营业部
+  source: https://www.cls.cn/detail/2372618
+  note: 财联社 · 三丰智能龙虎榜报道所列量化席位。
+- alias: 量化常用
+  seat: 华鑫证券有限责任公司上海陆家嘴营业部
+  source: https://www.cls.cn/detail/2372618
+  note: 财联社 · 三丰智能龙虎榜报道提及上海陆家嘴，按披露简称另列。
+- alias: 量化常用
+  seat: 华鑫证券有限责任公司上海徐汇区瑞平路证券营业部
+  source: https://finance.sina.com.cn/roll/2026-11-04/doc-inixqsyq6086119.shtml
+  note: 上海证券报 2026-11-04 · 皇台酒业龙虎榜报道所列量化常用席位。
+- alias: 量化常用
+  seat: 华泰证券股份有限公司总部
+  source: https://www.cls.cn/detail/1389288
+  note: 财联社 · 历史报道归类，总部席位可汇总多种策略。

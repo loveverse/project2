@@ -65,17 +65,27 @@ def snapshot(
         return _CACHE["df"].copy()
 
     rows: list[dict] = []
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+    pool = ThreadPoolExecutor(max_workers=max(1, workers))
+    try:
         futures = [pool.submit(_fetch_page, page) for page in range(1, max_pages + 1)]
         done, pending = wait(futures, timeout=max_seconds)
-        for future in pending:
-            future.cancel()
-        if pending:
-            raise RuntimeError(f"新浪快照超时：{len(pending)} 页未完成")
-        for future in futures:
+    finally:
+        # 上游超时时不再阻塞整轮，运行中的请求仍受单页超时限制。
+        pool.shutdown(wait=False, cancel_futures=True)
+    failed = len(pending)
+    for future in futures:
+        if future not in done:
+            continue
+        try:
             batch = future.result()
-            if batch:
-                rows.extend(batch)
+        except Exception as exc:  # noqa: BLE001 - 保留其余分页，缺失代码由腾讯补查
+            failed += 1
+            log.warning("新浪快照分页失败: %s", exc)
+            continue
+        if batch:
+            rows.extend(batch)
+    if failed:
+        log.warning("新浪快照缺少 %d 页，其中超时 %d 页", failed, len(pending))
     if not rows:
         raise RuntimeError("新浪全 A 快照为空")
 
@@ -101,8 +111,9 @@ def snapshot(
     df["code"] = df["code"].astype(str).str.zfill(6)
     df["volume"] = df["volume"].map(to_int)
     df = df[df["close"] > 0].copy()
-    _CACHE["df"] = df
-    _CACHE["ts"] = now
+    if not failed:
+        _CACHE["df"] = df
+        _CACHE["ts"] = now
     return df.copy()
 
 

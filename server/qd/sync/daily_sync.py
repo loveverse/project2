@@ -8,10 +8,10 @@ import numpy as np
 import pandas as pd
 
 from qd.logging import get_logger
-from qd.providers import akshare_pool, sina_snapshot, tencent_snapshot
+from qd.providers import akshare_pool, sina_snapshot
 from qd.store.db import Database
 from qd.utils.calendar import now_cn, trading_days
-from qd.utils.symbols import board_of, is_st_name, limit_percent
+from qd.utils.symbols import is_st_name, limit_percent
 
 log = get_logger("sync.daily")
 
@@ -61,7 +61,7 @@ def latest_trade_date(calendar: list[str] | None = None, now: dt.datetime | None
                 return _weekday_trade_date(now)
             latest = days[-1]
             if latest == today_s and now.hour < 15:
-                return days[-2] if len(days) > 1 else latest
+                return days[-2] if len(days) > 1 else _weekday_trade_date(now)
             return latest
         log.warning("交易日历均晚于今天 %s，按工作日推导；请检查日历", today_s)
         return _weekday_trade_date(now)
@@ -75,30 +75,17 @@ def sync_snapshot(db: Database, date: str) -> int:
     if day != today:
         log.warning("实时快照仅能写当天：请求 %s，今天 %s，已跳过", day, today)
         return 0
-    try:
-        snap = sina_snapshot.snapshot(force=True)
-        source = "sina"
-    except Exception as exc:  # noqa: BLE001 - 收盘快照同样需要备用源
-        log.warning("收盘快照新浪失败，切换腾讯报价: %s", exc)
-        from qd.sync.intraday_sync import _universe_codes
+    from qd.sync.intraday_sync import _snapshot_with_fallback
 
-        snap = tencent_snapshot.snapshot(_universe_codes(db))
-        source = "tencent"
+    snap, coverage = _snapshot_with_fallback(db, day)
     if snap.empty:
         return 0
     df = snap.copy()
     df["date"] = day
     df["is_st"] = df["name"].fillna("").map(is_st_name)
     df["trade_status"] = "normal"
-    df["source"] = source
-    if "board" not in df.columns:
-        df["board"] = df["code"].map(board_of)
-    df = df[
-        (df["close"] > 0) & (df["preclose"] > 0)
-        & (df["open"] > 0) & (df["high"] > 0) & (df["low"] > 0)
-    ]
     n = db.upsert("daily_bars", df, BARS_COLS)
-    log.info("收盘快照写入 %s 行 (date=%s)", n, day)
+    log.info("收盘快照写入 %s 行 (date=%s, %s)", n, day, coverage)
     return n
 
 

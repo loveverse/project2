@@ -15,10 +15,12 @@ import time
 import numpy as np
 import pandas as pd
 
+from qd.features.deviation import BENCHMARK_INDEX_CODES
 from qd.features.ladder import first_seal_minutes
 from qd.logging import get_logger
 from qd.providers import sina_snapshot, tencent_snapshot, ths_limit_pool
 from qd.store.db import Database
+from qd.store.intraday import latest_market_ts
 from qd.utils.calendar import now_cn
 from qd.utils.symbols import limit_percent, is_st_name, normalize_code
 
@@ -36,6 +38,7 @@ MARKET_COLS = [
     "date", "ts", "zt_count", "dt_count", "broken_count", "up_count", "down_count",
     "flat_count", "total_amount", "seal_rate", "broken_rate", "max_board", "heat",
     "stage_est", "prev_zt_count", "zt_ratio",
+    "source", "expected", "repaired", "missing", "quote_count",
 ]
 
 THEME_COLS = [
@@ -47,6 +50,7 @@ THEME_COLS = [
 QUOTE_COLS = [
     "date", "ts", "code", "price", "pct_chg", "amount",
     "is_zt", "is_broken", "is_dt", "boards", "theme_code",
+    "open", "high", "low", "preclose", "volume",
 ]
 
 # 盘中涨停帧输出列：对齐日线涨停特征表，便于后续题材聚类直接复用
@@ -57,8 +61,9 @@ ZT_FRAME_COLS = [
     "ths_boards", "theme",
 ]
 
-# 盘中指数：上证 / 深证 / 创业板 / 科创50
+# 行情栏四大指数与异动基准共用一次请求，科创 50 只取一次。
 INDEX_SYMBOLS = ["sh000001", "sz399001", "sz399006", "sh000688"]
+_INTRADAY_INDEX_SYMBOLS = list(dict.fromkeys([*INDEX_SYMBOLS, *BENCHMARK_INDEX_CODES]))
 INDEX_COLS = ["date", "ts", "code", "name", "open", "preclose", "close", "pct_chg"]
 
 DEFAULT_FULL_TIMES = ["10:00", "11:00", "13:30", "14:30"]
@@ -131,10 +136,10 @@ def _code_text(value) -> str:
     return normalize_code(text)
 
 
-def compute_snapshot_metrics(snap: pd.DataFrame, prev_boards: dict[str, int] | None = None) -> pd.DataFrame:
-    """把实时快照转成盘中指标：涨停/炸板/跌停、连板数与主题材空列。"""
+def _valid_quotes(snap: pd.DataFrame) -> pd.DataFrame:
+    """主备源按同一口径校验；分页重复的代码只能参与一次聚合。"""
     if snap is None or snap.empty:
-        return pd.DataFrame(columns=SNAPSHOT_VALUE_COLS)
+        return pd.DataFrame(columns=tencent_snapshot.COLUMNS)
 
     df = snap.copy()
     for col in ("code", "name", "close", "preclose", "open", "high", "low",
@@ -152,9 +157,19 @@ def compute_snapshot_metrics(snap: pd.DataFrame, prev_boards: dict[str, int] | N
         (df["close"] > 0) & (df["preclose"] > 0) & (df["open"] > 0)
         & (df["high"] > 0) & (df["low"] > 0)
     ].copy()
+    return df.drop_duplicates("code", keep="last").reset_index(drop=True)
+
+
+def compute_snapshot_metrics(snap: pd.DataFrame, prev_boards: dict[str, int] | None = None) -> pd.DataFrame:
+    """把实时快照转成盘中指标：涨停/炸板/跌停、连板数与主题材空列。"""
+    return _metrics(_valid_quotes(snap), prev_boards)
+
+
+def _metrics(df: pd.DataFrame, prev_boards: dict[str, int] | None) -> pd.DataFrame:
     if df.empty:
         return pd.DataFrame(columns=SNAPSHOT_VALUE_COLS)
 
+    df = df.copy()
     df["is_st"] = df["name"].map(is_st_name)
     preclose = df["preclose"].astype(float).to_numpy()
     close = df["close"].astype(float).to_numpy()
@@ -236,27 +251,15 @@ def _prev_zt_count(db: Database, date: str) -> int:
         return 0
 
 
-def _universe_codes(db: Database) -> list[str]:
-    """当前股票池代码（排除北交所），作为备用行情源的查询清单。"""
-    try:
-        rows = db.query("SELECT code, board FROM stock_basic")
-    except Exception as exc:  # noqa: BLE001 - 表缺失时退回全量快照
-        log.warning("读取股票池失败: %s", exc)
-        return []
-    if rows is None or rows.empty:
-        return []
-    boards = rows["board"].fillna("").astype(str).str.lower() if "board" in rows.columns else None
-    out: list[str] = []
-    for index, row in rows.iterrows():
-        code = _code_text(row["code"])
-        if not code:
-            continue
-        if boards is not None:
-            board = boards.loc[index]
-            if board and board not in ("sh", "sz", "cy", "kc"):
-                continue
-        out.append(code)
-    return out
+def _universe_codes(db: Database, date: str) -> set[str]:
+    """腾讯可补查的在市股票，剔除尚未上市和已经退市的代码。"""
+    rows = db.query(
+        "SELECT code FROM stock_basic WHERE COALESCE(list_date, '') <= ? "
+        "AND (COALESCE(out_date, '') = '' OR out_date > ?) "
+        "AND COALESCE(board, '') IN ('', 'sh', 'sz', 'cy', 'kc', 'bj') "
+        "AND (code LIKE '6%' OR code LIKE '0%' OR code LIKE '3%' OR code LIKE '92%')", (date, date),
+    )
+    return set(rows["code"])
 
 
 def _pool_codes(db: Database, date: str) -> set[str]:
@@ -305,21 +308,45 @@ def reset_source_state() -> None:
     _SOURCE_STATE["sina_down_until"] = 0.0
 
 
-def _snapshot_with_fallback(db: Database) -> tuple[pd.DataFrame, str]:
-    """优先新浪全 A；失败或超时切换腾讯批量报价，并短暂熔断故障源。"""
-    if time.time() < _SOURCE_STATE["sina_down_until"]:
-        return tencent_snapshot.snapshot(_universe_codes(db)), "tencent"
-    try:
-        snap = sina_snapshot.snapshot(force=True)
-        _SOURCE_STATE["sina_down_until"] = 0.0
-        return snap, "sina"
-    except Exception as exc:  # noqa: BLE001 - 备用源失败时向上返回
-        log.warning("新浪快照失败，切换腾讯报价: %s", exc)
-        _SOURCE_STATE["sina_down_until"] = time.time() + _SOURCE_COOLDOWN
-        codes = _universe_codes(db)
-        if not codes:
-            raise
-        return tencent_snapshot.snapshot(codes), "tencent"
+def _snapshot_with_fallback(db: Database, date: str) -> tuple[pd.DataFrame, dict]:
+    """优先新浪。对部分返回、无效行和整源失败，都只补查本轮缺少的代码。"""
+    codes = _universe_codes(db, date)
+    primary = pd.DataFrame(columns=tencent_snapshot.COLUMNS)
+    if not codes or time.time() >= _SOURCE_STATE["sina_down_until"]:
+        try:
+            primary = _valid_quotes(sina_snapshot.snapshot(force=True))
+            if primary.empty:
+                raise RuntimeError("新浪快照无有效数据")
+            reset_source_state()
+        except Exception as exc:  # noqa: BLE001 - 整源失败才熔断
+            if not codes:
+                raise
+            log.warning("新浪快照失败，切换腾讯报价: %s", exc)
+            _SOURCE_STATE["sina_down_until"] = time.time() + _SOURCE_COOLDOWN
+
+    primary["source"] = "sina"
+    missing = codes.difference(primary["code"])
+    repaired = 0
+    source = "sina"
+    if missing:
+        try:
+            extra = _valid_quotes(tencent_snapshot.snapshot(sorted(missing)))
+            extra = extra[extra["code"].isin(missing)].copy()
+            if extra.empty:
+                raise RuntimeError("腾讯补查无有效数据")
+            extra["source"] = "tencent"
+            repaired = len(extra)
+            source = "tencent" if primary.empty else "sina+tencent"
+            primary = extra if primary.empty else pd.concat([primary, extra], ignore_index=True)
+        except Exception as exc:  # noqa: BLE001 - 备用源故障保留本轮有效主源
+            if primary.empty:
+                reset_source_state()
+                raise
+            log.warning("腾讯补查 %s 只失败，保留新浪有效行情: %s", len(missing), exc)
+    return primary, {
+        "source": source, "expected": len(codes), "repaired": repaired,
+        "missing": len(missing) - repaired,
+    }
 
 
 def _membership(db: Database) -> pd.DataFrame:
@@ -738,19 +765,12 @@ def _theme_rows(
     return out[keep].reset_index(drop=True)
 
 
-def _delete_tick(db: Database, date: str, ts: str) -> None:
-    db.execute("DELETE FROM intraday_snapshots WHERE date = ? AND ts = ?", (date, ts))
-    db.execute("DELETE FROM intraday_quotes WHERE date = ? AND ts = ?", (date, ts))
-    db.execute("DELETE FROM intraday_market WHERE date = ? AND ts = ?", (date, ts))
-    db.execute("DELETE FROM intraday_theme WHERE date = ? AND ts = ?", (date, ts))
-
-
 def sync_intraday_indices(db: Database, ts: str) -> int:
-    """抓取四大指数实时报价写入 intraday_index；网络/解析失败只记日志返回 0。"""
+    """抓取四大指数和异动基准写入 intraday_index，失败不影响全市场报价。"""
     ts = str(ts)
     date = ts[:10]
     try:
-        quotes = sina_snapshot.index_quote(INDEX_SYMBOLS)
+        quotes = sina_snapshot.index_quote(_INTRADAY_INDEX_SYMBOLS)
     except Exception as exc:  # noqa: BLE001 - 指数失败不影响股票快照
         log.warning("盘中指数抓取失败 %s: %s", ts, exc)
         return 0
@@ -760,7 +780,7 @@ def sync_intraday_indices(db: Database, ts: str) -> int:
 
     frame = quotes.copy()
     frame["code"] = frame["code"].fillna("").astype(str).str.strip()
-    frame = frame[frame["code"].isin(INDEX_SYMBOLS)].copy()
+    frame = frame[frame["code"].isin(_INTRADAY_INDEX_SYMBOLS)].copy()
     if frame.empty:
         return 0
     for col in ("open", "preclose", "close"):
@@ -801,12 +821,12 @@ def sync_intraday_snapshot(
         return {"skipped": True, "reason": market_status(db), "date": date, "ts": ts}
 
     try:
-        snap, source = _snapshot_with_fallback(db)
+        snap, coverage = _snapshot_with_fallback(db, date)
     except Exception as exc:  # noqa: BLE001 - 主备源均失败只记录，不阻塞调度
         log.warning("盘中快照抓取失败 %s: %s", ts, exc)
         return {"error": f"{type(exc).__name__}: {exc}", "date": date, "ts": ts}
 
-    metrics = compute_snapshot_metrics(snap, _prev_boards_map(db, date))
+    metrics = _metrics(snap, _prev_boards_map(db, date))
     if metrics.empty:
         log.warning("盘中快照无有效数据 %s", ts)
         return {"error": "快照无有效数据", "date": date, "ts": ts}
@@ -831,6 +851,7 @@ def sync_intraday_snapshot(
 
     prev_zt = _prev_zt_count(db, date)
     market = _market_row(metrics, date, ts, prev_zt)
+    market.update(coverage, quote_count=len(metrics))
     theme_frame = _theme_rows(
         metrics, date, ts, _prev_theme_zt(db, date, ts), confidence=confidence
     )
@@ -855,23 +876,33 @@ def sync_intraday_snapshot(
     snapshots.insert(0, "ts", ts)
     snapshots.insert(0, "date", date)
 
-    quotes = metrics[["code", "price", "pct_chg", "amount", "is_zt", "is_broken", "is_dt", "boards", "theme_code"]].copy()
+    quotes = metrics[QUOTE_COLS[2:]].copy()
     quotes.insert(0, "ts", ts)
     quotes.insert(0, "date", date)
 
-    _delete_tick(db, date, ts)
-    market_written = db.upsert("intraday_market", pd.DataFrame([market]), MARKET_COLS)
-    theme_written = db.upsert("intraday_theme", theme_frame, THEME_COLS)
-    snapshots_written = db.upsert("intraday_snapshots", snapshots, SNAPSHOT_COLS)
-    quotes_written = db.upsert("intraday_quotes", quotes, QUOTE_COLS)
-
+    # 页面跟随市场时间刷新指数，指数请求完成后再发布这一轮行情。
     try:
         index_written = sync_intraday_indices(db, ts)
     except Exception as exc:  # noqa: BLE001 - 指数失败不影响股票快照结果
         log.warning("盘中指数同步失败 %s: %s", ts, exc)
         index_written = 0
 
-    # 轻量 tick 表按日保留：默认 20 个交易日，可配置；重复 tick 已由 _delete_tick 幂等覆盖
+    # 原子替换，避免读到已更新市场时间却还没有对应个股报价的半轮数据。
+    frames = {
+        "intraday_market": pd.DataFrame([market], columns=MARKET_COLS),
+        "intraday_theme": theme_frame.reindex(columns=THEME_COLS),
+        "intraday_snapshots": snapshots[SNAPSHOT_COLS],
+        "intraday_quotes": quotes,
+    }
+    with db.transaction() as conn:
+        for table, frame in frames.items():
+            conn.execute(f"DELETE FROM {table} WHERE date = ? AND ts = ?", (date, ts))
+            if not frame.empty:
+                conn.register("_tick", frame)
+                conn.execute(f"INSERT INTO {table} BY NAME SELECT * FROM _tick")
+                conn.unregister("_tick")
+
+    # 报价与明细按自然日保留，默认 20 天。
     retention = int(schedule.get("intraday_retention_days", 20) or 0)
     if retention > 0:
         cutoff = (dt.date.fromisoformat(date) - dt.timedelta(days=retention)).isoformat()
@@ -891,14 +922,14 @@ def sync_intraday_snapshot(
     result = {
         "date": date,
         "ts": ts,
-        "source": source,
+        **coverage,
         "zt_count": market["zt_count"],
         "dt_count": market["dt_count"],
         "broken_count": market["broken_count"],
-        "snapshots_written": snapshots_written,
-        "quotes_written": quotes_written,
-        "market_written": market_written,
-        "theme_written": theme_written,
+        "snapshots_written": len(frames["intraday_snapshots"]),
+        "quotes_written": len(frames["intraday_quotes"]),
+        "market_written": len(frames["intraday_market"]),
+        "theme_written": len(frames["intraday_theme"]),
         "index_written": index_written,
         "top_themes": top_themes,
         "full": save_all,
@@ -906,9 +937,9 @@ def sync_intraday_snapshot(
         "reason_source": "ths_intraday" if confidence == "exact" else "snapshot",
     }
     log.info(
-        "盘中同步 %s 来源 %s 涨停 %s 跌停 %s 炸板 %s 快照 %s 全市场 %s 板块 %s",
-        ts, source, market["zt_count"], market["dt_count"], market["broken_count"],
-        snapshots_written, quotes_written, theme_written,
+        "盘中同步 %s 来源 %s 涨停 %s 跌停 %s 炸板 %s 快照 %s 全市场 %s 板块 %s 补查 %s 仍缺 %s",
+        ts, coverage["source"], market["zt_count"], market["dt_count"], market["broken_count"],
+        len(snapshots), len(quotes), len(theme_frame), coverage["repaired"], coverage["missing"],
     )
     return result
 
@@ -1076,16 +1107,6 @@ def latest_intraday(db: Database, date: str | None = None) -> dict:
     return {} if df.empty else _row_dict(df.iloc[0])
 
 
-def _latest_ts(db: Database, date: str) -> str:
-    try:
-        df = db.query("SELECT MAX(ts) AS ts FROM intraday_market WHERE date = ?", (date,))
-    except Exception:  # noqa: BLE001
-        return ""
-    if df.empty or not df.iloc[0]["ts"]:
-        return ""
-    return str(df.iloc[0]["ts"])
-
-
 def intraday_history(db: Database, date: str | None = None) -> pd.DataFrame:
     date = str(date)[:10] if date else _default_date(db)
     try:
@@ -1094,9 +1115,12 @@ def intraday_history(db: Database, date: str | None = None) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-def latest_intraday_themes(db: Database, date: str | None = None, limit: int = 20) -> pd.DataFrame:
+def latest_intraday_themes(
+    db: Database, date: str | None = None, limit: int = 20, *, ts: str | None = None
+) -> pd.DataFrame:
     date = str(date)[:10] if date else _default_date(db)
-    ts = _latest_ts(db, date)
+    if ts is None:
+        ts = latest_market_ts(db, date)
     if not ts:
         return pd.DataFrame()
     try:
@@ -1109,9 +1133,12 @@ def latest_intraday_themes(db: Database, date: str | None = None, limit: int = 2
         return pd.DataFrame()
 
 
-def latest_intraday_stocks(db: Database, date: str | None = None, limit: int = 20) -> pd.DataFrame:
+def latest_intraday_stocks(
+    db: Database, date: str | None = None, limit: int = 20, *, ts: str | None = None
+) -> pd.DataFrame:
     date = str(date)[:10] if date else _default_date(db)
-    ts = _latest_ts(db, date)
+    if ts is None:
+        ts = latest_market_ts(db, date)
     if not ts:
         return pd.DataFrame()
     try:
@@ -1212,29 +1239,29 @@ def intraday_bars(
     date: str | None = None,
     interval: int = 3,
 ) -> pd.DataFrame:
-    """池内股票当日 3 分钟价格 K；优先快照，缺失时回退轻量报价。"""
+    """按时间合并两类行情，同一时刻优先完整明细，普通股不会在全量时点后停更。"""
     target = str(date)[:10] if date else _default_date(db)
     stock = _code_text(code)
     if not stock:
         return pd.DataFrame(columns=BARS_COLS)
     frame = db.query(
-        "SELECT ts, price, volume, amount, is_zt FROM intraday_snapshots "
-        "WHERE date = ? AND code = ? ORDER BY ts",
-        (target, stock),
+        "SELECT ts, price, volume, amount, is_zt FROM ("
+        "SELECT ts, price, volume, amount, is_zt, 1 AS priority FROM intraday_snapshots "
+        "WHERE date = ? AND code = ? UNION ALL "
+        "SELECT ts, price, volume, amount, is_zt, 2 AS priority FROM intraday_quotes "
+        "WHERE date = ? AND code = ?) "
+        "QUALIFY row_number() OVER (PARTITION BY ts ORDER BY priority) = 1 ORDER BY ts",
+        (target, stock, target, stock),
     )
-    if frame.empty:
-        frame = db.query(
-            "SELECT ts, price, 0.0 AS volume, amount, is_zt FROM intraday_quotes "
-            "WHERE date = ? AND code = ? ORDER BY ts",
-            (target, stock),
-        )
     if frame.empty:
         return pd.DataFrame(columns=BARS_COLS)
 
     frame = frame.copy()
+    frame["is_zt"] = frame["is_zt"].fillna(False)
     frame["bucket"] = frame["ts"].map(lambda value: _bucket_ts(value, interval))
+    # 旧版轻量报价没有累计成交量。缺失时不重置累计值，避免下一条重复计量。
     for col in ("price", "volume", "amount"):
-        frame[col] = pd.to_numeric(frame[col], errors="coerce").fillna(0.0)
+        frame[col] = pd.to_numeric(frame[col], errors="coerce").ffill().fillna(0.0)
     frame["vol_delta"] = frame["volume"].diff().fillna(frame["volume"]).clip(lower=0.0)
     frame["amt_delta"] = frame["amount"].diff().fillna(frame["amount"]).clip(lower=0.0)
 
@@ -1250,7 +1277,7 @@ def intraday_bars(
                 "close": round(float(prices[-1]), 3),
                 "volume": round(float(group["vol_delta"].sum()), 2),
                 "amount": round(float(group["amt_delta"].sum()), 2),
-                "is_zt": bool(group["is_zt"].iloc[-1]) if "is_zt" in group.columns else False,
+                "is_zt": bool(group["is_zt"].iloc[-1]),
             }
         )
     return pd.DataFrame(rows, columns=BARS_COLS)
