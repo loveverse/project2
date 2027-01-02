@@ -253,10 +253,47 @@ def classify_row(
     return fallback
 
 
+def _known_categories(config: dict[str, Any]) -> set[str]:
+    """配置中已知的复盘分类集合。"""
+    known = {NAME_PLAY, ACQUISITION, config.get("fallback") or FALLBACK}
+    known.update(config.get("keywords") or {})
+    known.update((config.get("aliases") or {}).values())
+    name_play = config.get("name_play") or {}
+    if name_play.get("name"):
+        known.add(str(name_play["name"]))
+    return known
+
+
+def _match_configured_tags(
+    tags: list[str], primary: str, config: dict[str, Any]
+) -> str:
+    """按顺序查找首个命中 aliases 或 keywords 的已配置分类；未命中返回空串。"""
+    aliases = config.get("aliases") or {}
+    keywords = config.get("keywords") or {}
+    for tag in tags:
+        clean = _text(tag)
+        if not clean or _is_industry_tag(clean) or _is_ignored(clean, config):
+            continue
+        if clean in aliases:
+            return aliases[clean]
+        matched = _match_keyword(clean, keywords)
+        if matched:
+            return matched
+    if primary and not _is_industry_tag(primary) and not _is_ignored(primary, config):
+        if primary in aliases:
+            return aliases[primary]
+        matched = _match_keyword(primary, keywords)
+        if matched:
+            return matched
+    return ""
+
+
 def classify_frame(frame: pd.DataFrame) -> pd.Series:
     """按列 ``name`` / ``reason_raw`` / ``primary_theme_name`` 批量分类。
 
     可选列 ``industry_fallback``；缺失原因时使用 ``primary_theme_name`` 兜底。
+    第二阶段会对未配置且当日家数低于 ``min_zt`` 的孤立首标签尝试用后续已配置标签挽救；
+    当日已成组（>= ``min_zt``）的新题材不会被次标签劫持。
     """
     config = load_review_config()
     fallback = config.get("fallback") or FALLBACK
@@ -274,6 +311,7 @@ def classify_frame(frame: pd.DataFrame) -> pd.Series:
     flags = _column("industry_fallback")
 
     out: list[str] = []
+    rows_meta: list[tuple[list[str], str]] = []
     for name, raw, primary, flag in zip(names, reasons, primaries, flags):
         tags = split_reason_tags(raw)
         primary_text = _text(primary)
@@ -281,6 +319,20 @@ def classify_frame(frame: pd.DataFrame) -> pd.Series:
             tags = [primary_text]
         is_fallback = _truthy(flag)
         out.append(classify_row(name, tags, primary_text, is_fallback))
+        rows_meta.append((tags, primary_text))
+
+    min_zt = _int_value(config.get("min_zt"), DEFAULT_MIN_ZT)
+    if config.get("_loaded") and min_zt > 1:
+        known = _known_categories(config)
+        counts = pd.Series(out, dtype="object").value_counts()
+        for idx, category in enumerate(out):
+            if category in known or counts.get(category, 0) >= min_zt:
+                continue
+            tags, primary_text = rows_meta[idx]
+            rescued = _match_configured_tags(tags, primary_text, config)
+            if rescued:
+                out[idx] = rescued
+
     return pd.Series(out, index=frame.index, dtype="object").fillna(fallback)
 
 
@@ -312,10 +364,4 @@ def is_review_category(name: Any) -> bool:
     text = _text(name)
     if not text:
         return False
-    known = {NAME_PLAY, ACQUISITION, config.get("fallback") or FALLBACK}
-    known.update(config.get("keywords") or {})
-    known.update((config.get("aliases") or {}).values())
-    name_play = config.get("name_play") or {}
-    if name_play.get("name"):
-        known.add(str(name_play["name"]))
-    return text in known
+    return text in _known_categories(config)

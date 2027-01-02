@@ -418,3 +418,72 @@ def test_fallback_has_no_cycle_or_leaders(tmp_db):
     assert row["is_cycle_member"] is False
     assert row["cycle_max_boards"] == 0
     assert row["role"] not in LEADER_ROLES
+
+
+def test_dynamic_new_theme_matches_review_category(tmp_db):
+    features = [
+        {
+            "date": LATEST, "code": "600401", "name": "观光A", "industry": "旅游",
+            "close": 11.0, "boards": 1, "pct_chg": 10.0, "amount": 2e8,
+            "is_zt": True, "is_broken": False, "is_one_word": False,
+            "zt_5d": 1, "zt_10d": 1, "seal_quality": 0.8,
+        },
+        {
+            "date": LATEST, "code": "600402", "name": "观光B", "industry": "旅游",
+            "close": 22.0, "boards": 1, "pct_chg": 10.0, "amount": 3e8,
+            "is_zt": True, "is_broken": False, "is_one_word": False,
+            "zt_5d": 1, "zt_10d": 1, "seal_quality": 0.8,
+        },
+    ]
+    reasons = [
+        {
+            "date": LATEST, "code": "600401", "name": "观光A", "reason_raw": "太空观光+卫星",
+            "primary_theme_name": "商业旅游", "float_market_cap": 5e9,
+            "first_seal_time": "09:40:00", "seal_amount": 1e7, "boards": 1,
+        },
+        {
+            "date": LATEST, "code": "600402", "name": "观光B", "reason_raw": "太空观光+火箭",
+            "primary_theme_name": "商业旅游", "float_market_cap": 5e9,
+            "first_seal_time": "09:45:00", "seal_amount": 1e7, "boards": 1,
+        },
+    ]
+    tmp_db.upsert("stock_daily_features", pd.DataFrame(features), FEATURE_COLS)
+    tmp_db.upsert("stock_limit_reason", pd.DataFrame(reasons), REASON_COLS)
+    result = build_core_matrix(tmp_db, LATEST, "太空观光")
+    assert result["available"] is True
+    assert {row["code"] for row in result["stocks"]} == {"600401", "600402"}
+
+
+def test_fallback_truncation_prefers_boards_activity_and_amount(tmp_db):
+    features = []
+    # 35 只普通低成交首板（pct_chg 稍高，模拟 10.05%）
+    for index in range(35):
+        features.append({
+            "date": LATEST, "code": f"6005{index:02d}", "name": f"普通{index}", "industry": "其他",
+            "close": 10.0, "boards": 1, "pct_chg": 10.05, "amount": 5e7,
+            "is_zt": True, "is_broken": False, "is_one_word": False,
+            "zt_5d": 1, "zt_10d": 1, "seal_quality": 0.8,
+        })
+    # 高连板但涨幅四舍五入偏低（9.92%）
+    features.append({
+        "date": LATEST, "code": "600901", "name": "连板股", "industry": "其他",
+        "close": 12.0, "boards": 2, "pct_chg": 9.92, "amount": 4e7,
+        "is_zt": True, "is_broken": False, "is_one_word": False,
+        "zt_5d": 2, "zt_10d": 2, "seal_quality": 0.8,
+    })
+    # 高活跃大成交反包首板但涨幅四舍五入偏低（9.97%）
+    features.append({
+        "date": LATEST, "code": "600902", "name": "反包股", "industry": "其他",
+        "close": 11.47, "boards": 1, "pct_chg": 9.97, "amount": 4.39e9,
+        "is_zt": True, "is_broken": False, "is_one_word": False,
+        "zt_5d": 3, "zt_10d": 6, "seal_quality": 0.8,
+    })
+    tmp_db.upsert("stock_daily_features", pd.DataFrame(features), FEATURE_COLS)
+    result = build_core_matrix(tmp_db, LATEST, "其他概念")
+    rows = result["stocks"]
+    assert len(rows) == 30
+    codes = [row["code"] for row in rows]
+    assert "600901" in codes
+    assert "600902" in codes
+    assert codes[0] == "600901"
+    assert codes[1] == "600902"

@@ -52,6 +52,14 @@ def _int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _effective_pct(row: dict) -> float:
+    """涨停股按 5% 档归一化涨幅，避免 10cm 涨停四舍五入差异压过板高与成交额。"""
+    pct = _num(row.get("pct_chg"))
+    if row.get("is_zt"):
+        return round(pct / 5.0) * 5.0
+    return pct
+
+
 def _flag(value: Any) -> bool:
     if value is None:
         return False
@@ -376,7 +384,8 @@ def build_core_matrix(db, date: str, theme: str) -> dict:
         return {**empty, "data_note": "当日无涨停数据"}
 
     is_fallback = name == theme_review.FALLBACK
-    is_category = theme_review.is_review_category(name) or is_fallback
+    has_review_rows = "review_category" in zt.columns and bool((zt["review_category"] == name).any())
+    is_category = theme_review.is_review_category(name) or is_fallback or has_review_rows
     category: str | None = None
     scope: set[str] | None = None
     cycle: dict = {}
@@ -511,7 +520,7 @@ def build_core_matrix(db, date: str, theme: str) -> dict:
         else:
             row["cycle_gain"] = None
 
-    # 三龙优先，再按周期最高板 / 当日涨幅 / 成交额截断。
+    # 三龙优先，再按周期最高板 / 当日板数 / 近期涨停活跃度 / 涨停档位涨幅 / 成交额截断。
     rank: dict[str, int] = {}
     for position, code in enumerate((launch_code, stage_code, gain_code)):
         if code:
@@ -520,9 +529,12 @@ def build_core_matrix(db, date: str, theme: str) -> dict:
         rows.values(),
         key=lambda row: (
             rank.get(row["code"], len(LEADER_ROLES)),
-            -row["cycle_max_boards"],
-            -row["pct_chg"],
+            -max(row["cycle_max_boards"], row["boards"]),
+            -row["boards"],
+            -row["zt_10d"],
+            -_effective_pct(row),
             -row["amount"],
+            -row["pct_chg"],
             row["code"],
         ),
     )[:MAX_STOCKS]
@@ -537,7 +549,15 @@ def build_core_matrix(db, date: str, theme: str) -> dict:
     leader_codes = {code for code in (launch_code, stage_code, gain_code) if code}
     zt_rows = sorted(
         [row for row in ordered if row["is_zt"] and row["code"] not in leader_codes],
-        key=lambda row: (-row["boards"], -row["pct_chg"], -row["amount"]),
+        key=lambda row: (
+            -row["boards"],
+            -_effective_pct(row),
+            -row["cycle_max_boards"],
+            -row["zt_10d"],
+            -row["amount"],
+            -row["pct_chg"],
+            row["code"],
+        ),
     )
     if zt_rows:
         second = zt_rows[0]
@@ -593,8 +613,11 @@ def build_core_matrix(db, date: str, theme: str) -> dict:
         key=lambda row: (
             rank.get(row["code"], len(LEADER_ROLES)),
             -row["boards"],
-            -row["pct_chg"],
+            -_effective_pct(row),
+            -row["cycle_max_boards"],
+            -row["zt_10d"],
             -row["amount"],
+            -row["pct_chg"],
             row["code"],
         )
     )

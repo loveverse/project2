@@ -149,3 +149,28 @@ def test_classify_frame_industry_fallback() -> None:
 
 def test_empty_frame() -> None:
     assert classify_frame(pd.DataFrame()).empty
+
+
+@pytest.mark.parametrize(
+    "tag",
+    ["网络安全", "AI安全", "数据安全", "抗量子密码", "后量子密码", "抗量子密评", "商用密码"],
+)
+def test_cybersecurity_category(tag: str) -> None:
+    assert classify_row("测试股份", [tag], tag) == "网络安全"
+    assert is_review_category("网络安全")
+
+
+def test_cybersecurity_does_not_match_food_safety() -> None:
+    assert classify_row("测试股份", ["食品安全"], "食品安全") != "网络安全"
+
+
+def test_classify_frame_rescues_singleton_but_preserves_new_group() -> None:
+    frame = pd.DataFrame(
+        [
+            {"name": "奇安信", "reason_raw": "AI攻击风险雷达+AI安全+网络安全", "primary_theme_name": "AI安全"},
+            {"name": "优刻得", "reason_raw": "海光天曦上线+AI智算+国产算力", "primary_theme_name": "国产算力"},
+            {"name": "王子新材", "reason_raw": "可控核聚变+薄膜电容+军工电子", "primary_theme_name": "可控核聚变"},
+            {"name": "国机通用", "reason_raw": "可控核聚变+机器人+流体机械", "primary_theme_name": "可控核聚变"},
+        ]
+    )
+    assert classify_frame(frame).tolist() == ["网络安全", "算力/半导体", "可控核聚变", "可控核聚变"]
