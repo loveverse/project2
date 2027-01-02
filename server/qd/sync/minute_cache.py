@@ -202,15 +202,17 @@ def load_minutes(
     code = normalize_code(code)
     date = str(date or "")[:10]
     period, days = int(period), max(1, int(days))
+    # 历史分页只扩大本地归档窗口，在线服务及实时缓存仍使用原来的上限。
+    live_days = min(days, 10)
     if period not in (5, 15, 30, 60) or not code or board_of(code) == "bj":
-        return _load_current(db, code, date, period, days, provider)
+        return _load_current(db, code, date, period, live_days, provider)
     try:
         target = dt.date.fromisoformat(date)
     except ValueError:
-        return _load_current(db, code, date, period, days, provider)
+        return _load_current(db, code, date, period, live_days, provider)
     root = archive_root()
     if not root or not (root / "candidate.json").is_file():
-        return _load_current(db, code, date, period, days, provider)
+        return _load_current(db, code, date, period, live_days, provider)
     now = now_cn()
     today = now.date().isoformat()
     base = dict(code=code, name=_name(db, code), date=date, period=period, days=days,
@@ -219,20 +221,26 @@ def load_minutes(
         archive = FiveArchive(root)
         history = [d for d in archive.dates if d <= date and d < today]
         if not history or (days == 1 and history[-1] != date):
-            return _load_current(db, code, date, period, days, provider)
+            return _load_current(db, code, date, period, live_days, provider)
         last = history[-1]
-        if (target - dt.date.fromisoformat(last)).days > 2 * days + 3:
-            return _load_current(db, code, date, period, days, provider)
+        if (target - dt.date.fromisoformat(last)).days > 2 * live_days + 3:
+            current = _load_current(db, code, date, period, live_days, provider, after=last)
+            current["older_date"] = last
+            current["reason"] = "，".join(filter(None, [current.get("reason"), f"历史归档截至 {last}，中间可能有缺口"]))
+            return current
         # 周末和节假日仍显示最近交易日。跨到新交易日时，只接受归档末日之后的在线行。
         live = None
         if date > last and (date > archive.dates[-1] or date >= today):
             newer = db.query("SELECT date FROM trade_calendar WHERE date>? AND date<=?", (last, date))
             if not newer.empty or (date == today and market_status(db) != "休市"):
-                live = _load_current(db, code, date, period, days, provider, after=last)
+                live = _load_current(db, code, date, period, live_days, provider, after=last)
         recent = [row for row in (live or {}).get("rows", []) if last < row["ts"][:10] <= date]
         recent_dates = sorted({r["ts"][:10] for r in recent})[-days:]
         recent = [r for r in recent if r["ts"][:10] in recent_dates]
         window = history[-(days - len(recent_dates)):] if len(recent_dates) < days else []
+        # 游标按扫描过的交易日推进，停牌、未上市、待复核的空页也能继续向前翻。
+        remaining = len(history) - len(window)
+        base["older_date"] = history[remaining - 1] if remaining else None
         skipped, rows = [], []
         for day in window:
             if code in archive.excluded(day):
@@ -256,7 +264,7 @@ def load_minutes(
             base["date"] = rows[-1]["ts"][:10]
         base.update(rows=rows, available=bool(rows), reason="，".join(notes), excluded_dates=skipped)
     except ArchiveError as exc:
-        base["reason"] = str(exc)
+        base.update(reason=str(exc), archive_error=True, older_date=None)
     return base
 
 

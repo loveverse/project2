@@ -1,4 +1,5 @@
 import { formatMonthDay, money, num, pctNum } from '../../../format'
+import { buildKlineDataZoom } from './klineTools'
 import { cleanNum } from './utils'
 
 const STAGE_FILLS = ['rgba(56, 189, 248, 0.06)', 'rgba(168, 85, 247, 0.06)']
@@ -96,7 +97,7 @@ export function themeDailyOption(rows: any[], stages: any[]) {
   const markAreaData = spans.map((span) => [
     {
       name: span.label,
-      coord: [dates[span.startPos], yMin],
+      xAxis: dates[span.startPos],
       itemStyle: { color: STAGE_FILLS[span.order % STAGE_FILLS.length] },
       label: {
         show: true,
@@ -109,7 +110,7 @@ export function themeDailyOption(rows: any[], stages: any[]) {
         borderRadius: 3
       }
     },
-    { coord: [dates[span.endPos], yMax] }
+    { xAxis: dates[span.endPos] }
   ])
 
   const markPointData = spans
@@ -156,7 +157,7 @@ export function themeDailyOption(rows: any[], stages: any[]) {
         return lines.join('<br/>')
       }
     },
-    grid: { left: 56, right: 20, top: 26, bottom: 28 },
+    grid: { left: 56, right: 20, top: 26, bottom: 50 },
     xAxis: {
       type: 'category',
       data: dates,
@@ -172,11 +173,24 @@ export function themeDailyOption(rows: any[], stages: any[]) {
     yAxis: {
       type: 'value',
       scale: true,
-      min: yMin,
-      max: yMax,
+      min: (value: any) => {
+        const min = Number(value?.min)
+        const max = Number(value?.max)
+        if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) return min
+        const pad = (max - min) * 0.06 || Math.abs(max) * 0.02 || 1
+        return Number((min - pad).toFixed(4))
+      },
+      max: (value: any) => {
+        const min = Number(value?.min)
+        const max = Number(value?.max)
+        if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) return max
+        const pad = (max - min) * 0.06 || Math.abs(max) * 0.02 || 1
+        return Number((max + pad).toFixed(4))
+      },
       axisLabel: { color: '#93a4bd', fontSize: 10 },
       splitLine: { lineStyle: { color: 'rgba(148,163,184,0.10)' } }
     },
+    dataZoom: buildKlineDataZoom(dates.length, [0], { bottom: 6, height: 16 }),
     series: [
       {
         name: '板块K',

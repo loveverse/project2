@@ -1,4 +1,4 @@
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useMarketRefresh } from './useMarketRefresh'
 import type { Ref } from 'vue'
 import { api, qs } from '../../../api'
@@ -41,7 +41,7 @@ export function useIntraday(deps: IntradayDeps) {
   const timeshareError = ref('')
   const timeshareFallback = ref(false)
   // 分钟 K（5/15/30/60）
-  const minutesData = ref<any>({ available: false, rows: [], reason: '' })
+  const minutesData = shallowRef<any>({ available: false, rows: [], reason: '' })
   const minutesLoading = ref(false)
   const minutesError = ref('')
   let intradaySeq = 0
@@ -98,25 +98,97 @@ export function useIntraday(deps: IntradayDeps) {
     }
   }
 
+  const historyLoading = ref(false)
+  let minuteRequest: AbortController | undefined
+
+  function cancelMinutes() {
+    minutesSeq++
+    minuteRequest?.abort()
+    minutesLoading.value = false
+    historyLoading.value = false
+  }
+  onBeforeUnmount(cancelMinutes)
+  watch(chartMode, cancelMinutes, { flush: 'sync' })
+
+  function minutePage(code: string, period: number, days: number, date?: string) {
+    minuteRequest = new AbortController()
+    const signal = AbortSignal.any([minuteRequest.signal, AbortSignal.timeout(30_000)])
+    return api.get(`/api/stocks/${code}/minutes${qs({ period, days, date })}`, signal)
+  }
+
+  // 合并时按时间去重。实时刷新覆盖同一时点，保留已经向前翻过的历史和游标。
+  function mergeMinutes(older: any, newer: any) {
+    const rows = new Map<string, any>()
+    for (const row of [...older.rows, ...newer.rows]) rows.set(row.ts, row)
+    const excluded = [...new Set([...(older.excluded_dates || []), ...(newer.excluded_dates || [])])]
+    const notes = [newer.reason, older.reason].filter((v) => v && !v.startsWith('所选交易日无可用行情'))
+    return {
+      ...newer, available: rows.size > 0, older_date: older.older_date,
+      rows: [...rows.values()].sort((a, b) => a.ts.localeCompare(b.ts)),
+      date: newer.rows.length ? newer.date : older.date,
+      source: older.source === newer.source || !older.rows.length ? newer.source : 'five_mixed',
+      excluded_dates: excluded, reason: [...new Set(notes.flatMap(v => v.split(' · ')))].join(' · ')
+    }
+  }
+
   async function loadMinutes(refresh = false) {
     const code = profile.value?.code || selected.value?.code
-    if (!code) return
     const period = MINUTE_PERIOD_MAP[chartMode.value]
-    if (!period) return
-    const seq = ++minutesSeq
+    if (!code || !period || (refresh && historyLoading.value)) return
+    cancelMinutes()
+    const seq = minutesSeq
     if (!refresh) minutesData.value = { available: false, rows: [], reason: '' }
     minutesLoading.value = true
     minutesError.value = ''
     try {
-      // 不传日期：后端默认今日；周末/休市时仍会返回最近几个交易日的分钟 K。
-      const data = await api.get(`/api/stocks/${code}/minutes${qs({ period, days: 5 })}`, AbortSignal.timeout(30_000))
+      // 每日 240 分钟。首屏额外留两个交易日，让拖动在首次分页前就能生效。
+      const data = await minutePage(code, period, refresh ? 5 : period + 2)
       if (seq !== minutesSeq) return
-      minutesData.value = data || { available: false, rows: [], reason: '' }
+      if (refresh && minutesData.value.rows.length) {
+        if (!data?.rows?.length) throw Error(data?.reason || '分钟 K 刷新失败')
+        minutesData.value = mergeMinutes(minutesData.value, data)
+      } else {
+        minutesData.value = data || { available: false, rows: [], reason: '' }
+      }
     } catch (e: any) {
-      if (seq !== minutesSeq) return
-      minutesError.value = e?.message || '分钟 K 加载失败'
+      if (seq === minutesSeq) minutesError.value = e?.message || '分钟 K 加载失败'
     } finally {
       if (seq === minutesSeq) minutesLoading.value = false
+    }
+    if (seq === minutesSeq && !refresh && minutesData.value.older_date && !minutesData.value.rows.length) {
+      await loadOlderMinutes(false)
+    }
+  }
+
+  async function loadOlderMinutes(all: boolean): Promise<boolean> {
+    const code = profile.value?.code || selected.value?.code
+    const period = MINUTE_PERIOD_MAP[chartMode.value]
+    let data = minutesData.value
+    if (!code || !period || !data.older_date || historyLoading.value || minutesLoading.value) return false
+    const seq = ++minutesSeq
+    historyLoading.value = true
+    minutesError.value = ''
+    const count = data.rows.length
+    try {
+      do {
+        const date = data.older_date
+        const page = await minutePage(code, period, 64, date)
+        if (seq !== minutesSeq) return false
+        if (page.archive_error || !('older_date' in page) || (page.older_date && page.older_date >= date)) {
+          throw Error(page.reason || '历史分页异常')
+        }
+        data = mergeMinutes(page, data)
+      } while (data.older_date && (all || data.rows.length === count))
+      minutesData.value = data
+      return true
+    } catch (e: any) {
+      if (seq === minutesSeq) {
+        minutesData.value = data
+        minutesError.value = e?.message || '历史加载失败'
+      }
+      return false
+    } finally {
+      if (seq === minutesSeq) historyLoading.value = false
     }
   }
 
@@ -227,7 +299,7 @@ export function useIntraday(deps: IntradayDeps) {
 
   const refreshing = computed(() => {
     if (intradayDialog.value.open) return intradayDialog.value.loading
-    return chartMode.value === 'timeshare' ? timeshareLoading.value : minutesLoading.value
+    return chartMode.value === 'timeshare' ? timeshareLoading.value : minutesLoading.value || historyLoading.value
   })
 
   function refreshChart() {
@@ -252,10 +324,9 @@ export function useIntraday(deps: IntradayDeps) {
     closeIntradayDialog()
     intradayBarsLoading.value = false
     timeshareLoading.value = false
-    minutesLoading.value = false
+    cancelMinutes()
     intradaySeq++
     timeshareSeq++
-    minutesSeq++
     intradayBars.value = []
     intradayBarsDate.value = ''
     intradayBarsError.value = ''
@@ -296,6 +367,8 @@ export function useIntraday(deps: IntradayDeps) {
     loadIntradayBars,
     loadTimeshare,
     loadMinutes,
+    loadOlderMinutes,
+    historyLoading,
     loadIntradayDialog,
     openIntradayDialog,
     closeIntradayDialog,

@@ -84,8 +84,8 @@ class FiveArchive:
     def excluded(self, day):
         return frozenset(self._snapshot[1].get(day, ()))
 
-    def _day(self, day: str) -> pa.Table:
-        if self._cached is not None and self._cached[0] == day:
+    def _day(self, day: str, code: str | None = None) -> pa.Table:
+        if self._cached is not None and self._cached[0] == (day, code):
             return self._cached[1]
         if day not in self.dates:
             raise ArchiveError(f"五分钟归档未覆盖 {day}")
@@ -104,6 +104,9 @@ class FiveArchive:
             table = pq.ParquetFile(pa.BufferReader(data)).read()
             if len(table) != part["rows"] or pc.unique(table["date"]).to_pylist() != [day]:
                 raise ArchiveError(f"五分钟分区日期或行数不符 {day}")
+            # 单股查询先过滤再做十进制价格转换，避免为每页转换全市场价格。
+            if code is not None:
+                table = table.filter(pc.equal(table["code"], code))
             blocked = self.excluded(day)
             if blocked:
                 table = table.filter(pc.invert(pc.is_in(table["code"], value_set=pa.array(sorted(blocked)))))
@@ -114,7 +117,7 @@ class FiveArchive:
             raise
         except (OSError, KeyError, TypeError, ValueError, pa.ArrowException) as exc:
             raise ArchiveError(f"无法读取五分钟分区 {day}") from exc
-        self._cached = (day, table)
+        self._cached = ((day, code), table)
         return table
 
     def read(self, day: str, as_of: str, code: str | None = None) -> pd.DataFrame:
@@ -126,9 +129,7 @@ class FiveArchive:
             cutoff = dt.datetime.combine(dt.date.fromisoformat(day), clock)
         except (ValueError, TypeError) as exc:
             raise ValueError("需要交易日期和上海本地时间，例如 10:02") from exc
-        table = self._day(day)
-        if code is not None:
-            table = table.filter(pc.equal(table["code"], normalize_code(code)))
+        table = self._day(day, normalize_code(code) if code is not None else None)
         if clock < dt.time(15):
             table = table.filter(pc.less_equal(table["ts"], cutoff))
         frame = table.to_pandas()

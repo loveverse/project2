@@ -191,3 +191,30 @@ def test_coverage_api_reports_dates_and_exclusions(tmp_db, archive, monkeypatch)
     assert result["inputs"]["stock_daily_features"]["first_missing"] == FIRST
     assert result["five_minutes"]["excluded_stock_days"] == 1
     assert result["inputs"]["auction_daily"]["missing_days"] == 2
+
+
+@pytest.mark.parametrize("period", [5, 15, 30, 60])
+def test_minute_pages_advance_past_excluded_dates(tmp_db, archive, monkeypatch, period):
+    monkeypatch.setattr(minute_cache, "_fetch", _no_network)
+    recent = minute_cache.load_minutes(tmp_db, "600000", SECOND, period, 1)
+    assert recent["rows"] == [] and recent["older_date"] == FIRST
+    older = minute_cache.load_minutes(tmp_db, "600000", recent["older_date"], period, 64)
+    assert older["older_date"] is None
+    assert len(older["rows"]) == 240 // period
+    assert {r["ts"][:10] for r in older["rows"]} == {FIRST}
+
+
+def test_minute_pages_join_without_duplicates(tmp_db, archive, monkeypatch):
+    monkeypatch.setattr(minute_cache, "_fetch", _no_network)
+    recent = minute_cache.load_minutes(tmp_db, "000001", SECOND, 5, 1)
+    older = minute_cache.load_minutes(tmp_db, "000001", recent["older_date"], 5, 64)
+    combined = older["rows"] + recent["rows"]
+    assert len({r["ts"] for r in combined}) == 96
+    assert combined == minute_cache.load_minutes(tmp_db, "000001", SECOND, 5, 64)["rows"]
+
+
+def test_single_stock_cache_does_not_filter_subsequent_reads(archive):
+    reader = FiveArchive(archive)
+    assert len(reader.read(FIRST, "15:00", "000001")) == 48
+    assert set(reader.read(FIRST, "15:00", "600000").code) == {"600000"}
+    assert len(reader.read(FIRST, "15:00")) == 96

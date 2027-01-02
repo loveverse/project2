@@ -1,4 +1,5 @@
 import { formatDateTime, formatMonthDayTime, formatTime, money, num } from '../../../format'
+import { buildKlineDataZoom } from './klineTools'
 import { cleanNum } from './utils'
 
 export function intradayBarOption(rows: any[]) {
@@ -20,8 +21,8 @@ export function intradayBarOption(rows: any[]) {
     },
     axisPointer: { link: [{ xAxisIndex: 'all' }] },
     grid: [
-      { left: 56, right: 16, top: 16, height: '62%' },
-      { left: 56, right: 16, top: '76%', height: '16%' }
+      { left: 56, right: 16, top: 14, height: '58%' },
+      { left: 56, right: 16, top: '74%', height: '14%' }
     ],
     xAxis: [
       {
@@ -48,10 +49,7 @@ export function intradayBarOption(rows: any[]) {
         splitLine: { show: false }
       }
     ],
-    dataZoom: [
-      { type: 'inside', xAxisIndex: [0, 1], start: 0, end: 100 },
-      { type: 'slider', xAxisIndex: [0, 1], start: 0, end: 100, bottom: 0, height: 16 }
-    ],
+    dataZoom: buildKlineDataZoom(rows.length, [0, 1], { bottom: 4, height: 16 }),
     series: [
       {
         name: '3分钟 K', type: 'candlestick', data: prices,
@@ -67,6 +65,8 @@ export function intradayBarOption(rows: any[]) {
     ]
   }
 }
+
+export const MINUTE_VISIBLE_BARS = 240
 
 export function minuteOption(rows: any[], period: number) {
   const labels = rows.map((r: any) => formatMonthDayTime(r.ts))
@@ -97,8 +97,8 @@ export function minuteOption(rows: any[], period: number) {
       }
     },
     grid: [
-      { left: 56, right: 16, top: 12, height: '64%' },
-      { left: 56, right: 16, top: '78%', height: '14%' }
+      { left: 56, right: 16, top: 12, height: '58%' },
+      { left: 56, right: 16, top: '74%', height: '13%' }
     ],
     xAxis: [
       {
@@ -125,10 +125,7 @@ export function minuteOption(rows: any[], period: number) {
         splitLine: { show: false }
       }
     ],
-    dataZoom: [
-      { type: 'inside', xAxisIndex: [0, 1], start: 0, end: 100 },
-      { type: 'slider', xAxisIndex: [0, 1], start: 0, end: 100, bottom: 0, height: 14 }
-    ],
+    dataZoom: buildKlineDataZoom(rows.length, [0, 1], { defaultVisible: MINUTE_VISIBLE_BARS, bottom: 4, height: 16 }),
     series: [
       {
         name: `${period}分钟 K`,

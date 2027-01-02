@@ -870,9 +870,9 @@ def stock_minutes(
     code: str,
     date: str | None = Query(default=None),
     period: int = Query(default=5),
-    days: int = Query(default=5, ge=1, le=10),
+    days: int = Query(default=5, ge=1, le=64),
 ) -> dict:
-    """个股分钟 K；period 仅支持 5/15/30/60。"""
+    """按交易日分页。下一页用返回的 older_date 作为 date，归档每页最多 64 日。"""
     if period not in MINUTE_PERIODS:
         allowed = "/".join(str(item) for item in MINUTE_PERIODS)
         raise HTTPException(status_code=400, detail=f"period 仅支持 {allowed}")

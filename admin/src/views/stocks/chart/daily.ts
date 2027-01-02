@@ -14,6 +14,7 @@ import {
   buildVerdictMarkPoint
 } from './dailyOverlays'
 import { formatMonthDay } from '../../../format'
+import { buildKlineDataZoom, DEFAULT_VISIBLE_BARS } from './klineTools'
 import { buildSpanHelpers, cleanNum, sma } from './utils'
 
 export interface DailyChartInput {
@@ -55,9 +56,6 @@ export function dailyChartOption(input: DailyChartInput) {
 
   const helpers = buildSpanHelpers(dates, data)
   // 默认展示最近 60 根 K 线，数据仍加载 2023 起全量，拖动底部滑块可回看更早行情。
-  const defaultVisibleBars = 60
-  const zoomStart = Math.max(0, dates.length - defaultVisibleBars)
-  const zoomEnd = Math.max(0, dates.length - 1)
 
   const chan = buildChanOverlays({
     dates,
@@ -201,31 +199,11 @@ export function dailyChartOption(input: DailyChartInput) {
             splitLine: { lineStyle: { color: 'rgba(148,163,184,0.10)' } }
           }
         ],
-    dataZoom: [
-      {
-        type: 'inside',
-        xAxisIndex: showVolume ? [0, 1] : [0],
-        startValue: zoomStart,
-        endValue: zoomEnd
-      },
-      {
-        type: 'slider',
-        xAxisIndex: showVolume ? [0, 1] : [0],
-        startValue: zoomStart,
-        endValue: zoomEnd,
-        bottom: 8,
-        height: 18,
-        showDetail: false,
-        moveHandleSize: 0,
-        backgroundColor: '#141b26',
-        dataBackground: { lineStyle: { color: '#667a98' }, areaStyle: { color: '#283852' } },
-        selectedDataBackground: { lineStyle: { color: '#70aaff' }, areaStyle: { color: '#345b8c' } },
-        borderColor: 'rgba(148,163,184,0.25)',
-        fillerColor: 'rgba(56,189,248,0.14)',
-        handleStyle: { color: '#70aaff', borderColor: '#70aaff' },
-        textStyle: { color: '#93a4bd', fontSize: 10 }
-      }
-    ],
+    dataZoom: buildKlineDataZoom(dates.length, showVolume ? [0, 1] : [0], {
+      defaultVisible: DEFAULT_VISIBLE_BARS,
+      bottom: 8,
+      height: 18
+    }),
     series: [
       {
         name: 'K线',

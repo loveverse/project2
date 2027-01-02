@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import EChart from '../../../components/EChart.vue'
+import KlineChart from './KlineChart.vue'
 import { themeDailyOption } from '../chart/themeDaily'
 
 const props = withDefaults(
@@ -9,18 +9,21 @@ const props = withDefaults(
     bars?: any
     loading?: boolean
     error?: string
+    enableKeyboard?: boolean
   }>(),
   {
     theme: null,
     bars: null,
     loading: false,
-    error: ''
+    error: '',
+    enableKeyboard: true
   }
 )
 
 const emit = defineEmits<{ (e: 'back'): void }>()
 
-const hasRows = computed(() => Array.isArray(props.bars?.rows) && props.bars.rows.length > 0)
+const rows = computed(() => (Array.isArray(props.bars?.rows) ? props.bars.rows : []))
+const hasRows = computed(() => rows.value.length > 0)
 const option = computed(() => themeDailyOption(props.bars?.rows || [], props.bars?.stages || []))
 const themeName = computed(() => String(props.theme?.theme || props.bars?.theme || '板块'))
 const cycleStart = computed(() => String(props.bars?.cycle?.cycle_start || props.theme?.cycle_start || ''))
@@ -82,7 +85,13 @@ const leaderItems = computed(() => {
       <div class="theme-state" v-else-if="!hasRows">
         <div class="empty">{{ emptyText }}</div>
       </div>
-      <EChart v-else :option="option" height="100%" :reset-key="resetKey" />
+      <KlineChart
+        v-else
+        :option="option"
+        :rows="rows"
+        :reset-key="resetKey"
+        :enable-keyboard="enableKeyboard"
+      />
       <div class="theme-loading" v-if="error && hasRows">刷新失败，显示上次数据</div>
       <div class="theme-loading" v-if="loading && hasRows">更新板块 K 线…</div>
     </div>
@@ -152,7 +161,8 @@ const leaderItems = computed(() => {
   flex-direction: column;
   padding: 4px 6px 0;
 }
-.theme-chart > .chart { flex: 1 1 0; min-height: 0; }
+.theme-chart > .chart,
+.theme-chart > .kline-chart { flex: 1 1 0; min-height: 0; }
 .theme-state {
   position: absolute;
   inset: 0;
@@ -164,7 +174,7 @@ const leaderItems = computed(() => {
 .theme-state .error-box { max-width: 460px; }
 .theme-loading {
   position: absolute;
-  top: 8px;
+  top: 38px;
   right: 14px;
   z-index: 5;
   padding: 3px 8px;

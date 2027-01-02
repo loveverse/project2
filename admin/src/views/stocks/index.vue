@@ -110,7 +110,7 @@ intraday = useIntraday({
   selected, profile, chartMode, marketTrading, getRows: () => rows.value,
   active: computed(() => workspaceTab.value === 'terminal' && !indexMode.value && !themeMode.value)
 })
-const { intradayBars, intradayBarsDate, intradayBarsLoading, intradayBarsError, timeshareData, timeshareLoading, timeshareError, timeshareFallback, minutesData, minutesLoading, minutesError, intradayBarOption, timeshareOption, timeshareHasData, timeshareReason, minuteRows, minutePeriod, minuteOption, intradayDialog, dialogCanRefresh, dialogSummary, dialogHasData, dialogWarnings, dialogOption, loadIntradayDialog, openIntradayDialog, closeIntradayDialog, onChartClick } = intraday
+const { intradayBars, intradayBarsDate, intradayBarsLoading, intradayBarsError, timeshareData, timeshareLoading, timeshareError, timeshareFallback, minutesData, minutesLoading, minutesError, intradayBarOption, timeshareOption, timeshareHasData, timeshareReason, minuteRows, minutePeriod, minuteOption, historyLoading, loadOlderMinutes, intradayDialog, dialogCanRefresh, dialogSummary, dialogHasData, dialogWarnings, dialogOption, loadIntradayDialog, openIntradayDialog, closeIntradayDialog, onChartClick } = intraday
 
 const trading = useTrading({ selected, profile, marketTrading, closePicks: () => { picksOpen.value = false }, openIntradayDialog })
 const { account, tradeRows, positionOpen, positionLoading, positionError, tradesLoading, tradesError, tradeNote, settingsCash, settingsDirty, settingsBusy, settingsError, importBusy, positionRows, currentPosition, canSell, loadPositions, openPositionPanel, togglePosition, tradeDialog, tradeAmount, tradeFeeBreakdown, tradeCashAfter, tradeAvailableShares, openTrade, buyCurrent, sellCurrent, setTradeFraction, closeTrade, submitTrade, deleteTradeRow, importSnapshot, saveSettings, openTodayIntraday } = trading
@@ -167,6 +167,15 @@ const chartOption = computed(() =>
 
 const searchRef = ref<{ close: () => void } | null>(null)
 watch(searchOpen, (value) => { if (!value) searchRef.value?.close() })
+
+const chartKeyboardEnabled = computed(
+  () =>
+    workspaceTab.value === 'terminal' &&
+    !intradayDialog.value.open &&
+    !tradeDialog.value.open &&
+    !drawerOpen.value &&
+    !searchOpen.value
+)
 
 function togglePicks() {
   if (picksOpen.value) {
@@ -350,6 +359,7 @@ onMounted(() => {
             :chan="indexChan"
             :chan-loading="indexChanLoading"
             :chan-error="indexChanError"
+            :enable-keyboard="chartKeyboardEnabled"
             @back="indexMode = false"
           />
           <ThemeChartPanel
@@ -358,6 +368,7 @@ onMounted(() => {
             :bars="themeBars"
             :loading="themeLoading"
             :error="themeError"
+            :enable-keyboard="chartKeyboardEnabled"
             @back="themeMode = false"
           />
           <template v-else>
@@ -381,9 +392,11 @@ onMounted(() => {
               :timeshare-reason="timeshareReason" :timeshare-error="timeshareError" :timeshare-loading="timeshareLoading" :timeshare-has-data="timeshareHasData"
               :timeshare-option="timeshareOption" :minutes-loading="minutesLoading" :minutes-error="minutesError"
               :minute-rows="minuteRows" :minutes-data="minutesData" :minute-option="minuteOption"
+              :load-older="loadOlderMinutes" :history-loading="historyLoading"
               :verdict-summary="verdictSummary" :verdict-confidence-label="verdictConfidenceLabel"
               :chan-loading="chanLoading" :chan-error="chanError" :bars="bars" :profile="profile"
               :timeshare-fallback="timeshareFallback" :intraday-bar-option="intradayBarOption" :timeshare-data="timeshareData"
+              :enable-keyboard="chartKeyboardEnabled"
               @chart-click="onChartClick"
             />
 

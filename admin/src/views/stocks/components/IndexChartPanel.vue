@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import EChart from '../../../components/EChart.vue'
+import KlineChart from './KlineChart.vue'
 import { num, pctNum, trendClass } from '../../../format'
 import { dailyChartOption } from '../chart/daily'
 
@@ -14,6 +14,7 @@ const props = withDefaults(
     chan?: any
     chanLoading?: boolean
     chanError?: string
+    enableKeyboard?: boolean
   }>(),
   {
     index: null,
@@ -22,7 +23,8 @@ const props = withDefaults(
     error: '',
     chan: null,
     chanLoading: false,
-    chanError: ''
+    chanError: '',
+    enableKeyboard: true
   }
 )
 
@@ -106,7 +108,14 @@ const emptyText = computed(() => String(props.bars?.warnings?.[0] || '暂无指�
       <div class="index-state" v-else-if="!hasRows">
         <div class="empty">{{ emptyText }}</div>
       </div>
-      <EChart v-else :option="option" height="100%" :reset-key="resetKey" />
+      <KlineChart
+        v-else
+        :option="option"
+        :rows="rows"
+        :reset-key="resetKey"
+        :default-visible-bars="60"
+        :enable-keyboard="enableKeyboard"
+      />
       <div class="index-loading" v-if="loading && hasRows">更新指数 K 线…</div>
     </div>
     <div class="index-info">
@@ -166,7 +175,8 @@ const emptyText = computed(() => String(props.bars?.warnings?.[0] || '暂无指�
   flex-direction: column;
   padding: 4px 6px 0;
 }
-.index-chart > .chart {
+.index-chart > .chart,
+.index-chart > .kline-chart {
   flex: 1 1 0;
   min-height: 0;
 }
@@ -183,7 +193,7 @@ const emptyText = computed(() => String(props.bars?.warnings?.[0] || '暂无指�
 }
 .index-loading {
   position: absolute;
-  top: 8px;
+  top: 38px;
   right: 14px;
   z-index: 5;
   padding: 3px 8px;

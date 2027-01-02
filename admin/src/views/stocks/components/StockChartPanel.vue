@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import EChart from '../../../components/EChart.vue'
+import KlineChart from './KlineChart.vue'
+import { MINUTE_VISIBLE_BARS } from '../chart/minute'
 
 const props = withDefaults(
   defineProps<{
@@ -25,6 +27,8 @@ const props = withDefaults(
     minuteRows?: any[]
     minutesData?: any
     minuteOption?: any
+    loadOlder?: (all: boolean) => Promise<boolean>
+    historyLoading?: boolean
     verdictSummary?: any
     verdictConfidenceLabel?: string
     chanLoading?: boolean
@@ -34,6 +38,7 @@ const props = withDefaults(
     timeshareFallback?: boolean
     intradayBarOption?: any
     timeshareData?: any
+    enableKeyboard?: boolean
   }>(),
   {
     selected: null,
@@ -65,7 +70,8 @@ const props = withDefaults(
     profile: null,
     timeshareFallback: false,
     intradayBarOption: null,
-    timeshareData: () => ({})
+    timeshareData: () => ({}),
+    enableKeyboard: true
   }
 )
 
@@ -78,7 +84,7 @@ const sourceNote = computed(() => {
   if (timeshare ? !props.timeshareHasData : !props.minuteRows.length) return ''
   const data = timeshare ? props.timeshareData : props.minutesData
   const error = timeshare ? props.timeshareError : props.minutesError
-  return [error && '刷新失败，显示上次数据', data?.reason].filter(Boolean).join(' · ')
+  return [error && '刷新失败，显示上次数据' + (timeshare ? '' : '（' + error + '）'), data?.reason].filter(Boolean).join(' · ')
 })
 
 const reasonsOpen = ref(false)
@@ -139,10 +145,12 @@ const emit = defineEmits<{ (e: 'chart-click', params: any): void }>()
         <div class="empty">该区间暂无行情数据。</div>
       </div>
       <template v-else>
-        <EChart
+        <KlineChart
           :option="chartOption"
-          height="100%"
+          :rows="rows"
           :reset-key="`${profile?.code || selected?.code || ''}|${rows.length}`"
+          :default-visible-bars="60"
+          :enable-keyboard="enableKeyboard"
           @chart-click="emit('chart-click', $event)"
         />
         <div class="terminal-chart-loading" v-if="barsLoading">更新 K 线…</div>
@@ -157,10 +165,12 @@ const emit = defineEmits<{ (e: 'chart-click', params: any): void }>()
           <div class="empty">数据源不可用，已回退盘中3分钟快照；{{ intradayBarsError || timeshareReason }}</div>
         </div>
         <template v-else>
-          <EChart
+          <KlineChart
             :option="intradayBarOption"
-            height="100%"
+            :rows="intradayBars"
             :reset-key="`fallback|${profile?.code || selected?.code || ''}|${intradayBars.length}`"
+            :is-minute="true"
+            :enable-keyboard="enableKeyboard"
           />
           <div class="terminal-chart-loading">数据源不可用，已回退盘中3分钟快照</div>
         </template>
@@ -181,7 +191,7 @@ const emit = defineEmits<{ (e: 'chart-click', params: any): void }>()
       </div>
     </template>
     <template v-else>
-      <div class="terminal-chart-state" v-if="minutesLoading && !minuteRows.length">
+      <div class="terminal-chart-state" v-if="(minutesLoading || historyLoading) && !minuteRows.length">
         <div class="loading">分钟 K 加载中…</div>
       </div>
       <div class="terminal-chart-state" v-else-if="minutesError && !minuteRows.length">
@@ -190,11 +200,17 @@ const emit = defineEmits<{ (e: 'chart-click', params: any): void }>()
       <div class="terminal-chart-state" v-else-if="!minuteRows.length">
         <div class="empty">{{ minutesData?.reason || '暂无分钟数据' }}</div>
       </div>
-      <EChart
+      <KlineChart
         v-else
         :option="minuteOption"
-        height="100%"
-        :reset-key="`minutes|${profile?.code || selected?.code || ''}|${chartMode}|${minuteRows.length}`"
+        :rows="minuteRows"
+        :reset-key="`minutes|${profile?.code || selected?.code || ''}|${chartMode}`"
+        :load-older="loadOlder"
+        :has-older="Boolean(minutesData?.older_date)"
+        :history-loading="historyLoading"
+        :default-visible-bars="MINUTE_VISIBLE_BARS"
+        :is-minute="true"
+        :enable-keyboard="enableKeyboard"
       />
     </template>
   </div>
@@ -205,7 +221,7 @@ const emit = defineEmits<{ (e: 'chart-click', params: any): void }>()
   flex: 1 0 340px; min-height: 340px; position: relative; padding: 4px 6px 0;
   display: flex; flex-direction: column; overflow: hidden;
 
-  > .chart { flex: 1 1 0; min-height: 0; }
+  > .chart, > .kline-chart { flex: 1 1 0; min-height: 0; }
 }
 .chart-note { padding: 4px 10px; font-size: 12px; color: #fde68a; }
 .terminal-chart-state {
@@ -215,7 +231,7 @@ const emit = defineEmits<{ (e: 'chart-click', params: any): void }>()
   .error-box { max-width: 460px; }
 }
 .terminal-chart-loading {
-  position: absolute; top: 32px; right: 18px; z-index: 5;
+  position: absolute; top: 38px; right: 18px; z-index: 5;
   padding: 3px 8px; border-radius: 6px; font-size: 10px;
   color: #bae6fd; background: rgba(10, 17, 32, 0.78);
   border: 1px solid rgba(56, 189, 248, 0.28);

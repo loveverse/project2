@@ -284,3 +284,42 @@ it('停更或覆盖不足时显示警告，市场保持交易状态以继续刷�
   await vi.advanceTimersByTimeAsync(20_000)
   expect(screen.getByText('行情不全').title).toContain('无有效报价 3 只')
 })
+
+it('历史分页略过空页、避免并发，刷新保留已加载行情和排除说明', async () => {
+  const { state, chartMode } = chart()
+  chartMode.value = 'm5'
+  const row = (day: string, close: number) => ({ ts: day + ' 15:00:00', close })
+  const load = vi.spyOn(api, 'get')
+    .mockResolvedValueOnce({ rows: [row('2026-01-07', 10)], older_date: '2026-01-06' })
+    .mockResolvedValueOnce({ rows: [], older_date: '2026-01-05', excluded_dates: ['2026-01-06'], reason: '量价待复核，已排除 2026-01-06' })
+    .mockResolvedValueOnce({ rows: [row('2026-01-05', 9)], older_date: null })
+    .mockResolvedValueOnce({ rows: [row('2026-01-07', 11)], older_date: '2026-01-06' })
+  await state.loadMinutes()
+  const older = state.loadOlderMinutes(false)
+  expect(await state.loadOlderMinutes(false)).toBe(false)
+  expect(await older).toBe(true)
+  expect(load.mock.calls[1][0]).toContain('days=64&date=2026-01-06')
+  expect(load.mock.calls[2][0]).toContain('date=2026-01-05')
+  await state.loadMinutes(true)
+  expect(state.minuteRows.value.map(row => row.close)).toEqual([9, 11])
+  expect(state.minutesData.value.older_date).toBeNull()
+  expect(state.minutesData.value.reason).toContain('2026-01-06')
+})
+
+it('分钟图切换周期后丢弃旧的全部历史请求', async () => {
+  const { state, chartMode } = chart()
+  chartMode.value = 'm5'
+  let finish!: (page: any) => void
+  vi.spyOn(api, 'get')
+    .mockResolvedValueOnce({ rows: [{ ts: '2026-01-07' }], older_date: '2026-01-06' })
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    .mockResolvedValueOnce({ rows: [{ ts: '2026-01-08' }], older_date: null })
+  await state.loadMinutes()
+  const pending = state.loadOlderMinutes(true)
+  chartMode.value = 'm60'
+  await state.loadMinutes()
+  finish({ rows: [{ ts: '2026-01-06' }], older_date: null })
+  expect(await pending).toBe(false)
+  expect(state.minuteRows.value).toEqual([{ ts: '2026-01-08' }])
+  expect(state.historyLoading.value).toBe(false)
+})
