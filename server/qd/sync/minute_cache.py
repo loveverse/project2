@@ -11,9 +11,10 @@ from qd.logging import get_logger
 from qd.providers import minute as minute_provider
 from qd.providers import tencent_minute
 from qd.store.db import Database
+from qd.store.five_archive import ArchiveError, FiveArchive, archive_root, resample_stock
 from qd.sync.intraday_sync import market_status
 from qd.utils.calendar import now_cn
-from qd.utils.symbols import normalize_code
+from qd.utils.symbols import board_of, normalize_code
 
 log = get_logger("sync.minute")
 
@@ -197,6 +198,78 @@ def load_minutes(
     days: int = 1,
     provider=None,
 ) -> dict:
+    """归档日期由只读分区负责。实时、北交所及归档之外的日期使用原缓存服务。"""
+    code = normalize_code(code)
+    date = str(date or "")[:10]
+    period, days = int(period), max(1, int(days))
+    if period not in (5, 15, 30, 60) or not code or board_of(code) == "bj":
+        return _load_current(db, code, date, period, days, provider)
+    try:
+        target = dt.date.fromisoformat(date)
+    except ValueError:
+        return _load_current(db, code, date, period, days, provider)
+    root = archive_root()
+    if not root or not (root / "candidate.json").is_file():
+        return _load_current(db, code, date, period, days, provider)
+    now = now_cn()
+    today = now.date().isoformat()
+    base = dict(code=code, name=_name(db, code), date=date, period=period, days=days,
+                available=False, rows=[], source="five_archive", reason="")
+    try:
+        archive = FiveArchive(root)
+        history = [d for d in archive.dates if d <= date and d < today]
+        if not history or (days == 1 and history[-1] != date):
+            return _load_current(db, code, date, period, days, provider)
+        last = history[-1]
+        if (target - dt.date.fromisoformat(last)).days > 2 * days + 3:
+            return _load_current(db, code, date, period, days, provider)
+        # 周末和节假日仍显示最近交易日。跨到新交易日时，只接受归档末日之后的在线行。
+        live = None
+        if date > last and (date > archive.dates[-1] or date >= today):
+            newer = db.query("SELECT date FROM trade_calendar WHERE date>? AND date<=?", (last, date))
+            if not newer.empty or (date == today and market_status(db) != "休市"):
+                live = _load_current(db, code, date, period, days, provider, after=last)
+        recent = [row for row in (live or {}).get("rows", []) if last < row["ts"][:10] <= date]
+        recent_dates = sorted({r["ts"][:10] for r in recent})[-days:]
+        recent = [r for r in recent if r["ts"][:10] in recent_dates]
+        window = history[-(days - len(recent_dates)):] if len(recent_dates) < days else []
+        skipped, rows = [], []
+        for day in window:
+            if code in archive.excluded(day):
+                skipped.append(day)
+                continue
+            frame = archive.read(day, "15:00", code)
+            rows.extend(_row_dicts(resample_stock(frame, period)))
+        notes = []
+        if skipped:
+            notes.append("量价待复核，已排除 " + "、".join(skipped))
+        if live and live.get("reason"):
+            notes.append(live["reason"])
+        if recent:
+            base["source"] = "five_mixed" if rows else live["source"]
+        elif live:
+            notes.append(f"最新可用归档截至 {last}")
+        rows.extend(recent)
+        if not rows and not notes:
+            notes.append("所选交易日无可用行情，可能停牌或未上市")
+        if rows:
+            base["date"] = rows[-1]["ts"][:10]
+        base.update(rows=rows, available=bool(rows), reason="，".join(notes), excluded_dates=skipped)
+    except ArchiveError as exc:
+        base["reason"] = str(exc)
+    return base
+
+
+def _load_current(
+    db: Database,
+    code: str,
+    date: str,
+    period: int = 1,
+    days: int = 1,
+    provider=None,
+    *,
+    after: str = "",
+) -> dict:
     """读取/拉取分钟 K，返回统一结构；失败时优先回退本地缓存。"""
     code = normalize_code(code)
     date = str(date or "")[:10]
@@ -224,6 +297,8 @@ def load_minutes(
         return result
 
     cached = _read_cache(db, code, date, period, days)
+    if after and not cached.empty:
+        cached = cached[cached["ts"].astype(str).str[:10] > after]
     now = now_cn()
     status = market_status(db) if date == now.date().isoformat() else ""
     # 午休和收盘前最后一次轮询往往早于最后一根 K 线，补至该时段末尾后复用缓存。
@@ -239,6 +314,8 @@ def load_minutes(
     notes = []
     if refresh or cached.empty:
         fresh = _fetch(code, date, period, days, provider).assign(source="akshare")
+        if after and not fresh.empty:
+            fresh = fresh[fresh["ts"].astype(str).str[:10] > after]
         # 允许一分钟线发布有两分钟延迟，午休和收盘时则核对最后一根。
         due = end or (now - dt.timedelta(minutes=2)).strftime("%H:%M")
         if "11:30" < due < "13:00":

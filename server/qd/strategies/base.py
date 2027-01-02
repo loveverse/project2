@@ -207,6 +207,16 @@ class StrategyContext:
         default_factory=dict, repr=False
     )
 
+    five_minutes_fn: Callable[[str, str | None], pd.DataFrame] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    def five_minutes(self, as_of: str, code: str | None = None) -> pd.DataFrame:
+        """只限制分钟行情的可见时间。其余日线特征仍为原有收盘后口径。"""
+        if self.five_minutes_fn is None:
+            raise ValueError("当前策略上下文未接入五分钟归档")
+        return self.five_minutes_fn(as_of, code)
+
     # -- 查询 ---------------------------------------------------------
     @property
     def stage(self) -> str:

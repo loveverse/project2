@@ -55,6 +55,7 @@ const startupPct = computed(() => {
   return Math.max(0, Math.min(100, Math.round((done / total) * 100)))
 })
 
+const fiveMinutes = computed(() => status.value?.coverage?.five_minutes)
 const coverageSummary = computed(() => coverage.value?.summary || status.value?.coverage?.daily || {})
 const badDays = computed<any[]>(() => coverage.value?.bad_days || status.value?.coverage?.bad_days || [])
 const quality = computed(() => status.value?.quality || {})
@@ -407,6 +408,22 @@ onBeforeUnmount(() => {
               <div class="stat-value small" :class="badDays.length ? 'down' : ''">{{ num(coverageSummary.bad_days) }}</div>
               <div class="stat-foot">{{ num(coverageSummary.days) }} 个交易日</div>
             </div>
+          </div>
+
+          <div v-if="fiveMinutes" class="startup-sync-box" style="margin-top: 12px">
+            <div class="chips">
+              <span class="strong">本地 5 分钟归档</span>
+              <span v-if="fiveMinutes.available" class="tiny muted">
+                {{ fiveMinutes.start }} 至 {{ fiveMinutes.end }} · {{ num(fiveMinutes.days) }} 个交易日
+              </span>
+            </div>
+            <div v-if="fiveMinutes.available" class="tiny" style="margin-top: 4px">
+              {{ num(fiveMinutes.codes) }} 只股票 · 可读取 {{ num(fiveMinutes.usable_rows) }} 根
+              <span v-if="fiveMinutes.excluded_stock_days" class="muted">
+                · 已排除 {{ num(fiveMinutes.excluded_stock_days) }} 个量价待复核的股票日
+              </span>
+            </div>
+            <div v-else class="tiny muted">{{ fiveMinutes.reason }}</div>
           </div>
 
           <div class="grid grid-4" style="margin-top: 12px">

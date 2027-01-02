@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 import pandas as pd
@@ -13,6 +14,7 @@ from qd.strategies.profiles import RELAY_PROFILES
 from qd.features.mainline_cycle import build_mainline_cycle, load_theme_taxonomy
 from qd.features.theme_view import attach_primary_theme, attach_recent_theme, strength_view
 from qd.store.db import Database
+from qd.store.five_archive import ArchiveError, FiveArchive, archive_root
 from qd.strategies.base import StrategyContext
 
 
@@ -181,6 +183,36 @@ def _enrich_features(
     return out
 
 
+def input_coverage(db: Database, start: str, end: str) -> dict:
+    """列出各输入的实有日期。可选题材与竞价缺口仅作提示，不修改原策略的回退规则。"""
+    tables = (
+        "trade_calendar", "daily_bars", "adj_factors", "market_daily", "stock_daily_features",
+        "index_bars", "theme_daily", "theme_strength_daily", "stock_limit_reason", "auction_daily",
+    )
+    statements = []
+    for table in tables:
+        where = " WHERE code='sh000001'" if table == "index_bars" else ""
+        statements.append(f"SELECT DISTINCT '{table}' AS source,date FROM {table}{where}")
+    dates = db.query(" UNION ALL ".join(statements))
+    by_table = {table: set(dates.loc[dates.source == table, "date"].astype(str)) for table in tables}
+    expected = {day for day in by_table["trade_calendar"] if start <= day <= end}
+    result = {}
+    for table, have in by_table.items():
+        missing = expected - have
+        result[table] = {
+            "first": min(have, default=None), "last": max(have, default=None),
+            "days": len(expected & have), "missing_days": len(missing),
+            "first_missing": min(missing, default=None),
+        }
+    return result
+
+
+def _missing_inputs(db, start, end):
+    inputs = input_coverage(db, start, end)
+    missing = [name for name, item in inputs.items() if not item["days"]]
+    return ValueError(f"{start}~{end} 无回测输入 {', '.join(missing)}，请先同步并构建特征")
+
+
 @dataclass
 class MarketData:
     dates: list[str]
@@ -216,6 +248,16 @@ class MarketData:
     theme_end_by_name: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     _avg_cache: dict[tuple[str, str, int], float] = field(default_factory=dict, repr=False)
 
+    _five: FiveArchive | None = field(default=None, repr=False, compare=False)
+
+    def five_minutes(self, date: str, as_of: str, code: str | None = None) -> pd.DataFrame:
+        """按整日分区读取，不受日线策略股票池裁剪。仅返回当前时点已收完的 K 线。"""
+        if date not in self.calendar:
+            raise ValueError(f"{date} 不在回测交易日历中")
+        if self._five is None:
+            raise ArchiveError("未启用本地五分钟归档")
+        return self._five.read(date, as_of, code)
+
     @classmethod
     def load(
         cls,
@@ -237,7 +279,7 @@ class MarketData:
         market_raw = db.query("SELECT * FROM market_daily WHERE date BETWEEN ? AND ? ORDER BY date", (window_start, end))
         date_col = "date" if "date" in market_raw.columns else None
         if date_col is None or market_raw.empty:
-            raise ValueError("market_daily 为空，请先构建特征")
+            raise _missing_inputs(db, start, end)
         market_raw = market_raw.copy()
         market_raw["date"] = market_raw["date"].astype(str).str[:10]
         in_range = market_raw[market_raw["date"] >= str(start)[:10]]
@@ -258,6 +300,12 @@ class MarketData:
             "FROM stock_daily_features WHERE date BETWEEN ? AND ?" + universe + " ORDER BY date",
             (window_start, end, window_start, end) if relay else (window_start, end),
         )
+        if features.empty or not features["date"].astype(str).ge(start).any():
+            # 超短策略在有特征但没有准确归因时允许空选股。
+            if not relay or db.query(
+                "SELECT 1 FROM stock_daily_features WHERE date BETWEEN ? AND ? LIMIT 1", (start, end)
+            ).empty:
+                raise _missing_inputs(db, start, end)
         # v2 题材表：默认走题材强度/主线/角色/生命周期/核心归属；legacy 或 v2 为空时退回旧表
         v2_strength = pd.DataFrame()
         v2_roles = pd.DataFrame()
@@ -474,7 +522,9 @@ class MarketData:
         if relay:
             from qd.features.ultra_cycle import load_ladders
             ladders = load_ladders(db, window_start, end)
+        root = archive_root(cfg)
         return cls(
+            _five=FiveArchive(root) if root else None,
             relay_ladders=ladders,
             dates=dates,
             calendar=all_dates,
@@ -626,6 +676,7 @@ class MarketData:
             config=cfg,
             lookback=lookback,
             history_fn=self.history_fn(date, lookback),
+            five_minutes_fn=partial(self.five_minutes, date),
             theme_v2=theme_v2,
             theme_roles=theme_roles,
             mainline=mainline,

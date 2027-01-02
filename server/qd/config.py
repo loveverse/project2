@@ -332,10 +332,25 @@ def load_config(base_dir: str | Path | None = None) -> dict[str, Any]:
     if isinstance(theme_cfg.get("themes"), dict):
         merged["themes"] = theme_cfg["themes"]
 
+    # 本机开关不随代码分发。切换数据库或远端后必须重新显式开启。
+    local_git = {}
+    if not base_dir and not any(os.getenv(key) for key in ("QD_DB_PATH", "QD_MARKET_REPO", "QD_MARKET_STORE")):
+        local_git = _read_yaml(ROOT / ".dev" / "market-sync.yaml")
+    merged["market_git"] = {
+        "enabled": os.getenv("QD_MARKET_SYNC", "1" if local_git.get("enabled") is True else "0") == "1",
+        "store": os.getenv("QD_MARKET_STORE"),
+        "repo": os.getenv("QD_MARKET_REPO", ""),
+        "authorized": os.getenv("QD_MARKET_AUTHORIZED") == "1",
+        "five": os.getenv("QD_MARKET_FIVE", "1" if local_git.get("five") is True else "0") == "1",
+        "five_authorized": os.getenv("QD_MARKET_FIVE_AUTHORIZED") == "1",
+    }
     env_db = os.environ.get("QD_DB_PATH")
     if env_db:
         merged["app"]["db_path"] = env_db
 
+    five_root = os.environ.get("QD_FIVE_ROOT") or merged["app"].get("five_root")
+    if five_root:
+        merged["app"]["five_root"] = str(root / Path(five_root).expanduser())
     db_path = Path(merged["app"]["db_path"])
     if not db_path.is_absolute():
         merged["app"]["db_path"] = str(root / db_path)

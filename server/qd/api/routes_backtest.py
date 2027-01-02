@@ -72,6 +72,18 @@ def _apply_overrides(cfg: dict, payload: BacktestRequest) -> dict:
     return out
 
 
+@router.get("/data-status")
+def data_status(start: dt.date, end: dt.date) -> dict:
+    """检查区间内各输入表的日期覆盖，避免将只有行情的环境当作完整回测环境。"""
+    from qd.backtest.data import input_coverage
+    from qd.store.five_archive import archive_status
+
+    if start > end:
+        raise HTTPException(status_code=400, detail="起始日期晚于结束日期")
+    tables = input_coverage(get_database(), start.isoformat(), end.isoformat())
+    return {"inputs": tables, "five_minutes": archive_status(get_config())}
+
+
 @router.post("/runs")
 def create_run(payload: BacktestRequest) -> dict:
     cfg = get_config()

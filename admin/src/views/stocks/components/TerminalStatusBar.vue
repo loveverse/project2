@@ -66,6 +66,8 @@ const props = withDefaults(
 )
 
 function minuteSource(source?: string) {
+  if (source === 'five_archive') return '本地 5 分钟归档'
+  if (source === 'five_mixed') return '本地归档 + 近期行情'
   if (source === 'cache') return '本地缓存'
   if (source === 'tencent') return '腾讯'
   if (source === 'akshare') return '东方财富'

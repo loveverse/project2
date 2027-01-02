@@ -13,6 +13,7 @@ from qd.api import jobs
 from qd.api.deps import get_config, get_database, latest_date, resolve_date
 from qd.api.schemas import DataSyncRequest
 from qd.api.serializers import records
+from qd.store.five_archive import archive_status
 from qd.utils.calendar import now_cn
 from qd.utils.symbols import is_st_name, limit_percent
 
@@ -72,6 +73,7 @@ def status() -> dict:
             "daily_bars": {} if bars.empty else records(bars)[0],
             "universe": _universe_coverage(db),
             "daily": coverage_report["summary"],
+            "five_minutes": archive_status(get_config()),
             "bad_days": coverage_report["bad_days"],
         },
         "quality": {
@@ -88,6 +90,7 @@ def status() -> dict:
             "count": len(bars_missing),
         },
         "startup_sync": _startup_state(db),
+        "market_git": json.loads(db.get_state("market_git") or '{"status":"idle"}'),
     }
 
 
@@ -637,6 +640,15 @@ def sync(payload: DataSyncRequest) -> dict:
             }
 
         return _start_data_job(db, "minute_archive", _run, job_id)
+    elif scope == "market_git":
+        from qd.sync.market_sync import automatic
+
+        if not cfg.get("market_git", {}).get("enabled"):
+            raise HTTPException(status_code=400, detail="尚未启用行情仓同步")
+        running = jobs.get("market_git")
+        if running and running.status == "running":
+            raise HTTPException(status_code=409, detail="行情仓同步已在运行")
+        return _start_data_job(db, "market_git", lambda: automatic(db, cfg), "market_git")
     elif scope == "startup":
         from qd.sync.startup_sync import (
             claim_startup_lock,

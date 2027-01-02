@@ -184,7 +184,9 @@ def _close_sync(db: Database, cfg: dict) -> dict:
     from qd.sync.daily_sync import latest_trade_date, repair_day_gaps, sync_daily
     from qd.sync.feature_build import build_features
     from qd.sync.history_sync import sync_adj_factors, sync_indices
+    from qd.sync.market_sync import automatic
 
+    automatic(db, cfg, pull_only=True)
     counts = sync_daily(db, None, with_pools=True)
     target = str(counts.get("date") or latest_trade_date())
     # 当日日线来自实时快照，个别有行情的股票可能漏采；收盘后按缺口精确补一次
@@ -211,6 +213,7 @@ def _close_sync(db: Database, cfg: dict) -> dict:
     index_start = "" if prev.empty or not prev.iloc[0]["date"] else str(prev.iloc[0]["date"])[:10]
     indices = _safe(lambda: sync_indices(db, start=index_start or target, end=target))
     adj_factors = _safe(lambda: sync_adj_factors(db, end=target, recent_days=15))
+    automatic(db, cfg)
     # 题材 v2 链路：涨停原因 → 强度/归属 → 主线 → 角色 → 双轴 → 龙头生命周期 → 定位 → 补涨 → 终结
     theme_chain = _safe(lambda: _theme_v2_chain(db, cfg, target))
     plan = make_plan(db, cfg, target, write=True)

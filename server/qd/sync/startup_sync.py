@@ -440,8 +440,12 @@ def run_startup_sync(
     ``should_stop`` 在步骤之间与长步骤的批次之间检查，为真时返回 ``cancelled``，
     已写入数据保留。补完日历后仍无缺口时落 ``done`` 并返回，不执行其余网络步骤。
     """
+    from qd.sync.market_sync import automatic
+
     cfg = cfg or {}
     started_at = _now_text()
+    if (cfg.get("market_git") or {}).get("enabled") and (not should_stop or not should_stop()):
+        automatic(db, cfg, pull_only=True)
     gap = detect_gaps(db, cfg)
     target = str(gap.get("target") or "")[:10]
     # 只有复权因子缺口时，区间步骤退化到目标日单日，避免为几只缺复权因子重算三年特征
@@ -537,6 +541,7 @@ def run_startup_sync(
                     gap["factor_min_date"], gap.get("factor_missing_pairs") or 0,
                 )
             if not gap.get("has_gap"):
+                automatic(db, cfg)
                 finished_at = _now_text()
                 # 日历步骤本身失败时不能静默报 done：没有缺口但仍要留失败痕迹
                 status = "partial" if errors else "done"
@@ -558,6 +563,8 @@ def run_startup_sync(
                     "finished_at": finished_at,
                 }
 
+    if not stopped:
+        automatic(db, cfg)
     finished_at = _now_text()
     if stopped:
         status = "cancelled"

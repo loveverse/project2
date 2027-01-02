@@ -3,15 +3,165 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from typing import Annotated
 
 import typer
 
-from qd.config import load_config
+from qd.config import ROOT, load_config
 from qd.logging import get_logger
 from qd.store.db import get_db
 
 app = typer.Typer(add_completion=False, help="短线情绪周期选股系统")
 log = get_logger("cli")
+_DAILY_ROOT = ROOT.parent / "pc_stock_data"
+
+
+@app.command("five-sample")
+def five_sample(
+    root: Annotated[Path, typer.Option(help="已核验的日 K 数据目录")] = _DAILY_ROOT,
+    report: Annotated[Path | None, typer.Option(help="本地样本和报告目录")] = None,
+    codes: str = typer.Option("", help="逗号分隔的六位沪深代码，默认 2026 年分层样本"),
+    offline: bool = typer.Option(False, "--offline", help="复核已下载的原始样本"),
+) -> None:
+    """串行核对 BaoStock 五分钟样本，待复核返回 2，下载失败返回 1。"""
+    from qd.sync.five_sample import SAMPLE, run_sample
+
+    report = report or Path(load_config()["app"]["reports_dir"]) / "hs-5m" / "verified-sample"
+    symbols = tuple(s.strip() for s in codes.split(",")) if codes else SAMPLE
+    result = run_sample(root, report, symbols, offline=offline)
+    typer.echo(json.dumps({"report": str(report), **result}, ensure_ascii=False))
+    if not result["verified"]:
+        raise typer.Exit(code=1 if result["failures"] else 2)
+
+
+@app.command("five-compare")
+def five_compare(
+    root: Annotated[Path, typer.Option(help="已核验的日 K 数据目录")] = _DAILY_ROOT,
+    report: Annotated[Path | None, typer.Option(help="包含 verified-sample 的对照目录")] = None,
+    offline: bool = typer.Option(False, "--offline", help="仅复核本机缓存"),
+) -> None:
+    """对照 2026 年八只样本的公开月包、BaoStock、新浪与腾讯。仅生成报告。"""
+    from qd.sync.five_compare import run_compare
+
+    report = report or Path(load_config()["app"]["reports_dir"]) / "hs-5m"
+    result = run_compare(root, report, offline=offline)
+    typer.echo(json.dumps({"report": str(report), **result}, ensure_ascii=False))
+
+
+@app.command("five-backfill")
+def five_backfill(
+    root: Annotated[Path, typer.Option(help="已核验的日 K 数据目录")] = _DAILY_ROOT,
+    out: Annotated[Path | None, typer.Option(help="本机候选目录，独立于日线仓")] = None,
+    offline: bool = typer.Option(False, "--offline", help="仅核对已生成的候选分区"),
+    recheck: str = typer.Option("", help="指定重建日期，多个 YYYY-MM-DD 用逗号分隔"),
+) -> None:
+    """逐月处理固定快照、按交易日续跑并对账。不发布正式数据。"""
+    from qd.sync.five_backfill import run
+
+    out = out or Path(load_config()["app"]["reports_dir"]) / "hs-5m" / "backfill-2026"
+    days = tuple(day.strip() for day in recheck.split(",") if day.strip())
+    result = run(root, out, offline=offline, recheck=days, notify=typer.echo)
+    typer.echo(json.dumps({"out": str(out), **result}, ensure_ascii=False))
+    if not result["summary"]["coverage_complete"]:
+        raise typer.Exit(code=2)
+
+
+@app.command("five-review")
+def five_review(
+    root: Annotated[Path, typer.Option(help="已核验的日 K 数据目录")] = _DAILY_ROOT,
+    out: Annotated[Path | None, typer.Option(help="five-backfill 候选目录")] = None,
+    offline: bool = typer.Option(False, "--offline", help="只使用已有的辅助日线"),
+) -> None:
+    """使用 BaoStock 不复权日线复查候选差异。仍有待核查记录返回 2。"""
+    from qd.sync.five_review import cross_check
+
+    out = out or Path(load_config()["app"]["reports_dir"]) / "hs-5m" / "backfill-2026"
+    result = cross_check(root, out, offline=offline)
+    typer.echo(json.dumps({"out": str(out), **result}, ensure_ascii=False))
+    if {"unresolved", "missing_reference"} & result["exceptions"].keys():
+        raise typer.Exit(code=2)
+
+
+@app.command("market-sync")
+def market_sync(
+    pull_only: bool = typer.Option(False, "--pull-only", help="只校验和补缺，不提交"),
+    five: bool = typer.Option(False, "--five", help="包含已复核的五分钟候选目录"),
+    store: Annotated[Path | None, typer.Option(help="独立行情仓")] = None,
+) -> None:
+    """手动同步行情，未配置远端时只在本机建立快照。"""
+    from qd.store.db import Database
+    from qd.sync.market_sync import synchronize
+
+    cfg = load_config()
+    if five:
+        cfg["market_git"]["five"] = True
+    if store:
+        cfg["market_git"]["store"] = str(store)
+    db = Database(cfg["app"]["db_path"])
+    try:
+        if (pull_only or cfg["market_git"]["repo"]) and not Path(db.path).exists():
+            db.init_schema()
+        result = synchronize(db, cfg, pull_only=pull_only)
+    except Exception as exc:
+        from qd.store.market_git import TransportError
+
+        message = str(exc) if isinstance(exc, (ValueError, TransportError)) else type(exc).__name__
+        typer.echo(json.dumps({"status": "pending", "error": message}, ensure_ascii=False))
+        raise typer.Exit(code=1) from None
+    typer.echo(json.dumps(result, ensure_ascii=False))
+    if result["status"] in ("pending", "empty", "conflict"):
+        raise typer.Exit(code=2)
+
+
+@app.command("daily-audit")
+def daily_audit(
+    start: str | None = typer.Option(None, help="起始日，默认回看 12 个自然月"),
+    end: str | None = typer.Option(None, help="截至日期，默认最近已收盘交易日"),
+    report: Annotated[Path | None, typer.Option(help="核验结果目录")] = None,
+) -> None:
+    """只读核对沪深日线和复权因子，输出 summary.json 与 details.csv。"""
+    import duckdb
+
+    from qd.store.daily_audit import audit, window
+
+    cfg = load_config()["app"]
+    report = report or Path(cfg["reports_dir"]) / "hs-daily"
+    with duckdb.connect(cfg["db_path"], read_only=True) as conn:
+        conn.execute("SET threads=4")
+        conn.begin()
+        result = audit(conn, *window(conn, start, end), report)
+    typer.echo(json.dumps({"report": str(report), **result}, ensure_ascii=False))
+    if not result["complete"]:
+        raise typer.Exit(code=1)
+
+
+@app.command("daily-export")
+def daily_export(
+    root: Annotated[Path, typer.Option(help="独立数据目录")] = _DAILY_ROOT,
+    start: str | None = typer.Option(None, help="起始日，默认回看 12 个自然月"),
+    end: str | None = typer.Option(None, help="截至日期，默认最近已收盘交易日"),
+    report: Annotated[Path | None, typer.Option(help="核验结果目录")] = None,
+) -> None:
+    """核验通过后发布沪深日线、复权因子和基础表到本地数据目录。"""
+    from qd.store.daily_archive import export_daily
+
+    cfg = load_config()["app"]
+    report = report or Path(cfg["reports_dir"]) / "hs-daily"
+    result = export_daily(Path(cfg["db_path"]), root, start, end, report)
+    typer.echo(json.dumps(result, ensure_ascii=False))
+
+
+@app.command("daily-restore")
+def daily_restore(
+    target: Annotated[Path, typer.Option(help="待新建的 DuckDB 文件，不覆盖已有库")],
+    root: Annotated[Path, typer.Option(help="含 manifest.json 的数据目录")] = _DAILY_ROOT,
+) -> None:
+    """将验证过的行情分区恢复到全新数据库。"""
+    from qd.store.daily_archive import restore_daily
+
+    result = restore_daily(root, target)
+    typer.echo(json.dumps({"target": str(target), **result}, ensure_ascii=False))
 
 
 def _db():
